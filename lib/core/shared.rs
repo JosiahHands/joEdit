@@ -1,0 +1,2713 @@
+//! Shared helpers used by every joEdit area: running programs, reading arguments, the CLI,
+//! FFmpeg (probe, frames in and out), pictures and Skia text, packs (local AI tools), AI models,
+//! assets (downloaded fonts and tools), background jobs, updates and the brand kit.
+//!
+//! Areas use it with `use crate::core::shared::*;`, which also brings in anyhow's `Result`, `bail!`,
+//! `anyhow!` and `Context`, serde's `Serialize`/`Deserialize`, serde_json's `json!`/`Value`/`Map`,
+//! and `IndexMap` (a map that keeps insertion order, like a JavaScript object).
+//!
+//! Conventions (so ported code reads like the TypeScript it came from):
+//! - File paths given by people (inputs, outputs) are `&str`/`String`; joEdit's own folders are `PathBuf`.
+//! - A command answers with an `Answer` (a JSON object). Build one with `answer(value)` from any
+//!   `Serialize` value (a struct, `json!({...})`, or `()` for "nothing to add").
+//! - Optional fields that TypeScript left `undefined` are `Option` with
+//!   `#[serde(skip_serializing_if = "Option::is_none")]`, so the JSON looks the same.
+//! - Program arguments are `&[S]` where `S: AsRef<str>`; mix literals and values with `strings![...]`.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub use anyhow::{Context, Error, Result, anyhow, bail};
+pub use indexmap::IndexMap;
+pub use serde::{Deserialize, Serialize};
+pub use serde_json::{Map, Value, json};
+
+use image::RgbaImage;
+use serde::de::DeserializeOwned;
+use skia_safe::textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextShadow, TypefaceFontProvider};
+use skia_safe::{Canvas, Color, FontMgr, FontStyle, Paint, Surface};
+
+/// This joEdit's version (lib/Cargo.toml, the same as the release tag without the "v").
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The versions of the engine crates, "skia-safe 0.158.0,ort 2.0.0-rc.15,..." (from Cargo.lock, by build.rs).
+pub const CRATE_VERSIONS: &str = env!("JOEDIT_CRATE_VERSIONS");
+
+/// The name people type to run joEdit (it used to be `node joedit.ts`). Messages say e.g. `joedit doctor`.
+pub const CLI: &str = "joedit";
+
+/// Strings from a mix of literals, Strings and numbers, for program arguments:
+/// `ffmpeg(&strings!["-i", input, "-t", seconds, output])`. Numbers print like JavaScript's String(n) for
+/// ordinary values (3.0 → "3", 0.5 → "0.5").
+#[macro_export]
+macro_rules! strings {
+    ($($item:expr),* $(,)?) => { vec![$($item.to_string()),*] as Vec<String> };
+}
+pub use crate::strings;
+
+// ---------- Folders ----------
+
+/// The folder joEdit lives in (lib/ in a source checkout, the unpacked joEdit/ folder in a release):
+/// $JOEDIT_HOME, or the first folder above the program that holds packs/joedit_pack.py.
+pub static LIB: LazyLock<PathBuf> = LazyLock::new(find_lib);
+/// Downloaded assets (`install <asset>`).
+pub static ASSETS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join(".assets"));
+/// AI models (`install <model>`).
+pub static MODELS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join(".models"));
+/// Vendored files that come with joEdit: ffmpeg/, raylib/, fonts/, gl-transitions/, three/.
+pub static LIBS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join("libs"));
+/// Free fonts that come with joEdit (SIL Open Font License, see libs/fonts/OFL-*.txt).
+pub static FONTS: LazyLock<PathBuf> = LazyLock::new(|| LIBS.join("fonts"));
+/// The default font file (Inter, included with joEdit).
+pub static DEFAULT_FONT: LazyLock<PathBuf> = LazyLock::new(|| FONTS.join("Inter.ttf"));
+
+fn find_lib() -> PathBuf {
+    if let Some(home) = std::env::var_os("JOEDIT_HOME").filter(|home| !home.is_empty()) {
+        return PathBuf::from(home);
+    }
+    let mut exe = std::env::current_exe().unwrap_or_default();
+    // A link to the program (e.g. in /usr/local/bin) counts from where the program really is.
+    if cfg!(unix) {
+        exe = exe.canonicalize().unwrap_or(exe);
+    }
+    for folder in exe.ancestors().skip(1) {
+        if folder.join("packs").join("joedit_pack.py").exists() {
+            return folder.to_path_buf();
+        }
+    }
+    exe.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// A program's file name on this system ("ffmpeg" → "ffmpeg.exe" on Windows).
+pub fn exe_name(name: &str) -> String {
+    if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
+}
+
+/// The ffmpeg program: the full FFmpeg 8 that comes with joEdit (libs/ffmpeg, fetched by the build: x264/x265,
+/// VideoToolbox/NVENC, libass, drawtext ...), or else one installed on this computer.
+pub static FFMPEG: LazyLock<String> = LazyLock::new(|| bundled_program("ffmpeg"));
+/// ffprobe, from the same FFmpeg build.
+pub static FFPROBE: LazyLock<String> = LazyLock::new(|| bundled_program("ffprobe"));
+
+fn bundled_program(name: &str) -> String {
+    let file = LIBS.join("ffmpeg").join(exe_name(name));
+    if file.exists() { path_string(&file) } else { name.to_string() }
+}
+
+/// A path as a String (for program arguments and JSON).
+pub fn path_string(path: impl AsRef<Path>) -> String {
+    path.as_ref().to_string_lossy().into_owned()
+}
+
+/// A file in a folder, as a String: `file_in(&folder, "frame.png")`.
+pub fn file_in(folder: impl AsRef<Path>, name: &str) -> String {
+    path_string(folder.as_ref().join(name))
+}
+
+/// The lowercase extension of a file name, without the dot ("" if none): "Clip.MP4" → "mp4".
+pub fn extension(path: &str) -> String {
+    Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// True if the file name ends in one of these extensions (lowercase, without dots).
+pub fn has_extension(path: &str, extensions: &[&str]) -> bool {
+    extensions.contains(&extension(path).as_str())
+}
+
+/// The system name the way Node said it (darwin, win32, linux), used in JSON and messages.
+pub fn platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(windows) {
+        "win32"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+/// The processor kind the way Node said it (arm64, x64).
+pub fn arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        "x86" => "ia32",
+        other => other,
+    }
+}
+
+// ---------- Commands and answers ----------
+
+/// Parsed command line: plain values go in `positional`, `--name value` pairs go in `flags` (in the order given).
+#[derive(Debug, Clone, Default)]
+pub struct Args {
+    pub positional: Vec<String>,
+    pub flags: IndexMap<String, String>,
+}
+
+impl Args {
+    /// The n-th plain value, or "" when there is none (TypeScript's `a.positional[n]`, empty when missing).
+    pub fn arg(&self, n: usize) -> &str {
+        self.positional.get(n).map(String::as_str).unwrap_or("")
+    }
+
+    /// A flag's text, if it was given (a flag with no value is "true").
+    pub fn flag(&self, name: &str) -> Option<&str> {
+        self.flags.get(name).map(String::as_str)
+    }
+
+    /// True if the flag was given without a value or as "true" (TypeScript's `a.flags.x === "true"`).
+    pub fn is_true(&self, name: &str) -> bool {
+        self.flag(name) == Some("true")
+    }
+
+    /// A flag's text as an owned Option (for option structs).
+    pub fn flag_string(&self, name: &str) -> Option<String> {
+        self.flag(name).map(str::to_string)
+    }
+
+    /// An optional numeric flag: None when not given, an error when not a number.
+    pub fn number(&self, name: &str) -> Result<Option<f64>> {
+        if self.flags.contains_key(name) { number_flag(self, name).map(Some) } else { Ok(None) }
+    }
+}
+
+/// Extra facts a command reports back (printed as JSON next to "ok": true).
+pub type Answer = Map<String, Value>;
+
+/// A CLI command: a short usage line and the function that runs it.
+/// Every flag the command reads must appear in its usage (`run_cli` refuses the others).
+#[derive(Clone)]
+pub struct Command {
+    pub usage: String,
+    pub run: fn(&Args) -> Result<Answer>,
+}
+
+impl Command {
+    pub fn new(usage: impl Into<String>, run: fn(&Args) -> Result<Answer>) -> Command {
+        Command { usage: usage.into(), run }
+    }
+}
+
+/// An area's commands by name, in the order they are listed.
+pub type Commands = IndexMap<&'static str, Command>;
+
+/// Turn any serializable value into a command's answer. A JSON object becomes the answer's fields;
+/// `()` or null means nothing to add. Anything else is an error (answers are objects).
+pub fn answer(value: impl Serialize) -> Result<Answer> {
+    match serde_json::to_value(value)? {
+        Value::Object(map) => Ok(map),
+        Value::Null => Ok(Answer::new()),
+        other => bail!("A command must answer with a JSON object, not {other}."),
+    }
+}
+
+/// JSON text the way JavaScript's JSON.stringify writes it: whole numbers have no ".0" (5, not 5.0).
+pub fn json_text(value: &impl Serialize) -> String {
+    serde_json::to_string(&js_numbers(serde_json::to_value(value).unwrap_or(Value::Null))).unwrap_or_default()
+}
+
+/// The same, indented by 2 spaces (JSON.stringify(value, null, 2)).
+pub fn json_pretty(value: &impl Serialize) -> String {
+    serde_json::to_string_pretty(&js_numbers(serde_json::to_value(value).unwrap_or(Value::Null))).unwrap_or_default()
+}
+
+// Whole floating point numbers as integers, so JSON shows 5 and not 5.0 (JavaScript has one number type).
+fn js_numbers(value: Value) -> Value {
+    match value {
+        Value::Number(n) if n.is_f64() => {
+            let f = n.as_f64().unwrap_or(0.0);
+            if f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 { Value::from(f as i64) } else { Value::Number(n) }
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(js_numbers).collect()),
+        Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, js_numbers(v))).collect()),
+        other => other,
+    }
+}
+
+// ---------- Running programs ----------
+
+/// Run a program (ffmpeg, uv, blender ...) and return its stdout. "ffmpeg" and "ffprobe" mean joEdit's own.
+/// Fails with an error containing stderr if the program fails.
+pub fn run<S: AsRef<str>>(program: &str, args: &[S]) -> Result<String> {
+    run_with(program, args, &[], None)
+}
+
+/// `run` with extra environment variables and a folder to run in (cwd lets ffmpeg filters use short
+/// file names, with no "C:" to escape).
+pub fn run_with<S: AsRef<str>>(program: &str, args: &[S], env: &[(&str, &str)], cwd: Option<&str>) -> Result<String> {
+    let mut command = Process::new(program_path(program));
+    command.args(args.iter().map(|a| a.as_ref())).stdin(Stdio::null());
+    command.envs(env.iter().map(|(k, v)| (*k, *v)));
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let output = command.output().map_err(|error| not_installed(program, error))?;
+    if !output.status.success() {
+        let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let details = if details.is_empty() { output.status.to_string() } else { details };
+        bail!("{program} failed: {details}");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Run a program and return its stdout as bytes (raw pixels, samples, encoded pictures).
+pub fn run_bytes<S: AsRef<str>>(program: &str, args: &[S]) -> Result<Vec<u8>> {
+    let output = Process::new(program_path(program))
+        .args(args.iter().map(|a| a.as_ref()))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| not_installed(program, error))?;
+    if !output.status.success() {
+        bail!("{program} failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(output.stdout)
+}
+
+fn program_path(program: &str) -> String {
+    match program {
+        "ffmpeg" => FFMPEG.clone(),
+        "ffprobe" => FFPROBE.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn not_installed(program: &str, error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        anyhow!("\"{program}\" is not installed. Run: {CLI} doctor")
+    } else {
+        anyhow!("{program} failed: {error}")
+    }
+}
+
+/// True if a program can be found on this computer. Windows has `where` instead of `which`.
+pub fn has_program(program: &str) -> bool {
+    Process::new(if cfg!(windows) { "where" } else { "which" })
+        .arg(program)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Run ffmpeg quietly, always overwriting the output.
+pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
+    ffmpeg_in(args, None)
+}
+
+/// `ffmpeg` run in a folder (see `run_with`).
+pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
+    let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
+    all.extend(bt709(args));
+    run_with("ffmpeg", &all, &[], cwd).map(|_| ())
+}
+
+const VIDEO_FILES: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
+
+/// Every video joEdit writes is BT.709, the colors players assume for video, and says so in the file.
+/// Given these tags, ffmpeg converts whatever comes in (BT.601, full-range phone video, RGB pictures and frames)
+/// with the right math; without them, RGB became BT.601 and colors shifted by up to 35/255 when played.
+/// Copies (-c:v copy) and files that already choose their colors are left alone.
+pub fn bt709<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    let args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
+    let output = args.last().cloned().unwrap_or_default();
+    let codec_at = args.iter().rposition(|a| a == "-c:v").max(args.iter().rposition(|a| a == "-c"));
+    let codec = codec_at.and_then(|at| args.get(at + 1)).map(String::as_str);
+    if !has_extension(&output, VIDEO_FILES) || codec == Some("copy") || args.iter().any(|a| a == "-vn" || a == "-colorspace") {
+        return args;
+    }
+    // H.264 (chosen, or ffmpeg's default for these files) also needs the tags inside the stream.
+    let h264 = match codec {
+        Some(codec) => codec == "libx264",
+        None => extension(&output) != "webm",
+    };
+    let mut tags = strings!["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"];
+    if h264 && !args.iter().any(|a| a == "-x264-params") {
+        tags.extend(strings!["-x264-params", "colorprim=bt709:transfer=bt709"]);
+    }
+    let mut result = args[..args.len() - 1].to_vec();
+    result.extend(tags);
+    result.push(output);
+    result
+}
+
+/// ffmpeg running in the background: other work (more scenes, Chrome renders) keeps going while it runs.
+/// Call `wait()` to get its result.
+pub struct FfmpegTask {
+    child: Child,
+    errors: Option<JoinHandle<String>>,
+}
+
+impl FfmpegTask {
+    pub fn wait(mut self) -> Result<()> {
+        let status = self.child.wait()?;
+        let errors = self.errors.take().map(|e| e.join().unwrap_or_default()).unwrap_or_default();
+        if !status.success() {
+            bail!("ffmpeg failed: {}", errors.trim());
+        }
+        Ok(())
+    }
+}
+
+/// Start ffmpeg without waiting (TypeScript's ffmpegAsync). cwd: see `run_with`.
+pub fn ffmpeg_async<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<FfmpegTask> {
+    let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
+    all.extend(bt709(args));
+    let mut command = Process::new(FFMPEG.as_str());
+    command.args(&all).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let mut child = command.spawn().map_err(|error| not_installed("ffmpeg", error))?;
+    let errors = drain(child.stderr.take());
+    Ok(FfmpegTask { child, errors })
+}
+
+// Read a pipe to the end on its own thread (so a chatty program never blocks on a full pipe).
+fn drain(pipe: Option<impl Read + Send + 'static>) -> Option<JoinHandle<String>> {
+    pipe.map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    })
+}
+
+/// Run an ffmpeg analysis filter over a file and return ffmpeg's log text.
+/// Detection filters (silencedetect, blackdetect, ebur128, ...) report their findings in this log.
+/// kind: "video" uses -vf, "audio" uses -af.
+pub fn analyze(input: &str, kind: &str, filter: &str) -> Result<String> {
+    require_file(input)?;
+    // Only the stream being measured is decoded (-an / -vn): reading a big video's picture for a sound check is slow.
+    let only = if kind == "video" { ["-an", "-vf"] } else { ["-vn", "-af"] };
+    let output = Process::new(FFMPEG.as_str())
+        .args(["-hide_banner", "-nostats", "-i", input, only[0], only[1], filter, "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| not_installed("ffmpeg", error))?;
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        let lines: Vec<&str> = log.trim().split('\n').collect();
+        bail!("ffmpeg failed: {}", lines[lines.len().saturating_sub(3)..].join(" "));
+    }
+    Ok(log)
+}
+
+/// Read a JSON file. A byte-order mark (Windows PowerShell adds one) is ignored, and a mistake names the file.
+pub fn read_json(path: &str) -> Result<Value> {
+    let bytes = fs::read(require_file(path)?)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    serde_json::from_str(text).map_err(|error| anyhow!("{path} is not valid JSON ({error})."))
+}
+
+/// Read a JSON file into a type (a movie, a score, a design ...). Wrong fields name the file.
+pub fn read_json_as<T: DeserializeOwned>(path: &str) -> Result<T> {
+    serde_json::from_value(read_json(path)?).map_err(|error| anyhow!("{path}: {error}"))
+}
+
+/// Write a JSON file in one step (a reader never sees half of it).
+pub fn write_json_file(path: impl AsRef<Path>, data: &impl Serialize) -> Result<()> {
+    let path = path.as_ref();
+    let temporary = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
+    fs::write(&temporary, json_text(data))?;
+    fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn read_json_quietly(path: impl AsRef<Path>) -> Option<Value> {
+    // Missing, or being written this moment.
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// One line of an ffmpeg concat list. Quotes in the path are escaped, so "O'Brien/clip.mp4" works.
+pub fn concat_line(path: &str) -> String {
+    format!("file '{}'", path.replace('\'', "'\\''"))
+}
+
+/// Create a temporary folder, give it to `work`, and always delete it afterwards.
+pub fn with_temp_dir<T>(work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let folder = make_temp_dir("joedit-")?;
+    let result = work(&folder);
+    remove_folder(&folder);
+    result
+}
+
+/// A new empty folder in the system's temporary folder (mkdtemp). The caller deletes it.
+pub fn make_temp_dir(prefix: &str) -> Result<PathBuf> {
+    for _ in 0..20 {
+        let folder = std::env::temp_dir().join(format!("{prefix}{}", random_id(6)));
+        match fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    bail!("Could not make a temporary folder.")
+}
+
+/// Delete a folder and everything in it, trying again for a moment (Windows keeps files locked briefly).
+pub fn remove_folder(folder: &Path) {
+    for _ in 0..6 {
+        if fs::remove_dir_all(folder).is_ok() || !folder.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+// ---------- Numbers and time ----------
+
+/// Seconds as a readable timestamp: 75.5 → "1:15.5".
+pub fn format_time(seconds: f64) -> String {
+    let minutes = (seconds / 60.0).floor();
+    let rest = to_fixed(seconds - minutes * 60.0, 1);
+    format!("{minutes}:{rest:0>4}")
+}
+
+/// A number with a fixed count of decimals, rounded like JavaScript's toFixed (1.25 → "1.3").
+pub fn to_fixed(value: f64, decimals: i32) -> String {
+    let factor = 10f64.powi(decimals);
+    let rounded = (value.abs() * factor + 0.5).floor() / factor * value.signum();
+    format!("{rounded:.0$}", decimals.max(0) as usize)
+}
+
+/// JavaScript's Math.round: halves go up (2.5 → 3, -2.5 → -2).
+pub fn js_round(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+/// Round a number to 2 decimals so JSON output stays short and readable.
+pub fn round(value: f64) -> f64 {
+    round_to(value, 2)
+}
+
+/// Round a number to a few decimals.
+pub fn round_to(value: f64, decimals: i32) -> f64 {
+    let factor = 10f64.powi(decimals);
+    js_round(value * factor) / factor
+}
+
+/// The nearest even number (at least 2): video sizes must be even.
+pub fn even(value: f64) -> u32 {
+    (js_round(value / 2.0) * 2.0).max(2.0) as u32
+}
+
+/// Text as a number the way JavaScript's Number() reads it ("" → 0, " 12 " → 12, "0x10" → 16, "abc" → NaN).
+pub fn js_number(text: &str) -> f64 {
+    let text = text.trim();
+    if text.is_empty() {
+        return 0.0;
+    }
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return i64::from_str_radix(hex, 16).map(|n| n as f64).unwrap_or(f64::NAN);
+    }
+    match text {
+        "Infinity" | "+Infinity" => f64::INFINITY,
+        "-Infinity" => f64::NEG_INFINITY,
+        _ if text.chars().any(|c| c.is_ascii_alphabetic() && c != 'e' && c != 'E') => f64::NAN,
+        _ => text.parse().unwrap_or(f64::NAN),
+    }
+}
+
+/// Milliseconds since 1970 (JavaScript's Date.now()).
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The time now as ISO 8601 in UTC, like JavaScript's new Date().toISOString(): "2026-12-04T13:55:41.123Z".
+pub fn iso_now() -> String {
+    iso_time(now_ms())
+}
+
+/// A moment (milliseconds since 1970) as ISO 8601 in UTC.
+pub fn iso_time(ms: u64) -> String {
+    let (days, rest) = ((ms / 86_400_000) as i64, ms % 86_400_000);
+    // Days since 1970 to a calendar date (Howard Hinnant's civil_from_days).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (h, m, s, milli) = (rest / 3_600_000, rest / 60_000 % 60, rest / 1000 % 60, rest % 1000);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{milli:03}Z")
+}
+
+/// A random number (each program run gets a fresh random seed from the system).
+pub fn random_u64() -> u64 {
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    hasher.finish()
+}
+
+/// A number in base 36 (JavaScript's n.toString(36)).
+pub fn base36(mut n: u64) -> String {
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::new();
+    loop {
+        out.push(digits[(n % 36) as usize]);
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Random letters and digits (like Math.random().toString(36).slice(2, 2 + length)).
+pub fn random_id(length: usize) -> String {
+    let mut id = String::new();
+    while id.len() < length {
+        id.push_str(&base36(random_u64()));
+    }
+    id[..length].to_string()
+}
+
+/// Wait a moment.
+pub fn sleep_ms(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+// ---------- Reading media files ----------
+
+/// A media file's streams and format, in the same shape (and JSON) ffprobe prints, read by joEdit's ffprobe.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Probe {
+    pub streams: Vec<Stream>,
+    pub format: Format,
+}
+
+/// One stream of a media file. Width and height are as shown: a phone video recorded upright (rotated 90°)
+/// reports a tall size, and `rotation` says how it was turned.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Stream {
+    pub index: u32,
+    pub codec_type: String, // "video", "audio", "subtitle", "data", "attachment"
+    pub codec_name: String, // "h264", "aac", "png" ...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pix_fmt: Option<String>, // video only, e.g. "yuv420p"
+    pub width: u32,
+    pub height: u32,
+    pub rotation: i32,
+    pub r_frame_rate: String, // a fraction like "30000/1001"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<String>, // audio only, e.g. "48000"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u32>, // audio only
+    pub disposition: Disposition,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Disposition {
+    pub attached_pic: u8, // 1 = cover art inside a music file (not a real video)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Format {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>, // seconds (None for single pictures)
+    pub format_name: String,
+}
+
+impl Probe {
+    /// The first video stream (cover art counts too; check `disposition.attached_pic`).
+    pub fn video(&self) -> Option<&Stream> {
+        self.streams.iter().find(|s| s.codec_type == "video")
+    }
+    /// The first audio stream.
+    pub fn audio(&self) -> Option<&Stream> {
+        self.streams.iter().find(|s| s.codec_type == "audio")
+    }
+    /// The length in seconds (0 when unknown).
+    pub fn duration(&self) -> f64 {
+        self.format.duration.unwrap_or(0.0)
+    }
+}
+
+impl Stream {
+    /// Frames per second from r_frame_rate ("30000/1001" → 29.97; 0 when unknown).
+    pub fn fps(&self) -> f64 {
+        let mut parts = self.r_frame_rate.split('/').map(js_number);
+        let (num, den) = (parts.next().unwrap_or(0.0), parts.next().unwrap_or(1.0));
+        if den != 0.0 && num.is_finite() { num / den } else { 0.0 }
+    }
+}
+
+/// Read a media file's streams and format.
+pub fn probe(input: &str) -> Result<Probe> {
+    require_file(input)?;
+    let output = Process::new(FFPROBE.as_str())
+        .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format", input])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| not_installed("ffprobe", error))?;
+    let data: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    if !output.status.success() || data.get("format").is_none() {
+        let why = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!("Cannot read \"{input}\" as a picture, video or sound ({}).", why.trim_start_matches(&format!("{input}: ")));
+    }
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    let mut streams = Vec::new();
+    for s in data["streams"].as_array().into_iter().flatten() {
+        let codec_type = text(&s["codec_type"]).unwrap_or_default();
+        // Rotation is stored as a display matrix; ffprobe gives its angle.
+        let rotation = s["side_data_list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|side| side["rotation"].as_f64())
+            .map(|angle| js_round(angle) as i32)
+            .unwrap_or(0);
+        let sideways = rotation.abs() % 180 == 90;
+        let (width, height) = (s["width"].as_u64().unwrap_or(0) as u32, s["height"].as_u64().unwrap_or(0) as u32);
+        streams.push(Stream {
+            index: s["index"].as_u64().unwrap_or(0) as u32,
+            codec_name: text(&s["codec_name"]).unwrap_or_default(),
+            pix_fmt: if codec_type == "video" { text(&s["pix_fmt"]) } else { None },
+            width: if sideways { height } else { width },
+            height: if sideways { width } else { height },
+            rotation,
+            r_frame_rate: text(&s["r_frame_rate"]).unwrap_or_else(|| "0/1".to_string()),
+            sample_rate: text(&s["sample_rate"]),
+            channels: s["channels"].as_u64().map(|c| c as u32),
+            disposition: Disposition { attached_pic: s["disposition"]["attached_pic"].as_u64().unwrap_or(0) as u8 },
+            codec_type,
+        });
+    }
+    let duration = data["format"]["duration"].as_str().map(js_number).filter(|d| *d > 0.0);
+    Ok(Probe { streams, format: Format { duration, format_name: text(&data["format"]["format_name"]).unwrap_or_default() } })
+}
+
+// ---------- Frames: raw pixels in and out ----------
+// Skia drawing, GPU effects (raylib) and AI models work on raw RGBA pixels:
+// 4 bytes per pixel (red, green, blue, alpha), row after row. ffmpeg turns video into those and back.
+
+/// One video frame: RGBA pixels, `width * height * 4` bytes.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub time: f64,
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What `read_frames` reads. fps: this many frames per second (default: every frame). width: scale to this
+/// width. width + height: exactly this size, filling the frame (the middle is kept, extra edges are cut).
+/// start / duration / count: only part of the video (count = at most this many frames).
+/// graph: an ffmpeg filter graph run first, from [0:v] to [pre] (e.g. a color grade); inputs: more files it uses ([1:v] ...).
+#[derive(Debug, Clone, Default)]
+pub struct FrameOptions {
+    pub fps: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub start: Option<f64>,
+    pub duration: Option<f64>,
+    pub count: Option<u32>,
+    pub graph: Option<String>,
+    pub inputs: Vec<String>,
+}
+
+/// A video's frames as RGBA pixels, one at a time (memory stays small for long videos).
+/// Stopping early (dropping the reader) stops ffmpeg too.
+pub struct FrameReader {
+    child: Child,
+    stdout: ChildStdout,
+    errors: Option<JoinHandle<String>>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    start: f64,
+    index: u64,
+    finished: bool,
+}
+
+/// Read a video's frames (see `FrameOptions`).
+pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
+    let probed = probe(input)?;
+    let Some(video) = probed.video() else { bail!("\"{input}\" has no picture.") };
+    let width = match options.width {
+        Some(w) => (js_round(f64::from(w) / 2.0) * 2.0) as u32,
+        None => video.width,
+    };
+    let height = match (options.height, options.width) {
+        (Some(h), _) => h,
+        (None, Some(_)) => (js_round(f64::from(video.height) * f64::from(width) / f64::from(video.width) / 2.0) * 2.0) as u32,
+        (None, None) => video.height,
+    };
+    let fps = options.fps.unwrap_or_else(|| {
+        let fps = video.fps();
+        if fps > 0.0 { fps } else { 30.0 }
+    });
+    let scale = if options.height.is_some() {
+        format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}")
+    } else {
+        format!("scale={width}:{height}")
+    };
+    let mut filters = Vec::new();
+    if let Some(f) = options.fps {
+        filters.push(format!("fps={f}"));
+    }
+    filters.push(scale);
+    filters.push("format=rgba".to_string());
+    let mut args = strings!["-hide_banner", "-loglevel", "error"];
+    if let Some(start) = options.start.filter(|s| *s != 0.0) {
+        args.extend(strings!["-ss", start]);
+    }
+    args.extend(strings!["-i", input]);
+    for file in &options.inputs {
+        args.extend(strings!["-i", file]);
+    }
+    if let Some(duration) = options.duration.filter(|d| *d != 0.0) {
+        args.extend(strings!["-t", duration]);
+    }
+    if let Some(count) = options.count.filter(|c| *c != 0) {
+        args.extend(strings!["-frames:v", count]);
+    }
+    match &options.graph {
+        Some(graph) => args.extend(strings!["-filter_complex", format!("{graph};[pre]{}[out]", filters.join(",")), "-map", "[out]"]),
+        None => args.extend(strings!["-vf", filters.join(",")]),
+    }
+    args.extend(strings!["-f", "rawvideo", "-"]);
+    let mut child = Process::new(FFMPEG.as_str())
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| not_installed("ffmpeg", error))?;
+    let stdout = child.stdout.take().context("ffmpeg gave no output")?;
+    let errors = drain(child.stderr.take());
+    Ok(FrameReader { child, stdout, errors, width, height, fps, start: options.start.unwrap_or(0.0), index: 0, finished: false })
+}
+
+impl Iterator for FrameReader {
+    type Item = Result<Frame>;
+
+    fn next(&mut self) -> Option<Result<Frame>> {
+        if self.finished {
+            return None;
+        }
+        let size = self.width as usize * self.height as usize * 4;
+        let mut pixels = vec![0u8; size];
+        let mut filled = 0;
+        while filled < size {
+            match self.stdout.read(&mut pixels[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.finished = true;
+                    return Some(Err(error.into()));
+                }
+            }
+        }
+        if filled < size {
+            // The end (a part-frame at the very end is dropped): report how ffmpeg finished.
+            self.finished = true;
+            let status = self.child.wait();
+            let errors = self.errors.take().map(|e| e.join().unwrap_or_default()).unwrap_or_default();
+            return match status {
+                Ok(status) if status.success() => None,
+                _ => Some(Err(anyhow!("ffmpeg failed: {}", errors.trim()))),
+            };
+        }
+        let time = self.start + self.index as f64 / self.fps;
+        self.index += 1;
+        Some(Ok(Frame { time, pixels, width: self.width, height: self.height }))
+    }
+}
+
+impl Drop for FrameReader {
+    fn drop(&mut self) {
+        // Stopped early (only part of the frames were wanted): stop ffmpeg too, or it waits forever.
+        if !self.finished {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// One frame of a video at `time` seconds, as RGBA pixels (None if there is no frame there).
+pub fn grab_frame(input: &str, time: f64, width: Option<u32>) -> Result<Option<Frame>> {
+    let options = FrameOptions { start: Some(time), width, count: Some(1), ..Default::default() };
+    read_frames(input, &options)?.next().transpose()
+}
+
+/// How `write_video` writes. audio: a sound file to mux in. The encoder settings come from the output's
+/// extension (see `video_encoder`).
+#[derive(Debug, Clone, Default)]
+pub struct VideoOptions {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub audio: Option<String>,
+    pub transparent: bool,
+    pub draft: bool,
+}
+
+/// Writes RGBA frames into a video: `write(pixels)` for every frame, then `finish()`.
+pub struct VideoWriter {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    errors: Option<JoinHandle<String>>,
+}
+
+/// Start writing a video.
+pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> {
+    let mut args = strings![
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "rgba", "-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"
+    ];
+    let mut rest = Vec::new();
+    if let Some(audio) = &options.audio {
+        // Only the first sound track (iPhones add a second, spatial one that other tools can't play).
+        rest.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
+        // Working copies (.mkv) keep the sound uncompressed, so it is only compressed once, in the finished file.
+        if output.ends_with(".mkv") {
+            rest.extend(strings!["-c:a", "pcm_s16le"]);
+        } else {
+            rest.extend(strings!["-c:a", "aac", "-b:a", "192k"]);
+        }
+        rest.push("-shortest".to_string());
+    }
+    rest.extend(video_encoder(output, options.transparent, options.draft));
+    rest.push(output.to_string());
+    args.extend(bt709(&rest));
+    let mut child = Process::new(FFMPEG.as_str())
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| not_installed("ffmpeg", error))?;
+    let stdin = child.stdin.take();
+    let errors = drain(child.stderr.take());
+    Ok(VideoWriter { child, stdin, errors })
+}
+
+impl VideoWriter {
+    /// Add one frame (width * height * 4 bytes of RGBA).
+    pub fn write(&mut self, pixels: &[u8]) -> Result<()> {
+        let written = match self.stdin.as_mut() {
+            Some(stdin) => stdin.write_all(pixels),
+            None => Ok(()),
+        };
+        if written.is_err() {
+            // The encoder stopped: say why.
+            self.stdin = None;
+            return self.wait();
+        }
+        Ok(())
+    }
+
+    /// Close the video and wait for the encoder to finish.
+    pub fn finish(mut self) -> Result<()> {
+        self.stdin = None;
+        self.wait()
+    }
+
+    fn wait(&mut self) -> Result<()> {
+        let status = self.child.wait()?;
+        let errors = self.errors.take().map(|e| e.join().unwrap_or_default()).unwrap_or_default();
+        if !status.success() {
+            bail!("ffmpeg failed: {}", errors.trim());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VideoWriter {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.stdin = None;
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Encoder settings for an output file. Transparent .mov is ProRes 4444, transparent .webm is VP9 with alpha;
+/// .gif makes its own palette; everything else is H.264 (draft: fast and small; else high quality).
+/// .mkv is a working copy for more editing (movie render's scenes): near-lossless and about 6x faster to write.
+pub fn video_encoder(output: &str, transparent: bool, draft: bool) -> Vec<String> {
+    let kind = output.rsplit('.').next().unwrap_or("").to_lowercase();
+    match kind.as_str() {
+        "gif" => return strings!["-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse", "-loop", "0"],
+        "mov" if transparent => return strings!["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"],
+        "webm" => return strings!["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-pix_fmt", if transparent { "yuva420p" } else { "yuv420p" }],
+        "png" => return strings!["-frames:v", "1"],
+        _ => {}
+    }
+    let (preset, crf) = if draft { ("ultrafast", "28") } else if kind == "mkv" { ("ultrafast", "8") } else { ("medium", "18") };
+    let mut h264 = strings!["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", preset, "-crf", crf];
+    // faststart lets a video start playing on the web before it has fully downloaded.
+    if matches!(kind.as_str(), "mp4" | "m4v" | "mov") {
+        h264.extend(strings!["-movflags", "+faststart"]);
+    }
+    h264
+}
+
+// ---------- Pictures ----------
+// A picture in memory is an `image::RgbaImage`: RGBA pixels, 4 bytes each, row after row (the same layout as frames).
+
+const NOT_PICTURES: &[&str] = &["mp4", "mov", "m4v", "webm", "mkv", "avi", "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus"];
+
+/// Open a picture as RGBA, turned upright (phone photos store their rotation separately).
+/// Formats the image library cannot read (iPhone .heic, some .avif ...) are decoded by ffmpeg first.
+pub fn open_picture(input: &str) -> Result<RgbaImage> {
+    require_file(input)?;
+    if has_extension(input, NOT_PICTURES) {
+        bail!(
+            "\"{input}\" is a video or sound file, not a picture. Use the video commands (same names), or take a still first: {CLI} video frame <video> still.png --time S"
+        );
+    }
+    if !has_extension(input, &["heic", "heif"])
+        && let Ok(picture) = decode_picture(input)
+    {
+        return Ok(picture);
+    }
+    let png = run_bytes("ffmpeg", &["-hide_banner", "-loglevel", "error", "-i", input, "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"])?;
+    Ok(image::load_from_memory(&png)?.to_rgba8())
+}
+
+fn decode_picture(input: &str) -> Result<RgbaImage> {
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::open(input)?.with_guessed_format()?;
+    reader.no_limits();
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut picture = image::DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(orientation);
+    Ok(picture.to_rgba8())
+}
+
+/// Save a picture in the format of the output's extension. quality: 1..100 for jpg, webp and avif (0 = default).
+/// Formats the image library cannot write well (lossy .webp, .bmp ...) are written by ffmpeg.
+pub fn save_picture(picture: &RgbaImage, output: &str, quality: u32) -> Result<()> {
+    use image::ImageEncoder;
+    let kind = output.rsplit('.').next().unwrap_or("").to_lowercase();
+    let file = || -> Result<std::io::BufWriter<fs::File>> { Ok(std::io::BufWriter::new(fs::File::create(output)?)) };
+    let (width, height) = picture.dimensions();
+    match kind.as_str() {
+        "jpg" | "jpeg" => {
+            // JPEG has no see-through: flatten onto white.
+            let flat = image::RgbImage::from_fn(width, height, |x, y| {
+                let [r, g, b, a] = picture.get_pixel(x, y).0;
+                let over = |c: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a)) + 127) / 255) as u8;
+                image::Rgb([over(r), over(g), over(b)])
+            });
+            let quality = if quality == 0 { 90 } else { quality.min(100) } as u8;
+            image::codecs::jpeg::JpegEncoder::new_with_quality(file()?, quality).encode_image(&flat)?;
+        }
+        "png" => image::codecs::png::PngEncoder::new(file()?).write_image(picture, width, height, image::ExtendedColorType::Rgba8)?,
+        "avif" => {
+            let quality = if quality == 0 { 60 } else { quality.min(100) } as u8;
+            image::codecs::avif::AvifEncoder::new_with_speed_quality(file()?, 6, quality).write_image(picture, width, height, image::ExtendedColorType::Rgba8)?;
+        }
+        "tif" | "tiff" => picture.save_with_format(output, image::ImageFormat::Tiff)?,
+        "gif" => picture.save_with_format(output, image::ImageFormat::Gif)?,
+        _ => with_temp_dir(|folder| {
+            let png = file_in(folder, "picture.png");
+            picture.save_with_format(&png, image::ImageFormat::Png)?;
+            let mut args = strings!["-i", png];
+            if kind == "webp" {
+                let see_through = picture.pixels().any(|p| p.0[3] < 255);
+                args.extend(strings!["-c:v", "libwebp", "-quality", if quality == 0 { 90 } else { quality.min(100) }]);
+                if see_through {
+                    args.extend(strings!["-pix_fmt", "yuva420p"]);
+                }
+            }
+            args.extend(strings!["-frames:v", 1, output]);
+            ffmpeg(&args)
+        })?,
+    }
+    Ok(())
+}
+
+// ---------- Drawing (Skia) ----------
+// Skia draws text, titles, captions and labels natively: fast, with color emoji, strokes and shadows.
+// A canvas is a `skia_safe::Surface` (RGBA, premultiplied); draw on `surface.canvas()`.
+
+/// Font family names for the font files that come with joEdit (libs/fonts).
+pub const FONT_FAMILIES: &[(&str, &str)] = &[
+    ("Inter.ttf", "Inter"),
+    ("Montserrat.ttf", "Montserrat"),
+    ("BebasNeue.ttf", "Bebas Neue"),
+    ("PlayfairDisplay.ttf", "Playfair Display"),
+    ("JetBrainsMono.ttf", "JetBrains Mono"),
+];
+
+thread_local! {
+    static FONT_COLLECTION: FontCollection = make_font_collection();
+}
+
+/// Skia's fonts: joEdit's fonts under their family names, then the system's (for emoji and other scripts).
+pub fn font_collection() -> FontCollection {
+    FONT_COLLECTION.with(Clone::clone)
+}
+
+fn make_font_collection() -> FontCollection {
+    let system = FontMgr::new();
+    let mut own = TypefaceFontProvider::new();
+    for (file, family) in FONT_FAMILIES {
+        if let Ok(bytes) = fs::read(FONTS.join(file))
+            && let Some(typeface) = system.new_from_data(skia_safe::Data::new_copy(&bytes), None)
+        {
+            own.register_typeface(typeface, Some(*family));
+        }
+    }
+    let mut collection = FontCollection::new();
+    collection.set_asset_font_manager(Some(own.into()));
+    collection.set_default_font_manager(system, None);
+    collection
+}
+
+/// A see-through canvas of this size.
+pub fn new_surface(width: u32, height: u32) -> Result<Surface> {
+    let info = skia_safe::ImageInfo::new((width as i32, height as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+    skia_safe::surfaces::raster(&info, None, None).with_context(|| format!("Could not make a {width}x{height} canvas."))
+}
+
+/// A canvas holding RGBA pixels (like putImageData).
+pub fn surface_from_pixels(pixels: &[u8], width: u32, height: u32) -> Result<Surface> {
+    let mut surface = new_surface(width, height)?;
+    let info = skia_safe::ImageInfo::new((width as i32, height as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Unpremul, None);
+    let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(pixels), width as usize * 4).context("Wrong pixel count for the canvas.")?;
+    let mut paint = Paint::default();
+    paint.set_blend_mode(skia_safe::BlendMode::Src);
+    surface.canvas().draw_image(&image, (0, 0), Some(&paint));
+    Ok(surface)
+}
+
+/// A canvas's pixels as RGBA, not premultiplied (like getImageData).
+pub fn surface_pixels(surface: &mut Surface) -> Vec<u8> {
+    let (width, height) = (surface.width(), surface.height());
+    let info = skia_safe::ImageInfo::new((width, height), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Unpremul, None);
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    surface.read_pixels(&info, &mut pixels, width as usize * 4, (0, 0));
+    pixels
+}
+
+/// A canvas holding a picture file (any format `open_picture` reads). Its size is surface.width()/height().
+pub fn picture_canvas(input: &str) -> Result<Surface> {
+    let picture = open_picture(input)?;
+    surface_from_pixels(picture.as_raw(), picture.width(), picture.height())
+}
+
+/// A Skia image of a picture in memory (to draw it onto a canvas).
+pub fn skia_image(picture: &RgbaImage) -> Result<skia_safe::Image> {
+    let (width, height) = picture.dimensions();
+    let info = skia_safe::ImageInfo::new((width as i32, height as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Unpremul, None);
+    skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(picture.as_raw()), width as usize * 4).context("Could not make a Skia image.")
+}
+
+/// Load a picture file as a Skia image (TypeScript's loadImage).
+pub fn load_image(path: &str) -> Result<skia_safe::Image> {
+    skia_image(&open_picture(path)?)
+}
+
+/// Save a canvas as a picture file (any format: png, jpg, webp, avif ...). quality: see `save_picture`.
+pub fn save_canvas(surface: &mut Surface, output: &str, quality: u32) -> Result<()> {
+    let (width, height) = (surface.width() as u32, surface.height() as u32);
+    let picture = RgbaImage::from_raw(width, height, surface_pixels(surface)).context("Could not read the canvas.")?;
+    save_picture(&picture, output, quality)
+}
+
+/// A font weight: a number (100..900) or a name ("bold", "normal").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Weight {
+    Number(f64),
+    Name(String),
+}
+
+impl Weight {
+    /// As a number: "bold" → 700, "normal" → 400, "600" → 600.
+    pub fn value(&self) -> i32 {
+        match self {
+            Weight::Number(n) => *n as i32,
+            Weight::Name(name) => match name.trim() {
+                "bold" | "bolder" => 700,
+                "normal" | "lighter" => 400,
+                other => other.parse().unwrap_or(700),
+            },
+        }
+    }
+}
+
+/// How text looks. Every field is optional (JSON uses the same camelCase names as before).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextStyle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f64>, // font size in pixels (default 48)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>, // font family, e.g. "Inter", "Bebas Neue", "Georgia" (default Inter)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<Weight>, // 100..900 or "bold" (default 700)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>, // fill color (default white)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<String>, // outline color
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stroke_width: Option<f64>, // outline thickness in pixels (default size / 8)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<f64>, // soft shadow blur in pixels
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_color: Option<String>, // default half-black
+    #[serde(rename = "box", skip_serializing_if = "Option::is_none")]
+    pub box_color: Option<String>, // color of a rounded box behind the text, e.g. "#000000AA"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub padding: Option<f64>, // space inside the box (default size / 3)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>, // "left" | "center" | "right"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<f64>, // wrap lines longer than this
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<f64>, // line spacing as a multiple of size (default 1.2)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<f64>, // extra pixels between letters
+}
+
+/// The text style flags of picture text and video text, and how they become a TextStyle.
+pub const TEXT_FLAGS: &str = "[--size 32] [--color white] [--font Inter] [--weight 700] [--stroke black] [--stroke-width N] [--shadow N] [--box \"#000000AA\"] [--align left|center|right] [--max-width N]";
+
+pub fn text_style(a: &Args, size: f64) -> Result<TextStyle> {
+    Ok(TextStyle {
+        size: Some(a.number("size")?.unwrap_or(size)),
+        color: a.flag_string("color"),
+        font: a.flag_string("font"),
+        weight: a.flag_string("weight").map(Weight::Name),
+        stroke: a.flag_string("stroke"),
+        stroke_width: a.number("stroke-width")?,
+        shadow: a.number("shadow")?,
+        box_color: a.flag_string("box"),
+        align: a.flag_string("align"),
+        max_width: a.number("max-width")?,
+        ..Default::default()
+    })
+}
+
+/// A measured block of text: its size (with box padding) and its lines after wrapping.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TextBlock {
+    pub width: f64,
+    pub height: f64,
+    pub lines: Vec<String>,
+}
+
+/// The width and height of something drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Size {
+    pub width: f64,
+    pub height: f64,
+}
+
+// One line of text as a Skia paragraph in this style (paint: fill or stroke).
+fn line_paragraph(text: &str, style: &TextStyle, paint: Option<&Paint>, shadow: Option<TextShadow>) -> skia_safe::textlayout::Paragraph {
+    let mut text_style = skia_safe::textlayout::TextStyle::new();
+    let family = style.font.clone().unwrap_or_else(|| "Inter".to_string());
+    text_style.set_font_families(&[family.as_str(), "Inter"]);
+    text_style.set_font_size(style.size.unwrap_or(48.0) as f32);
+    let weight = style.weight.as_ref().map(Weight::value).unwrap_or(700);
+    let slant = if style.italic == Some(true) { skia_safe::font_style::Slant::Italic } else { skia_safe::font_style::Slant::Upright };
+    text_style.set_font_style(FontStyle::new(weight.into(), skia_safe::font_style::Width::NORMAL, slant));
+    text_style.set_letter_spacing(style.letter_spacing.unwrap_or(0.0) as f32);
+    if let Some(paint) = paint {
+        text_style.set_foreground_paint(paint);
+    }
+    if let Some(shadow) = shadow {
+        text_style.add_shadow(shadow);
+    }
+    let mut paragraph_style = ParagraphStyle::new();
+    paragraph_style.set_text_style(&text_style);
+    let mut builder = ParagraphBuilder::new(&paragraph_style, font_collection());
+    builder.push_style(&text_style);
+    builder.add_text(text);
+    let mut paragraph = builder.build();
+    paragraph.layout(f32::INFINITY);
+    paragraph
+}
+
+/// How wide one line of text is in a style (TypeScript's setFont + ctx.measureText(text).width).
+pub fn text_width(text: &str, style: &TextStyle) -> f64 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    f64::from(line_paragraph(text, style, None, None).max_intrinsic_width())
+}
+
+// Split text into lines that fit maxWidth (words are never cut).
+fn wrap_lines(text: &str, style: &TextStyle) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let Some(max_width) = style.max_width.filter(|w| *w != 0.0) else {
+            lines.push(paragraph.to_string());
+            continue;
+        };
+        let mut line = String::new();
+        for word in paragraph.split(' ') {
+            let next = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if !line.is_empty() && text_width(&next, style) > max_width {
+                lines.push(std::mem::replace(&mut line, word.to_string()));
+            } else {
+                line = next;
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// The size of a block of text (with its box padding) before drawing it.
+pub fn measure_text(text: &str, style: &TextStyle) -> TextBlock {
+    let size = style.size.unwrap_or(48.0);
+    let lines = wrap_lines(text, style);
+    let pad = if style.box_color.is_some() { style.padding.unwrap_or(size / 3.0) } else { 0.0 };
+    let stroke = if style.stroke.is_some() { style.stroke_width.unwrap_or(size / 8.0) } else { 0.0 };
+    let widest = lines.iter().map(|line| text_width(line, style)).fold(f64::NEG_INFINITY, f64::max);
+    let width = widest + 2.0 * pad + stroke;
+    let height = (lines.len() as f64 - 1.0) * size * style.line_height.unwrap_or(1.2) + size * 1.15 + 2.0 * pad + stroke;
+    TextBlock { width, height, lines }
+}
+
+/// Draw a block of text. (x, y) is the top of the block, and its left edge, centre or right edge
+/// depending on align. Returns the block's size.
+pub fn draw_text(canvas: &Canvas, text: &str, x: f64, y: f64, style: &TextStyle) -> Result<Size> {
+    let size = style.size.unwrap_or(48.0);
+    let align = style.align.as_deref().unwrap_or("left");
+    let TextBlock { width, height, lines } = measure_text(text, style);
+    let left = match align {
+        "center" => x - width / 2.0,
+        "right" => x - width,
+        _ => x,
+    };
+    let pad = if style.box_color.is_some() { style.padding.unwrap_or(size / 3.0) } else { 0.0 };
+    let stroke_width = if style.stroke.is_some() { style.stroke_width.unwrap_or(size / 8.0) } else { 0.0 };
+    if let Some(box_color) = &style.box_color {
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true).set_color(parse_color(box_color)?);
+        let radius = pad.min(size / 3.0) as f32;
+        let rect = skia_safe::Rect::from_xywh(left as f32, y as f32, width as f32, height as f32);
+        canvas.draw_round_rect(rect, radius, radius, &paint);
+    }
+    let anchor = match align {
+        "center" => left + width / 2.0,
+        "right" => left + width - pad - stroke_width / 2.0,
+        _ => left + pad + stroke_width / 2.0,
+    };
+    let fill = parse_color(style.color.as_deref().unwrap_or("#FFFFFF"))?;
+    let shadow_color = parse_color(style.shadow_color.as_deref().unwrap_or("rgba(0,0,0,0.5)"))?;
+    // The shadow goes with the first thing drawn only, so it is not doubled (canvas blur ≈ 2 × sigma).
+    let shadow = style.shadow.filter(|s| *s > 0.0).map(|blur| TextShadow::new(shadow_color, (0.0, 0.0), blur / 2.0));
+    for (n, line) in lines.iter().enumerate() {
+        let line_y = y + pad + stroke_width / 2.0 + n as f64 * size * style.line_height.unwrap_or(1.2) + size * 0.05;
+        let line_width = text_width(line, style);
+        let line_x = match align {
+            "center" => anchor - line_width / 2.0,
+            "right" => anchor - line_width,
+            _ => anchor,
+        };
+        let mut shadow = shadow;
+        if stroke_width > 0.0 {
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true).set_style(skia_safe::PaintStyle::Stroke).set_stroke_width(stroke_width as f32);
+            paint.set_stroke_join(skia_safe::PaintJoin::Round).set_color(parse_color(style.stroke.as_deref().unwrap_or("black"))?);
+            line_paragraph(line, style, Some(&paint), shadow.take()).paint(canvas, (line_x as f32, line_y as f32));
+        }
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true).set_color(fill);
+        line_paragraph(line, style, Some(&paint), shadow).paint(canvas, (line_x as f32, line_y as f32));
+    }
+    Ok(Size { width, height })
+}
+
+/// A CSS color as RGBA bytes: "#RGB", "#RGBA", "#RRGGBB", "#RRGGBBAA", "rgb(…)", "rgba(…)", "hsl(…)", "hsla(…)",
+/// "transparent" or a CSS name ("white", "gold" ...).
+pub fn color_rgba(text: &str) -> Result<[u8; 4]> {
+    let text = text.trim().to_lowercase();
+    let bad = || anyhow!("Unknown color \"{text}\". Use a name (white), #RRGGBB, #RRGGBBAA or rgba(r, g, b, a).");
+    if let Some(hex) = text.strip_prefix('#') {
+        let digits: Vec<u8> = hex.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>().ok_or_else(bad)?;
+        let byte = |i: usize| digits[i] * 16 + digits[i + 1];
+        return match digits.len() {
+            3 => Ok([digits[0] * 17, digits[1] * 17, digits[2] * 17, 255]),
+            4 => Ok([digits[0] * 17, digits[1] * 17, digits[2] * 17, digits[3] * 17]),
+            6 => Ok([byte(0), byte(2), byte(4), 255]),
+            8 => Ok([byte(0), byte(2), byte(4), byte(6)]),
+            _ => Err(bad()),
+        };
+    }
+    if text == "transparent" {
+        return Ok([0, 0, 0, 0]);
+    }
+    if let Some(open) = text.find('(') {
+        let (name, inside) = (text[..open].trim(), text[open + 1..].trim_end_matches(')'));
+        let parts: Vec<&str> = inside.split([',', ' ', '/']).map(str::trim).filter(|p| !p.is_empty()).collect();
+        if parts.len() < 3 {
+            return Err(bad());
+        }
+        let number = |part: &str, full: f64| -> Result<f64> {
+            let value = js_number(part.trim_end_matches(['%', 'g', 'd', 'e']).trim_end_matches("deg"));
+            if value.is_nan() {
+                return Err(bad());
+            }
+            Ok(if part.ends_with('%') { value / 100.0 * full } else { value })
+        };
+        let alpha = match parts.get(3) {
+            Some(part) => number(part, 1.0)?.clamp(0.0, 1.0),
+            None => 1.0,
+        };
+        let byte = |v: f64| js_round(v.clamp(0.0, 255.0)) as u8;
+        let a = byte(alpha * 255.0);
+        return match name {
+            "rgb" | "rgba" => Ok([byte(number(parts[0], 255.0)?), byte(number(parts[1], 255.0)?), byte(number(parts[2], 255.0)?), a]),
+            "hsl" | "hsla" => {
+                let (h, s, l) = (number(parts[0], 360.0)?.rem_euclid(360.0) / 360.0, number(parts[1], 1.0)?, number(parts[2], 1.0)?);
+                let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+                let p = 2.0 * l - q;
+                let channel = |mut t: f64| {
+                    t = t.rem_euclid(1.0);
+                    let v = if t < 1.0 / 6.0 {
+                        p + (q - p) * 6.0 * t
+                    } else if t < 0.5 {
+                        q
+                    } else if t < 2.0 / 3.0 {
+                        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+                    } else {
+                        p
+                    };
+                    byte(v * 255.0)
+                };
+                Ok([channel(h + 1.0 / 3.0), channel(h), channel(h - 1.0 / 3.0), a])
+            }
+            _ => Err(bad()),
+        };
+    }
+    let mut words = CSS_COLORS.split_whitespace();
+    while let (Some(name), Some(hex)) = (words.next(), words.next()) {
+        if name == text {
+            return color_rgba(&format!("#{hex}"));
+        }
+    }
+    Err(bad())
+}
+
+/// A CSS color as a Skia color (see `color_rgba`).
+pub fn parse_color(text: &str) -> Result<Color> {
+    let [r, g, b, a] = color_rgba(text)?;
+    Ok(Color::from_argb(a, r, g, b))
+}
+
+// The CSS named colors.
+const CSS_COLORS: &str = "aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc bisque ffe4c4 \
+black 000000 blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 \
+chocolate d2691e coral ff7f50 cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b darkcyan 008b8b \
+darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkgrey a9a9a9 darkkhaki bdb76b darkmagenta 8b008b darkolivegreen 556b2f \
+darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f darkslateblue 483d8b darkslategray 2f4f4f \
+darkslategrey 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff dimgray 696969 dimgrey 696969 \
+dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 forestgreen 228b22 fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 \
+goldenrod daa520 gray 808080 green 008000 greenyellow adff2f grey 808080 honeydew f0fff0 hotpink ff69b4 indianred cd5c5c indigo 4b0082 \
+ivory fffff0 khaki f0e68c lavender e6e6fa lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 \
+lightcyan e0ffff lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 lightgrey d3d3d3 lightpink ffb6c1 lightsalmon ffa07a \
+lightseagreen 20b2aa lightskyblue 87cefa lightslategray 778899 lightslategrey 778899 lightsteelblue b0c4de lightyellow ffffe0 lime 00ff00 \
+limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumaquamarine 66cdaa mediumblue 0000cd mediumorchid ba55d3 \
+mediumpurple 9370db mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc \
+mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 moccasin ffe4b5 navajowhite ffdead navy 000080 \
+oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 orangered ff4500 orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 \
+paleturquoise afeeee palevioletred db7093 papayawhip ffefd5 peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd powderblue b0e0e6 \
+purple 800080 rebeccapurple 663399 red ff0000 rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 \
+seagreen 2e8b57 seashell fff5ee sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 slategrey 708090 \
+snow fffafa springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee \
+wheat f5deb3 white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32";
+
+// ---------- Arguments ----------
+
+/// Turn ["a.png", "--width", "100"] into { positional: ["a.png"], flags: { width: "100" } }.
+pub fn parse_args(argv: &[String]) -> Args {
+    let mut args = Args::default();
+    let mut i = 0;
+    while i < argv.len() {
+        let item = &argv[i];
+        if let Some(flag) = item.strip_prefix("--") {
+            if let Some((name, value)) = flag.split_once('=') {
+                // --width=100 works the same as --width 100.
+                args.flags.insert(name.to_string(), value.to_string());
+            } else {
+                // A flag with no value (or followed by another flag) counts as "true".
+                match argv.get(i + 1) {
+                    Some(next) if !next.starts_with("--") => {
+                        args.flags.insert(flag.to_string(), next.clone());
+                        i += 1;
+                    }
+                    _ => {
+                        args.flags.insert(flag.to_string(), "true".to_string());
+                    }
+                }
+            }
+        } else {
+            args.positional.push(item.clone());
+        }
+        i += 1;
+    }
+    args
+}
+
+/// Fail if the file does not exist; otherwise give its path back.
+pub fn require_file(path: &str) -> Result<String> {
+    if path.is_empty() {
+        bail!("Missing file path.");
+    }
+    if !Path::new(path).exists() {
+        bail!("File not found: {path}");
+    }
+    Ok(path.to_string())
+}
+
+/// The input and output paths (first two positional values).
+pub fn in_out(args: &Args) -> Result<(String, String)> {
+    let input = require_file(args.arg(0))?;
+    let output = args.arg(1);
+    if output.is_empty() {
+        bail!("Missing output path.");
+    }
+    Ok((input, output.to_string()))
+}
+
+/// A required numeric flag.
+pub fn number_flag(args: &Args, name: &str) -> Result<f64> {
+    let Some(value) = args.flag(name) else { bail!("Missing --{name}.") };
+    let number = js_number(value);
+    if number.is_nan() {
+        bail!("--{name} must be a number, got \"{value}\".");
+    }
+    Ok(number)
+}
+
+/// An optional numeric flag, `fallback` when it is not given.
+pub fn optional_number_flag(args: &Args, name: &str, fallback: f64) -> Result<f64> {
+    if args.flags.contains_key(name) { number_flag(args, name) } else { Ok(fallback) }
+}
+
+/// A required text flag.
+pub fn string_flag(args: &Args, name: &str) -> Result<String> {
+    match args.flag(name) {
+        Some(value) if value != "true" => Ok(value.to_string()),
+        _ => bail!("Missing --{name}."),
+    }
+}
+
+/// The closest name to a typo ("trimm" → "trim"), or None when nothing is close.
+pub fn closest(word: &str, names: &[&str]) -> Option<String> {
+    // Edit distance: how many letters to add, remove or change to turn one word into the other.
+    let distance = |a: &str, b: &str| {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for i in 1..=a.len() {
+            let mut next = vec![i];
+            for j in 1..=b.len() {
+                next.push((row[j] + 1).min(next[j - 1] + 1).min(row[j - 1] + usize::from(a[i - 1] != b[j - 1])));
+            }
+            row = next;
+        }
+        row[b.len()]
+    };
+    let word_lower = word.to_lowercase();
+    let mut ranked: Vec<(usize, &str)> = names.iter().map(|name| (distance(&word_lower, &name.to_lowercase()), *name)).collect();
+    ranked.sort_by_key(|(d, _)| *d); // stable, like JavaScript's sort: the first of equals wins
+    let limit = 2.max(word.chars().count() / 3);
+    ranked.first().filter(|(d, _)| *d <= limit).map(|(_, name)| name.to_string())
+}
+
+// ---------- The CLI ----------
+
+const MADE_FILES: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "gif", "avi", "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp"];
+const STILL_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp"];
+
+/// Facts about a media file that was just made, so the result shows what came out without another command:
+/// { duration, width, height, hasAudio, size: "12 KB" }.
+pub fn describe_made(file: &str) -> Option<Answer> {
+    if !has_extension(file, MADE_FILES) || !Path::new(file).is_file() {
+        return None;
+    }
+    let Probe { streams, format } = probe(file).ok()?;
+    let picture = streams.iter().find(|s| s.codec_type == "video");
+    let sound = streams.iter().any(|s| s.codec_type == "audio");
+    let still = has_extension(file, STILL_FILES);
+    let mut made = Answer::new();
+    if let Some(duration) = format.duration.filter(|_| !still) {
+        made.insert("duration".into(), json!(round(duration)));
+    }
+    if let Some(picture) = picture {
+        made.insert("width".into(), json!(picture.width));
+        made.insert("height".into(), json!(picture.height));
+    }
+    if !still {
+        made.insert("hasAudio".into(), json!(sound));
+    }
+    let bytes = fs::metadata(file).ok()?.len() as f64;
+    let size = if bytes < 1024.0 * 1024.0 { format!("{} KB", (bytes / 1024.0).ceil()) } else { format!("{} MB", round_to(bytes / 1024.0 / 1024.0, 1)) };
+    made.insert("size".into(), json!(size));
+    Some(made)
+}
+
+/// Run the command named in argv[0], or print help. Returns the exit code (1 on error).
+/// On success it prints one line of JSON, e.g. {"ok":true,"output":"out.mp4","made":{"duration":8,...}}.
+/// For commands whose usage has an <output...> argument (always the last file):
+///   - "output" is added to the result, plus "made": the length, size and sound of the new file;
+///   - missing folders in the output path are created;
+///   - the output may be the same file as the input: the edit goes to a temporary file that then replaces it.
+///
+/// Flags not in the usage are refused (with a suggestion), so a typo never fails silently.
+pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
+    let name = argv.first().map(String::as_str);
+    let given = argv.get(1..).unwrap_or_default();
+    // --background (anywhere, for any command) runs the command as a job and answers at once with its id.
+    let background = given.iter().any(|item| item == "--background");
+    let rest: Vec<String> = given.iter().filter(|item| *item != "--background").cloned().collect();
+    let Some(command) = name.and_then(|name| commands.get(name)) else {
+        let unknown = name.filter(|name| *name != "help");
+        if let Some(name) = unknown {
+            let names: Vec<&str> = commands.keys().copied().collect();
+            let guess = closest(name, &names).map(|g| format!(" Did you mean \"{g}\"?")).unwrap_or_default();
+            eprintln!("Unknown command: {name}.{guess}\n");
+        }
+        println!("{title}\n\nCommands:");
+        for command in commands.values() {
+            println!("  {}", command.usage);
+        }
+        return i32::from(unknown.is_some());
+    };
+    let mut args = parse_args(&rest);
+    if args.flags.contains_key("help") {
+        println!("Usage: {}", command.usage);
+        return 0;
+    }
+    let produces_file = command.usage.contains("<output");
+    let output = if produces_file { args.positional.last().cloned() } else { None };
+    let mut temporary: Option<String> = None;
+    let mut attempt = || -> Result<()> {
+        // Refuse flags this command does not have.
+        let known = known_flags(&command.usage);
+        for flag in args.flags.keys() {
+            if known.contains(flag) {
+                continue;
+            }
+            let names: Vec<&str> = known.iter().map(String::as_str).collect();
+            let guess = closest(flag, &names).map(|g| format!(" Did you mean --{g}?")).unwrap_or_default();
+            let all = if known.is_empty() {
+                " This command has no flags.".to_string()
+            } else {
+                format!(" This command's flags: {}", known.iter().map(|k| format!("--{k}")).collect::<Vec<_>>().join(" "))
+            };
+            bail!("Unknown flag --{flag}.{guess}{all}");
+        }
+        if background {
+            // The same command line again (area included, e.g. "music song ..."), without --background.
+            let again: Vec<String> = std::env::args().skip(1).filter(|item| item != "--background").collect();
+            let mut answer = Answer::new();
+            answer.insert("ok".into(), json!(true));
+            answer.extend(start_job(&again)?);
+            println!("{}", json_text(&answer));
+            return Ok(());
+        }
+        if let Some(output) = &output {
+            if let Some(folder) = std::path::absolute(output)?.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            // Editing a file in place: write to a temporary file next to it, then swap.
+            let target = std::path::absolute(output)?;
+            let inputs = &args.positional[..args.positional.len() - 1];
+            if inputs.iter().any(|input| std::path::absolute(input).is_ok_and(|p| p == target)) {
+                let folder = Path::new(output).parent().unwrap_or(Path::new(""));
+                let name = Path::new(output).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let path = path_string(folder.join(format!(".joedit-{}-{name}", now_ms())));
+                if let Some(last) = args.positional.last_mut() {
+                    *last = path.clone();
+                }
+                temporary = Some(path);
+            }
+        }
+        let result = run_command(command, &args)?;
+        if let (Some(temporary), Some(output)) = (&temporary, &output)
+            && Path::new(temporary).exists()
+        {
+            fs::rename(temporary, output)?;
+        }
+        let made = output.as_deref().and_then(describe_made);
+        let mut answer = Answer::new();
+        answer.insert("ok".into(), json!(true));
+        if let Some(output) = &output {
+            answer.insert("output".into(), json!(output));
+        }
+        answer.extend(result);
+        if let Some(made) = made {
+            answer.insert("made".into(), Value::Object(made));
+        }
+        finish_job(Answer::from_iter([("state".to_string(), json!("done")), ("result".to_string(), Value::Object(answer.clone()))]));
+        println!("{}", json_text(&answer));
+        Ok(())
+    };
+    match attempt() {
+        Ok(()) => 0,
+        Err(error) => {
+            if let Some(temporary) = &temporary {
+                let _ = fs::remove_file(temporary);
+            }
+            let message = format!("{error:#}");
+            finish_job(Answer::from_iter([("state".to_string(), json!("failed")), ("error".to_string(), json!(message))]));
+            eprintln!("Error: {message}");
+            eprintln!("Usage: {}", command.usage);
+            1
+        }
+    }
+}
+
+// Every --flag named in a usage line.
+fn known_flags(usage: &str) -> Vec<String> {
+    static FLAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"--([A-Za-z][\w-]*)").expect("flag pattern"));
+    let mut known: Vec<String> = Vec::new();
+    for found in FLAG.captures_iter(usage) {
+        if !known.contains(&found[1].to_string()) {
+            known.push(found[1].to_string());
+        }
+    }
+    known
+}
+
+// Run a command; a crash inside it (a bug, or a part not written yet) becomes an ordinary error.
+fn run_command(command: &Command, args: &Args) -> Result<Answer> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (command.run)(args))) {
+        Ok(result) => result,
+        Err(panic) => {
+            let why = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            bail!("joEdit crashed ({why}). Please report this.")
+        }
+    }
+}
+
+// ---------- Background jobs ----------
+// A command run with --background starts again as its own program (with JOEDIT_JOB set) and answers at once.
+// Each job is a file in .jobs/<id>.json: { id, command, state: running | done | failed | cancelled, started,
+// finished, progress, result (the command's JSON answer), error, pid }. `jobs list | wait | cancel` read it.
+
+pub static JOBS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join(".jobs"));
+
+fn job_file(id: &str) -> PathBuf {
+    JOBS.join(format!("{id}.json"))
+}
+
+// Start a command (its joedit arguments) as a background job.
+fn start_job(args: &[String]) -> Result<Answer> {
+    fs::create_dir_all(&*JOBS)?;
+    // Jobs finished over a week ago are forgotten.
+    for entry in fs::read_dir(&*JOBS)?.flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if old.is_some_and(|age| age > Duration::from_secs(7 * 24 * 3600)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let id = format!("{}-{}", &iso_now()[..10], random_id(5));
+    let log = fs::File::create(JOBS.join(format!("{id}.log")))?;
+    let mut command = Process::new(std::env::current_exe()?);
+    command.args(args).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).env("JOEDIT_JOB", &id);
+    let pid = spawn_detached(&mut command)?;
+    write_json_file(job_file(&id), &json!({ "id": id, "command": args.join(" "), "state": "running", "started": iso_now(), "pid": pid }))?;
+    answer(json!({ "job": id, "state": "running", "next": format!("{CLI} jobs wait {id}") }))
+}
+
+/// Start a program that keeps running after this one ends (its own process group, no window on Windows).
+/// Returns its process id. The child is not waited for.
+pub fn spawn_detached(command: &mut Process) -> std::io::Result<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    let child = command.spawn()?;
+    Ok(child.id())
+}
+
+// The job this program is (when it was started with --background): merge `change` into its file.
+fn update_job(change: Answer, remove: &[&str]) {
+    let Ok(id) = std::env::var("JOEDIT_JOB") else { return };
+    if let Some(Value::Object(mut job)) = read_json_quietly(job_file(&id))
+        && job.get("state") == Some(&json!("running"))
+    {
+        job.extend(change);
+        for key in remove {
+            job.shift_remove(*key);
+        }
+        let _ = write_json_file(job_file(&id), &job);
+    }
+}
+
+fn finish_job(mut change: Answer) {
+    change.insert("finished".into(), json!(iso_now()));
+    update_job(change, &["progress"]);
+}
+
+static PROGRESS_SAVED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// What a background job is doing now, e.g. "song: making 40/100, about 20 s left". Saved at most once a second.
+pub fn job_progress(text: &str) {
+    if std::env::var_os("JOEDIT_JOB").is_none() {
+        return;
+    }
+    let mut saved = PROGRESS_SAVED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if saved.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    *saved = Some(Instant::now());
+    update_job(Answer::from_iter([("progress".to_string(), json!(text))]), &[]);
+}
+
+/// Every job, newest first. A job whose program is gone without finishing is reported as failed.
+pub fn list_jobs() -> Vec<Value> {
+    let Ok(entries) = fs::read_dir(&*JOBS) else { return Vec::new() };
+    let mut jobs: Vec<Value> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+        .filter_map(|entry| read_json_quietly(entry.path()))
+        .filter(|job| job.is_object())
+        .map(|mut job| {
+            if job["state"] == "running" && !is_running(&job["pid"]) {
+                job["state"] = json!("failed");
+                job["error"] = json!("it stopped without finishing (see its .log)");
+            }
+            job
+        })
+        .collect();
+    let started = |job: &Value| match &job["started"] {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    jobs.sort_by_key(|job| std::cmp::Reverse(started(job)));
+    jobs
+}
+
+/// One job by id.
+pub fn get_job(id: &str) -> Result<Value> {
+    list_jobs().into_iter().find(|job| job["id"] == id).ok_or_else(|| anyhow!("No job \"{id}\". See: {CLI} jobs list"))
+}
+
+/// Wait until a job finishes (or `timeout` seconds pass) and return it.
+pub fn wait_job(id: &str, timeout: f64) -> Result<Value> {
+    let until = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
+    loop {
+        let job = get_job(id)?;
+        if job["state"] != "running" || Instant::now() > until {
+            return Ok(job);
+        }
+        sleep_ms(500);
+    }
+}
+
+/// Stop a job: its program, and any pack work it handed to a worker.
+pub fn cancel_job(id: &str) -> Result<Value> {
+    let job = get_job(id)?;
+    if job["state"] != "running" {
+        return Ok(job);
+    }
+    let pid = job["pid"].as_u64().unwrap_or(0);
+    if let Ok(entries) = fs::read_dir(&*QUEUE) {
+        // Pack jobs carry the id of the program that asked for them: tell the worker to stop, or drop a waiting request.
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.contains(&format!("-{pid}-")) {
+                continue;
+            }
+            if let Some(base) = name.strip_suffix(".running") {
+                let _ = fs::write(QUEUE.join(format!("{base}.cancel")), "");
+            } else if name.ends_with(".json") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    kill_process(pid as u32);
+    let mut cancelled = job;
+    cancelled["state"] = json!("cancelled");
+    cancelled["finished"] = json!(iso_now());
+    if let Some(map) = cancelled.as_object_mut() {
+        map.shift_remove("progress");
+    }
+    write_json_file(job_file(id), &cancelled)?;
+    Ok(cancelled)
+}
+
+/// True if a program with this process id (a JSON number) is running.
+pub fn is_running(pid: &Value) -> bool {
+    let Some(pid) = pid.as_u64().filter(|p| *p > 0) else { return false };
+    let pid = sysinfo::Pid::from_u32(pid as u32);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    // A finished child this program never waited for lingers as a "zombie": it is not running.
+    system.process(pid).is_some_and(|p| !matches!(p.status(), sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead))
+}
+
+/// Ask a program to stop (SIGTERM; on Windows it is ended). Returns false if it was not found.
+pub fn kill_process(pid: u32) -> bool {
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    match system.process(pid) {
+        Some(process) => process.kill_with(sysinfo::Signal::Term).unwrap_or_else(|| process.kill()),
+        None => false,
+    }
+}
+
+// ---------- Packs ----------
+// Packs are optional AI tools (open models) that run on this computer, no API keys needed.
+// Each pack is a folder in packs/ with a pyproject.toml (its Python needs) and a run.py (prints JSON).
+// `uv` installs each pack into its own private environment in .packs/<name>, so packs never clash.
+
+/// Pack recipes (part of joEdit).
+pub static PACK_RECIPES: LazyLock<PathBuf> = LazyLock::new(|| LIB.join("packs"));
+/// Installed packs (created by `install`).
+pub static PACK_ENVIRONMENTS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join(".packs"));
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackInfo {
+    pub name: String,
+    pub description: String,
+    pub installed: bool,
+}
+
+/// Every available pack, and whether it is installed.
+pub fn list_packs() -> Vec<PackInfo> {
+    static DESCRIPTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?m)^description\s*=\s*"(.*)""#).expect("pattern"));
+    let Ok(entries) = fs::read_dir(&*PACK_RECIPES) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| PACK_RECIPES.join(name).join("pyproject.toml").exists())
+        .collect();
+    names.sort(); // readdir order is alphabetical on macOS and Windows, not always on Linux
+    names
+        .into_iter()
+        .map(|name| {
+            let toml = fs::read_to_string(PACK_RECIPES.join(&name).join("pyproject.toml")).unwrap_or_default();
+            let description = DESCRIPTION.captures(&toml).map(|c| c[1].to_string()).unwrap_or_default();
+            let installed = is_pack_installed(&name);
+            PackInfo { name, description, installed }
+        })
+        .collect()
+}
+
+/// Installed = its Python environment is set up and its models were added (marked by models-ready).
+pub fn is_pack_installed(name: &str) -> bool {
+    let home = PACK_ENVIRONMENTS.join(name);
+    home.join("pyvenv.cfg").exists() && home.join("models-ready").exists()
+}
+
+// The pack's recipe folder. Fails with a helpful error for unknown names.
+fn pack_recipe(name: &str) -> Result<PathBuf> {
+    let folder = PACK_RECIPES.join(name);
+    if name.is_empty() || !folder.join("pyproject.toml").exists() {
+        let names: Vec<String> = list_packs().into_iter().map(|p| p.name).collect();
+        bail!("Unknown pack \"{name}\". Available packs: {}", names.join(", "));
+    }
+    Ok(folder)
+}
+
+// The pack's environment lives in .packs/<name>, and its models in .packs/<name>/models (not in a cache elsewhere).
+// Packs also get this computer's memory (JOEDIT_VRAM_GB, JOEDIT_RAM_GB) to pick their settings from.
+fn pack_environment(name: &str) -> Vec<(String, String)> {
+    let home = PACK_ENVIRONMENTS.join(name);
+    let models = path_string(home.join("models"));
+    let h = hardware();
+    vec![
+        ("UV_PROJECT_ENVIRONMENT".into(), path_string(&home)),
+        ("HF_HOME".into(), models.clone()),
+        ("TORCH_HOME".into(), models),
+        ("JOEDIT_VRAM_GB".into(), h.vram_gb.to_string()),
+        ("JOEDIT_RAM_GB".into(), h.ram_gb.to_string()),
+    ]
+}
+
+// ---------- Hardware ----------
+
+/// What this computer has for AI work.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hardware {
+    pub gpu: String,
+    #[serde(rename = "vramGB")]
+    pub vram_gb: f64,
+    #[serde(rename = "freeVramGB", skip_serializing_if = "Option::is_none")]
+    pub free_vram_gb: Option<f64>,
+    pub unified: bool,
+    #[serde(rename = "ramGB")]
+    pub ram_gb: f64,
+    #[serde(rename = "freeRamGB", skip_serializing_if = "Option::is_none")]
+    pub free_ram_gb: Option<f64>,
+    #[serde(rename = "diskFreeGB")]
+    pub disk_free_gb: f64,
+}
+
+static HARDWARE: LazyLock<Hardware> = LazyLock::new(find_hardware);
+
+/// What this computer has for AI work: the graphics chip and its memory, RAM, and free disk where joEdit lives.
+/// vram_gb is 0 without a usable GPU. On Apple Silicon the GPU shares the RAM (unified), so vram_gb is the RAM.
+/// RAM matters as much as GPU memory: models wait in RAM while parts of them run on a small GPU.
+pub fn hardware() -> Hardware {
+    HARDWARE.clone()
+}
+
+fn find_hardware() -> Hardware {
+    let gb = |bytes: f64| round_to(bytes / 1024f64.powi(3), 1);
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    let ram_gb = gb(system.total_memory() as f64);
+    // Free RAM is left out on macOS, where it counts only never-used memory (the system frees cache as needed).
+    let free_ram_gb = if cfg!(target_os = "macos") { None } else { Some(gb(system.available_memory() as f64)) };
+    let lib = LIB.canonicalize().unwrap_or_else(|_| LIB.clone());
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disk = disks.list().iter().filter(|d| lib.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len());
+    let disk_free_gb = gb(disk.map(|d| d.available_space()).unwrap_or(0) as f64);
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Hardware { gpu: "Apple Silicon".into(), vram_gb: ram_gb, free_vram_gb: None, unified: true, ram_gb, free_ram_gb, disk_free_gb };
+    }
+    // NVIDIA: "NVIDIA GeForce RTX 4060, 8188, 7421" (name, total MiB, free MiB) for the first GPU.
+    let line = run("nvidia-smi", &["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
+        .map(|text| text.trim().lines().next().unwrap_or("").to_string())
+        .unwrap_or_default(); // no NVIDIA GPU (or its driver)
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    let total = js_number(parts.get(1).copied().unwrap_or(""));
+    if !parts[0].is_empty() && total > 0.0 {
+        let free = js_number(parts.get(2).copied().unwrap_or(""));
+        let mib = 1024f64.powi(2);
+        return Hardware { gpu: parts[0].into(), vram_gb: gb(total * mib), free_vram_gb: Some(gb(free * mib)), unified: false, ram_gb, free_ram_gb, disk_free_gb };
+    }
+    Hardware { gpu: "none found".into(), vram_gb: 0.0, free_vram_gb: None, unified: false, ram_gb, free_ram_gb, disk_free_gb }
+}
+
+/// How to install uv on this system.
+pub const UV_INSTALL: &str = if cfg!(windows) {
+    "winget install astral-sh.uv"
+} else if cfg!(target_os = "macos") {
+    "brew install uv   (or: curl -LsSf https://astral.sh/uv/install.sh | sh)"
+} else {
+    "curl -LsSf https://astral.sh/uv/install.sh | sh"
+};
+
+/// Install a pack: its Python libraries, then its models (`run.py --download`). This is the only time it goes online.
+/// The first install can take a while (libraries and models are big).
+/// extra: optional models the pack adds on request (e.g. the song pack's "sft,xl"), passed as JOEDIT_EXTRA.
+pub fn install_pack(name: &str, extra: &str) -> Result<Answer> {
+    let folder = pack_recipe(name)?;
+    if !has_program("uv") {
+        bail!("Packs need uv (a Python installer). Install it with: {UV_INSTALL}");
+    }
+    let mut env = pack_environment(name);
+    env.push(("JOEDIT_EXTRA".into(), extra.to_string()));
+    let project = path_string(&folder);
+    let script = path_string(folder.join("run.py"));
+    // Progress is shown on stderr so the person waiting can see something is happening.
+    let steps: [Vec<String>; 2] = [strings!["sync", "--project", project], strings!["run", "--project", project, "--no-sync", "python", script, "--download"]];
+    for step in steps {
+        let status = Process::new("uv").args(&step).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).status();
+        if !status.is_ok_and(|s| s.success()) {
+            bail!("Installing the \"{name}\" pack failed. See the messages above.");
+        }
+    }
+    fs::write(PACK_ENVIRONMENTS.join(name).join("models-ready"), iso_now())?;
+    answer(json!({ "pack": name, "installed": true }))
+}
+
+// ---------- Pack workers ----------
+// A pack runs as a worker (packs/joedit_pack.py): it loads its models once and keeps them for 10 minutes,
+// so the next song or picture skips the loading. run_pack hands it a job through files in .packs/queue/ and waits.
+// Only one pack's models use the GPU at a time: a worker waiting for another pack's GPU starts after it leaves.
+
+static QUEUE: LazyLock<PathBuf> = LazyLock::new(|| PACK_ENVIRONMENTS.join("queue"));
+
+/// The pack's worker: { pid, state ("waiting for the GPU", "loading", "ready", "working"), loadSeconds }, if one is running.
+/// While it starts, only the id of the program that starts it (uv) is known: { starter, state: "starting" }.
+pub fn pack_worker(name: &str) -> Option<Value> {
+    let worker = read_json_quietly(PACK_ENVIRONMENTS.join(name).join("worker.json"))?;
+    let pid = if worker["pid"].is_null() { &worker["starter"] } else { &worker["pid"] };
+    is_running(pid).then_some(worker)
+}
+
+// Start the pack's worker unless one is running. Its messages go to .packs/<name>/worker.log.
+fn start_worker(name: &str) -> Result<()> {
+    if pack_worker(name).is_some() {
+        return Ok(());
+    }
+    let folder = pack_recipe(name)?;
+    let home = PACK_ENVIRONMENTS.join(name);
+    let log = fs::OpenOptions::new().create(true).append(true).open(home.join("worker.log"))?;
+    let mut command = Process::new("uv");
+    command
+        .args(["run", "--project", &path_string(&folder), "--no-sync", "python", &path_string(folder.join("run.py")), "--serve"])
+        .envs(pack_environment(name))
+        .envs([("HF_HUB_OFFLINE", "1"), ("TRANSFORMERS_OFFLINE", "1"), ("HF_DATASETS_OFFLINE", "1")])
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    let starter = spawn_detached(&mut command).map_err(|error| not_installed("uv", error))?;
+    // The worker replaces this with its own id once Python has started.
+    write_json_file(home.join("worker.json"), &json!({ "starter": starter, "state": "starting" }))
+}
+
+// The end of a worker's log, to explain a failure.
+fn worker_log(name: &str) -> String {
+    let text = fs::read_to_string(PACK_ENVIRONMENTS.join(name).join("worker.log")).unwrap_or_default();
+    let lines: Vec<&str> = text.trim().split('\n').collect();
+    lines[lines.len().saturating_sub(12)..].join("\n")
+}
+
+// What a job is doing, for people waiting: "loading the models", "making 3/8, about 20 s left".
+fn describe_progress(worker: Option<&Value>, progress: Option<&Value>) -> String {
+    let Some(progress) = progress else {
+        let state = worker.and_then(|w| w["state"].as_str()).unwrap_or("");
+        return match state {
+            "" | "ready" => "starting".into(),
+            "working" => "working".into(),
+            "loading" => "loading the models".into(),
+            other => other.into(),
+        };
+    };
+    let step = match (progress["step"].as_f64(), progress["total"].as_f64()) {
+        (Some(step), Some(total)) if step != 0.0 && total != 0.0 => format!(" {step}/{total}"),
+        _ => String::new(),
+    };
+    let left = progress["eta"].as_f64().filter(|eta| *eta != 0.0).map(|eta| format!(", about {} left", format_seconds(eta))).unwrap_or_default();
+    format!("{}{step}{left}", progress["phase"].as_str().unwrap_or("working"))
+}
+
+fn format_seconds(seconds: f64) -> String {
+    if seconds >= 90.0 { format!("{} min", js_round(seconds / 60.0)) } else { format!("{} s", js_round(seconds)) }
+}
+
+// The pack job this program is waiting for: Ctrl+C (or `jobs cancel`) stops it too.
+static WAITING_FOR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static STOP_HANDLER: std::sync::Once = std::sync::Once::new();
+
+fn stop_pack_job() {
+    if let Some(base) = WAITING_FOR.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let request = with_suffix(&base, ".json");
+        if request.exists() {
+            let _ = fs::remove_file(request); // not taken yet: never start it
+        } else {
+            let _ = fs::write(with_suffix(&base, ".cancel"), ""); // taken: the worker stops at its next progress report
+        }
+    }
+    std::process::exit(130);
+}
+
+fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", base.display()))
+}
+
+/// Run a job in a pack (its run.py arguments) and return its JSON result. Packs run offline: their models are in .packs/.
+/// While it works, progress is printed to stderr every few seconds (and saved for `jobs` when this is a background job).
+pub fn run_pack<S: AsRef<str>>(name: &str, args: &[S]) -> Result<Value> {
+    pack_recipe(name)?;
+    if !is_pack_installed(name) {
+        bail!("The \"{name}\" pack is not installed (or its models are missing). Run: {CLI} install {name}");
+    }
+    fs::create_dir_all(&*QUEUE)?;
+    let id = format!("{}-{}-{}", base36(now_ms()), std::process::id(), random_id(4));
+    let base = QUEUE.join(&id);
+    let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+    write_json_file(with_suffix(&base, ".json"), &json!({ "pack": name, "args": args }))?;
+    *WAITING_FOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(base.clone());
+    STOP_HANDLER.call_once(|| {
+        let _ = ctrlc::set_handler(stop_pack_job);
+    });
+    let result = wait_for_pack(name, &base);
+    *WAITING_FOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    for leftover in [".json", ".cancel"] {
+        let _ = fs::remove_file(with_suffix(&base, leftover));
+    }
+    result
+}
+
+fn wait_for_pack(name: &str, base: &Path) -> Result<Value> {
+    let (request, answer_file) = (with_suffix(base, ".json"), with_suffix(base, ".result.json"));
+    let mut starts = 0;
+    let mut said = String::new();
+    let mut said_at: Option<Instant> = None;
+    loop {
+        if let Some(outcome) = read_json_quietly(&answer_file) {
+            let _ = fs::remove_file(&answer_file);
+            if outcome["ok"] != true {
+                let error = match &outcome["error"] {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                bail!("The {name} pack: {error}");
+            }
+            return Ok(outcome["result"].clone());
+        }
+        let worker = pack_worker(name);
+        if worker.is_none() {
+            let waiting = request.exists();
+            // The job was taken and its worker stopped (crashed, or ran out of memory) without an answer.
+            if !waiting && !answer_file.exists() {
+                bail!("The {name} pack stopped while working.\n{}", worker_log(name));
+            }
+            if waiting && starts >= 2 {
+                bail!("The {name} pack could not start.\n{}", worker_log(name));
+            }
+            if waiting {
+                start_worker(name)?;
+                starts += 1;
+            }
+        }
+        let now = describe_progress(worker.as_ref(), read_json_quietly(with_suffix(base, ".progress.json")).as_ref());
+        job_progress(&format!("{name}: {now}"));
+        if now != said && said_at.is_none_or(|at| at.elapsed() > Duration::from_secs(5)) {
+            eprintln!("{name}: {now}");
+            said = now;
+            said_at = Some(Instant::now());
+        }
+        sleep_ms(250);
+    }
+}
+
+/// Stop every pack worker now (frees their memory), and say which were stopped.
+pub fn stop_workers() -> Vec<String> {
+    let mut stopped = Vec::new();
+    for PackInfo { name, .. } in list_packs() {
+        let Some(worker) = pack_worker(&name) else { continue };
+        let pid = worker["pid"].as_u64().or_else(|| worker["starter"].as_u64()).unwrap_or(0);
+        if kill_process(pid as u32) {
+            stopped.push(name.clone());
+        }
+        let _ = fs::remove_file(PACK_ENVIRONMENTS.join(&name).join("worker.json"));
+    }
+    stopped
+}
+
+// ---------- AI models ----------
+// Open AI models that run inside joEdit (ONNX Runtime via `ort`, text via `tokenizers`): no Python, no API keys,
+// no internet. Models live in .models/<repo>/ inside joEdit. Each one is added once, when a task needs it, with
+// `joedit install <name>`; after that every command runs fully offline.
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiModel {
+    pub repo: &'static str,
+    pub files: Vec<String>,
+    pub does: &'static str,
+    pub license: &'static str,
+}
+
+// The files of a Whisper model (the encoder hears, the decoder writes the words).
+fn whisper_files(encoder: &str) -> Vec<String> {
+    let mut files = strings!["config.json", "generation_config.json", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json"];
+    files.extend(strings![format!("onnx/{encoder}.onnx"), "onnx/decoder_model_merged_q4.onnx"]);
+    files
+}
+
+/// Every AI model joEdit can add, by name.
+pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(|| {
+    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license };
+    IndexMap::from([
+        ("whisper", model("onnx-community/whisper-base_timestamped", whisper_files("encoder_model"), "listen transcribe, captions: speech to text with the time of every word (~100 languages). 210 MB", "MIT")),
+        ("whisper-tiny", model("onnx-community/whisper-tiny_timestamped", whisper_files("encoder_model"), "transcribe --model tiny: fastest, rougher. 120 MB", "MIT")),
+        ("whisper-small", model("onnx-community/whisper-small_timestamped", whisper_files("encoder_model"), "transcribe --model small: more accurate. 590 MB", "MIT")),
+        ("whisper-turbo", model("onnx-community/whisper-large-v3-turbo_timestamped", whisper_files("encoder_model_q4"), "transcribe --model turbo: most accurate. 760 MB", "MIT")),
+        (
+            "kokoro",
+            model(
+                "onnx-community/Kokoro-82M-v1.0-ONNX",
+                strings!["config.json", "tokenizer.json", "tokenizer_config.json", "onnx/model.onnx"],
+                "voice speak, movie voiceover: natural voices in English, Spanish, French, Italian and Portuguese. 330 MB",
+                "Apache-2.0",
+            ),
+        ),
+        ("cutout", model("onnx-community/BiRefNet_lite-ONNX", strings!["config.json", "onnx/model.onnx"], "picture cutout, video reframe --follow: remove the background. 225 MB", "MIT")),
+        (
+            "depth",
+            model("onnx-community/depth-anything-v2-small", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "picture depth, picture parallax: how far away everything is. 100 MB", "Apache-2.0"),
+        ),
+        (
+            "vision",
+            model(
+                "onnx-community/siglip2-base-patch16-224-ONNX",
+                strings!["config.json", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "onnx/vision_model.onnx", "onnx/text_model_quantized.onnx"],
+                "look find, look index: search pictures and video by meaning (SigLIP 2). 660 MB",
+                "Apache-2.0",
+            ),
+        ),
+        (
+            "objects",
+            model(
+                "onnx-community/dfine_s_coco-ONNX",
+                strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"],
+                "look objects, look track: find and follow 80 kinds of things (people, cars, dogs, cups ...) (D-FINE). 42 MB",
+                "Apache-2.0",
+            ),
+        ),
+        (
+            "sounds",
+            model(
+                "Xenova/clap-htsat-unfused",
+                strings!["config.json", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "onnx/audio_model.onnx", "onnx/text_model_quantized.onnx"],
+                "listen find, look index: search sounds by description (\"dog barking\", \"applause\") (CLAP). 245 MB",
+                "Apache-2.0",
+            ),
+        ),
+        (
+            "read",
+            model(
+                "onnx-community/Florence-2-base-ft",
+                strings![
+                    "config.json", "generation_config.json", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json",
+                    "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt",
+                    "onnx/vision_encoder.onnx", "onnx/embed_tokens.onnx", "onnx/encoder_model_q4.onnx", "onnx/decoder_model_merged_q4.onnx"
+                ],
+                "look read, look index: read the text in pictures and video, with where it is (Florence-2). 620 MB",
+                "MIT",
+            ),
+        ),
+        ("speakers", model("Xenova/wavlm-base-plus-sv", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "listen speakers: who speaks when, from voice fingerprints (WavLM). 400 MB", "MIT")),
+        ("faces", model("opencv/face_detection_yunet", strings!["face_detection_yunet_2023mar.onnx"], "look faces, look track --what face, video blur-faces: find faces (YuNet). 0.2 MB", "MIT")),
+    ])
+});
+
+/// The folder a model lives in.
+pub fn model_folder(name: &str) -> Result<PathBuf> {
+    let Some(model) = AI_MODELS.get(name) else {
+        bail!("Unknown AI model \"{name}\". Models: {}", AI_MODELS.keys().copied().collect::<Vec<_>>().join(", "));
+    };
+    Ok(MODELS.join(model.repo))
+}
+
+pub fn is_model_installed(name: &str) -> bool {
+    let (Some(model), Ok(folder)) = (AI_MODELS.get(name), model_folder(name)) else { return false };
+    model.files.iter().all(|file| folder.join(file).exists())
+}
+
+/// The model's folder, or a clear message saying how to add it.
+pub fn require_model(name: &str) -> Result<PathBuf> {
+    if !is_model_installed(name) {
+        bail!("This needs the \"{name}\" AI model. Add it once with: {CLI} install {name}");
+    }
+    model_folder(name)
+}
+
+/// Every model: { name, does, license, installed }.
+pub fn list_models() -> Vec<Value> {
+    AI_MODELS.iter().map(|(name, m)| json!({ "name": name, "does": m.does, "license": m.license, "installed": is_model_installed(name) })).collect()
+}
+
+/// Download a file for an install (models, assets and updates; commands never do this).
+/// It streams to <target>.part and only gets its real name when complete. A dropped connection
+/// is tried again up to 3 times, carrying on from where it stopped.
+pub fn download(url: &str, target: &Path) -> Result<()> {
+    if let Some(folder) = target.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let part = with_suffix(target, ".part");
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut attempt = 1;
+    loop {
+        match download_once(url, &part) {
+            Ok(()) => {
+                fs::rename(&part, target)?;
+                return Ok(());
+            }
+            Err(error) if attempt == 3 => bail!("Downloading {name} failed: {error:#}. Run the same install again to carry on."),
+            Err(error) => eprintln!("  connection dropped ({error:#}), trying again..."),
+        }
+        attempt += 1;
+    }
+}
+
+fn download_once(url: &str, part: &Path) -> Result<()> {
+    let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let mut request = ureq::get(url);
+    if have > 0 {
+        request = request.header("Range", format!("bytes={have}-"));
+    }
+    let response = request.call().map_err(|error| anyhow!("{error}"))?;
+    let carry_on = have > 0 && response.status().as_u16() == 206; // 206 = the rest of the file
+    let mut file = fs::OpenOptions::new().create(true).write(true).append(carry_on).truncate(!carry_on).open(part)?;
+    std::io::copy(&mut response.into_body().into_reader(), &mut file)?;
+    Ok(())
+}
+
+/// Add a model to .models/ (the only step that goes online).
+pub fn install_model(name: &str) -> Result<Answer> {
+    let folder = model_folder(name)?;
+    let model = &AI_MODELS[name];
+    for file in &model.files {
+        let target = folder.join(file);
+        if target.exists() {
+            continue;
+        }
+        eprintln!("Adding {name}: {file}");
+        download(&format!("https://huggingface.co/{}/resolve/main/{file}", model.repo), &target)?;
+    }
+    answer(json!({ "model": name, "installed": true }))
+}
+
+static LOADED_MODELS: LazyLock<Mutex<HashMap<String, Arc<dyn Any + Send + Sync>>>> = LazyLock::new(Default::default);
+
+/// Load each model once per run, even when many frames or files use it. `key` names it; `load` makes it.
+pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
+    let found = LOADED_MODELS.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned();
+    if let Some(found) = found {
+        return found.downcast::<T>().map_err(|_| anyhow!("The model \"{key}\" was loaded as another type."));
+    }
+    // Loading happens outside the lock (it can be slow, and a loader may load other models).
+    let loaded: Arc<dyn Any + Send + Sync> = Arc::new(load()?);
+    let mut models = LOADED_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = models.entry(key.to_string()).or_insert(loaded).clone();
+    kept.downcast::<T>().map_err(|_| anyhow!("The model \"{key}\" was loaded as another type."))
+}
+
+/// One ONNX file of an installed model, ready to run with ONNX Runtime (lock it to run: `session.lock()`).
+/// file: e.g. "onnx/model.onnx".
+pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Session>>> {
+    let path = require_model(name)?.join(file);
+    load_model(&format!("onnx:{}", path.display()), || {
+        let session = ort::session::Session::builder(&onnx_environment()?)
+            .map_err(|e| anyhow!("{e}"))?
+            .commit_from_file(&path)
+            .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
+        Ok(Mutex::new(session))
+    })
+}
+
+static ONNX: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+
+/// ONNX Runtime, started once per run (sessions are made with `Session::builder(&onnx_environment()?)`).
+pub fn onnx_environment() -> Result<ort::environment::Environment> {
+    if let Some(environment) = ONNX.get() {
+        return Ok(environment.clone());
+    }
+    let environment = ort::init().with_name("joedit").build().map_err(|e| anyhow!("Could not start ONNX Runtime: {e}"))?;
+    Ok(ONNX.get_or_init(|| environment).clone())
+}
+
+// ---------- Assets ----------
+// Assets are free downloads (instrument sounds, helper programs) saved in .assets/<name>.
+// Install one with: joedit install <name>
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetFile {
+    pub url: String,
+    pub path: String, // where it goes inside .assets/<name>/ (may include sub-folders)
+    pub unzip: bool,  // a zip that is unpacked there
+}
+
+#[derive(Debug, Clone)]
+pub struct Asset {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub license: &'static str,
+    pub files: Vec<AssetFile>,
+    /// Or: a step that installs it into its folder (.assets/<name>).
+    pub install: Option<fn(&Path) -> Result<()>>,
+}
+
+// The name release zips of the GPU helper programs use for this system.
+fn helper_system() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "ubuntu"
+    }
+}
+
+/// Optional downloads, added only by `joedit install <name>`. (Fonts and Three.js come with joEdit in libs/.)
+pub static ASSET_LIST: LazyLock<Vec<Asset>> = LazyLock::new(|| {
+    let file = |url: String, path: &str, unzip| AssetFile { url, path: path.to_string(), unzip };
+    vec![
+        Asset {
+            name: "instruments",
+            description: "Instrument sounds for music compose: GeneralUser GS (259 instruments) and MuseScore General (fuller orchestra, piano and drums). 72 MB.",
+            license: "GeneralUser GS License v2.0 (free for any use); MuseScore General: MIT",
+            files: vec![
+                file("https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/main/GeneralUser-GS.sf2".into(), "GeneralUser-GS.sf2", false),
+                file("https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf3".into(), "MuseScore_General.sf3", false),
+            ],
+            install: None,
+        },
+        Asset {
+            name: "upscaler",
+            description: "Real-ESRGAN: makes pictures and video frames 2-4x bigger with AI-sharpened detail (runs on the GPU via Vulkan/Metal). 50 MB.",
+            license: "BSD-3-Clause",
+            files: vec![file(
+                format!("https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-{}.zip", helper_system()),
+                "upscaler.zip",
+                true,
+            )],
+            install: None,
+        },
+        Asset {
+            name: "interpolator",
+            description: "RIFE: invents in-between video frames with AI (smooth slow motion, 24 → 48/60 fps; runs on the GPU via Vulkan/Metal). 440 MB.",
+            license: "MIT",
+            files: vec![file(
+                format!("https://github.com/nihui/rife-ncnn-vulkan/releases/download/20221029/rife-ncnn-vulkan-20221029-{}.zip", helper_system()),
+                "interpolator.zip",
+                true,
+            )],
+            install: None,
+        },
+        Asset {
+            name: "browser",
+            description: "A headless Chrome for HTML pages (graphics render and still), only needed if Google Chrome or Chromium is not installed.",
+            license: "BSD (Chromium)",
+            files: vec![],
+            install: Some(install_browser),
+        },
+    ]
+});
+
+// chrome-headless-shell from Chrome for Testing (the same build Puppeteer installs), the newest stable one.
+fn install_browser(folder: &Path) -> Result<()> {
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "mac-arm64",
+        ("macos", _) => "mac-x64",
+        ("windows", "x86") => "win32",
+        ("windows", _) => "win64",
+        ("linux", "x86_64") => "linux64",
+        (os, arch) => bail!("There is no downloadable headless Chrome for {os} {arch}. Install Chromium with your package manager instead."),
+    };
+    let index = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+    let text = ureq::get(index).call().map_err(|e| anyhow!("{e}"))?.into_body().read_to_string().map_err(|e| anyhow!("{e}"))?;
+    let list: Value = serde_json::from_str(&text)?;
+    let url = list["channels"]["Stable"]["downloads"]["chrome-headless-shell"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["platform"] == platform)
+        .and_then(|d| d["url"].as_str())
+        .context("Chrome for Testing has no headless Chrome for this system.")?
+        .to_string();
+    let zip = folder.join("browser.zip");
+    download(&url, &zip)?;
+    unpack_asset_zip(&zip, folder)
+}
+
+/// An asset is installed when its install finished: install_asset writes .installed as its very last step,
+/// so a download that was stopped part way (a <file>.part, or only some of the files) does not count.
+pub fn is_asset_installed(name: &str) -> bool {
+    let folder = ASSETS.join(name);
+    if folder.join(".installed").exists() {
+        return true;
+    }
+    // Installed by joEdit 2.2.0 or older (no .installed yet): complete when nothing is half-downloaded and every plain file is there.
+    let Ok(entries) = fs::read_dir(&folder) else { return false };
+    let items: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let files = ASSET_LIST.iter().find(|a| a.name == name).map(|a| a.files.clone()).unwrap_or_default();
+    !items.is_empty() && !items.iter().any(|item| item.ends_with(".part")) && files.iter().all(|f| f.unzip || folder.join(&f.path).exists())
+}
+
+/// Every asset: { name, description, license, installed }.
+pub fn list_assets() -> Vec<Value> {
+    ASSET_LIST.iter().map(|a| json!({ "name": a.name, "description": a.description, "license": a.license, "installed": is_asset_installed(a.name) })).collect()
+}
+
+/// Download an asset into .assets/<name>.
+pub fn install_asset(name: &str) -> Result<Answer> {
+    let Some(asset) = ASSET_LIST.iter().find(|a| a.name == name) else { bail!("Unknown asset \"{name}\".") };
+    let folder = ASSETS.join(name);
+    let done = folder.join(".installed");
+    fs::create_dir_all(&folder)?;
+    let _ = fs::remove_file(&done); // not installed again until this install finishes
+    if let Some(install) = asset.install {
+        install(&folder).map_err(|error| anyhow!("Installing \"{name}\" failed: {error:#}"))?;
+    }
+    for file in &asset.files {
+        let target = folder.join(&file.path); // paths may include sub-folders
+        if !file.unzip && target.exists() {
+            continue; // already here (installing again only adds what is new)
+        }
+        download(&file.url, &target)?;
+        if file.unzip {
+            unpack_asset_zip(&target, &folder)?;
+        }
+    }
+    fs::write(&done, iso_now())?;
+    answer(json!({ "asset": name, "installed": true }))
+}
+
+// Unpack a downloaded zip into an asset's folder and delete the zip. A zip that holds one folder has what is
+// inside moved up, so the programs are always at .assets/<name>/; programs get their "can run" flag.
+fn unpack_asset_zip(zip: &Path, folder: &Path) -> Result<()> {
+    unzip(zip, folder)?;
+    fs::remove_file(zip)?;
+    let inside: Vec<PathBuf> = fs::read_dir(folder)?.flatten().map(|e| e.path()).collect();
+    if inside.len() == 1 && inside[0].is_dir() {
+        let top = &inside[0];
+        for item in fs::read_dir(top)?.flatten() {
+            fs::rename(item.path(), folder.join(item.file_name()))?;
+        }
+        fs::remove_dir_all(top)?;
+    }
+    // Zips do not always keep the "can run" flag, so set it on the programs inside.
+    #[cfg(unix)]
+    for entry in fs::read_dir(folder)?.flatten() {
+        use std::os::unix::fs::PermissionsExt;
+        if !entry.file_name().to_string_lossy().contains('.') && entry.path().is_file() {
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(())
+}
+
+/// Unpack a zip file into a folder (file permissions inside the zip are kept on macOS and Linux).
+pub fn unzip(zip: &Path, folder: &Path) -> Result<()> {
+    let file = fs::File::open(zip)?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).with_context(|| format!("{} is not a zip file", zip.display()))?;
+    archive.extract(folder).with_context(|| format!("Unpacking {} failed", zip.display()))?;
+    Ok(())
+}
+
+/// Install an AI model, an asset or a pack by name.
+pub fn install(name: &str, extra: &str) -> Result<Answer> {
+    if AI_MODELS.contains_key(name) {
+        return install_model(name);
+    }
+    if ASSET_LIST.iter().any(|a| a.name == name) {
+        return install_asset(name);
+    }
+    if name.is_empty() || !PACK_RECIPES.join(name).join("pyproject.toml").exists() {
+        let models: Vec<&str> = AI_MODELS.keys().copied().collect();
+        let assets: Vec<&str> = ASSET_LIST.iter().map(|a| a.name).collect();
+        let packs: Vec<String> = list_packs().into_iter().map(|p| p.name).collect();
+        bail!("Nothing to install called \"{name}\". AI models: {}. Assets: {}. Packs: {}", models.join(", "), assets.join(", "), packs.join(", "));
+    }
+    install_pack(name, extra)
+}
+
+// ---------- Updates ----------
+// `joedit update` replaces an installed joEdit (a release folder) with the newest release from GitHub.
+
+/// Where releases are published.
+pub const RELEASES: &str = "https://github.com/JosiahHands/joEdit/releases";
+
+/// The name of this system's release zip: joEdit-<platform>.zip.
+pub fn release_platform() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "macos-arm64",
+        ("macos", "x86_64") => "macos-x64",
+        ("linux", "x86_64") => "linux-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("windows", "x86_64") => "windows-x64",
+        _ => return None,
+    })
+}
+
+// "v2.10.0" or "2.10.0" as numbers [2, 10, 0] (anything after a "-" is ignored).
+fn version_numbers(version: &str) -> Vec<u64> {
+    let version = version.trim().trim_start_matches('v');
+    let version = version.split(['-', '+']).next().unwrap_or("");
+    version.split('.').map(|part| part.parse().unwrap_or(0)).collect()
+}
+
+/// True if `latest` is a newer version than `current` ("2.10.0" is newer than "2.9.3"; a "v" in front is fine).
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    let (mut a, mut b) = (version_numbers(latest), version_numbers(current));
+    let length = a.len().max(b.len());
+    a.resize(length, 0);
+    b.resize(length, 0);
+    a > b
+}
+
+/// The newest release's version (e.g. "2.3.0"), read from where github.com/…/releases/latest leads (no API token).
+pub fn latest_release() -> Result<String> {
+    let response = ureq::get(&format!("{RELEASES}/latest")).call().map_err(|e| anyhow!("Could not reach GitHub: {e}"))?;
+    let address = ureq::ResponseExt::get_uri(&response).to_string();
+    let tag = address.rsplit('/').next().unwrap_or("");
+    if !tag.starts_with('v') || version_numbers(tag).iter().all(|n| *n == 0) {
+        bail!("Could not find the newest release at {RELEASES}/latest (it led to {address}).");
+    }
+    Ok(tag.trim_start_matches('v').to_string())
+}
+
+// ---------- Brand kit ----------
+// A brand.json file keeps colors and fonts the same across titles, captions and movies.
+// Every field is optional: { "colors": { "primary": "#7C5CFF" }, "fonts": { "heading": "Bebas Neue" }, "logo": "logo.png" }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrandColors {
+    pub background: String,
+    pub text: String,
+    pub primary: String,
+    pub accent: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrandFonts {
+    pub heading: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Brand {
+    pub colors: BrandColors,
+    pub fonts: BrandFonts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+}
+
+impl Default for Brand {
+    fn default() -> Self {
+        default_brand()
+    }
+}
+
+/// joEdit's own look: dark background, white text, violet and gold.
+pub fn default_brand() -> Brand {
+    Brand {
+        colors: BrandColors { background: "#0B0B0F".into(), text: "#FFFFFF".into(), primary: "#7C5CFF".into(), accent: "#FFD166".into() },
+        fonts: BrandFonts { heading: "Montserrat".into(), body: "Inter".into() },
+        logo: None,
+    }
+}
+
+/// Read a brand.json file (if given) on top of the defaults.
+pub fn load_brand(path: Option<&str>) -> Result<Brand> {
+    let Some(path) = path else { return Ok(default_brand()) };
+    let custom = match read_json(path) {
+        Ok(custom) => custom,
+        Err(error) if error.to_string().starts_with("File not found") => return Err(error),
+        Err(error) => bail!("{error} Example: {{\"colors\": {{\"primary\": \"#7C5CFF\"}}, \"fonts\": {{\"heading\": \"Montserrat\"}}}}"),
+    };
+    let mut brand = default_brand();
+    let pick = |section: &str, key: &str, value: &mut String| {
+        if let Some(text) = custom[section][key].as_str() {
+            *value = text.to_string();
+        }
+    };
+    pick("colors", "background", &mut brand.colors.background);
+    pick("colors", "text", &mut brand.colors.text);
+    pick("colors", "primary", &mut brand.colors.primary);
+    pick("colors", "accent", &mut brand.colors.accent);
+    pick("fonts", "heading", &mut brand.fonts.heading);
+    pick("fonts", "body", &mut brand.fonts.body);
+    let folder = Path::new(path).parent().unwrap_or(Path::new(""));
+    brand.logo = custom["logo"].as_str().filter(|logo| !logo.is_empty()).map(|logo| path_string(folder.join(logo)));
+    Ok(brand)
+}
