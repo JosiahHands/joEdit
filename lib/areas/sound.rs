@@ -40,49 +40,94 @@ pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
         args.extend(strings!["-t", (to - from).max(0.01)]);
     }
     args.extend(strings!["-vn", "-ac", "2", "-ar", RATE, "-f", "f32le", "-"]);
-    let bytes = run_bytes("ffmpeg", &args)?;
-    // left, right, left, right ... (4 bytes each)
-    let (mut left, mut right) = (Vec::with_capacity(bytes.len() / 8), Vec::with_capacity(bytes.len() / 8));
-    for frame in bytes.chunks_exact(8) {
-        left.push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
-        right.push(f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]));
+    // Read as it comes (not all bytes first), so a long sound is in memory once, not twice.
+    let mut child = std::process::Command::new(FFMPEG.as_str())
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let errors = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
+            text
+        })
+    });
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut block = vec![0u8; 1 << 16];
+        let mut carry: Vec<u8> = Vec::new();
+        loop {
+            let count = std::io::Read::read(&mut stdout, &mut block)?;
+            if count == 0 {
+                break;
+            }
+            carry.extend_from_slice(&block[..count]);
+            // left, right, left, right ... (4 bytes each)
+            let whole = carry.len() / 8 * 8;
+            for frame in carry[..whole].chunks_exact(8) {
+                left.push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
+                right.push(f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]));
+            }
+            carry.drain(..whole);
+        }
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        let why = errors.and_then(|e| e.join().ok()).unwrap_or_default();
+        bail!("ffmpeg failed: {}", why.trim());
     }
     Ok(vec![left, right])
 }
 
 /// Write channels as a 32-bit float WAV file (no clipping before the final loudness step). rate: usually RATE.
+/// Written a little at a time, so a long sound is not copied into memory again.
 pub fn write_wav(output: &str, channels: &[Vec<f32>], rate: u32) -> Result<()> {
-    let frames = channels.first().map_or(0, Vec::len);
+    let refs: Vec<&[f32]> = channels.iter().map(Vec::as_slice).collect();
+    write_wav_slices(output, &refs, rate)
+}
+
+// write_wav for borrowed channels (a rendered Web Audio buffer).
+fn write_wav_slices(output: &str, channels: &[&[f32]], rate: u32) -> Result<()> {
+    use std::io::Write;
+    let frames = channels.first().map_or(0, |c| c.len());
     let count = channels.len() as u32;
     let size = (frames * channels.len() * 4) as u32;
-    let mut data = Vec::with_capacity(44 + size as usize);
-    data.extend_from_slice(b"RIFF");
-    data.extend_from_slice(&(36 + size).to_le_bytes());
-    data.extend_from_slice(b"WAVEfmt ");
-    data.extend_from_slice(&16u32.to_le_bytes());
-    data.extend_from_slice(&3u16.to_le_bytes()); // 3 = float numbers
-    data.extend_from_slice(&(count as u16).to_le_bytes());
-    data.extend_from_slice(&rate.to_le_bytes());
-    data.extend_from_slice(&(rate * count * 4).to_le_bytes());
-    data.extend_from_slice(&((count * 4) as u16).to_le_bytes());
-    data.extend_from_slice(&32u16.to_le_bytes());
-    data.extend_from_slice(b"data");
-    data.extend_from_slice(&size.to_le_bytes());
+    let mut data = std::io::BufWriter::new(fs::File::create(output)?);
+    data.write_all(b"RIFF")?;
+    data.write_all(&(36 + size).to_le_bytes())?;
+    data.write_all(b"WAVEfmt ")?;
+    data.write_all(&16u32.to_le_bytes())?;
+    data.write_all(&3u16.to_le_bytes())?; // 3 = float numbers
+    data.write_all(&(count as u16).to_le_bytes())?;
+    data.write_all(&rate.to_le_bytes())?;
+    data.write_all(&(rate * count * 4).to_le_bytes())?;
+    data.write_all(&((count * 4) as u16).to_le_bytes())?;
+    data.write_all(&32u16.to_le_bytes())?;
+    data.write_all(b"data")?;
+    data.write_all(&size.to_le_bytes())?;
     // Channels interleaved: left, right, left, right ...
     for i in 0..frames {
         for channel in channels {
-            data.extend_from_slice(&channel.get(i).copied().unwrap_or(0.0).to_le_bytes());
+            data.write_all(&channel.get(i).copied().unwrap_or(0.0).to_le_bytes())?;
         }
     }
-    fs::write(output, data)?;
+    data.flush()?;
     Ok(())
 }
 
 /// Save channels (at RATE) in any sound format (by the output's extension).
 pub fn save_sound(channels: &[Vec<f32>], output: &str) -> Result<()> {
+    let refs: Vec<&[f32]> = channels.iter().map(Vec::as_slice).collect();
+    save_slices(&refs, output)
+}
+
+// save_sound for borrowed channels.
+fn save_slices(channels: &[&[f32]], output: &str) -> Result<()> {
     with_temp_dir(|folder| {
         let raw = file_in(folder, "sound.wav");
-        write_wav(&raw, channels, RATE)?;
+        write_wav_slices(&raw, channels, RATE)?;
         let mut args = strings!["-i", raw];
         if output.to_lowercase().ends_with(".wav") {
             args.extend(strings!["-c:a", "pcm_s16le"]);
@@ -268,7 +313,7 @@ pub fn match_reference(input: &str, output: &str, reference: &str, strength: f64
     let gains: Vec<f64> = before.iter().zip(&target).map(|(level, goal)| round_to(((goal - level) * strength).clamp(-12.0, 12.0), 1)).collect();
     let filter: Vec<String> = BAND_CENTERS.iter().zip(&gains).map(|(center, gain)| format!("equalizer=f={center}:t=o:w=1:g={gain}")).collect();
     // A video keeps its picture as it is.
-    ffmpeg(&strings!["-i", input, "-af", format!("{},alimiter=limit=0.95", filter.join(",")), "-c:v", "copy", output])?;
+    edit_sound(input, output, &[], &format!("{},alimiter=limit=0.95:latency=1", filter.join(",")), true, &[])?;
     let after = band_levels(&mono_of(output)?, RATE)?;
     let named = |values: &[f64]| BAND_CENTERS.iter().zip(values).map(|(c, v)| (band_name(*c), json!(v))).collect::<Map<String, Value>>();
     answer(json!({ "before": named(&before), "reference": named(&target), "after": named(&after), "gains": named(&gains) }))
@@ -428,7 +473,9 @@ pub fn fx(input: &str, output: &str, options: &FxOptions) -> Result<Answer> {
         },
         None => None,
     };
-    let has_picture = probe(input)?.streams.iter().any(|s| s.codec_type == "video" && s.disposition.attached_pic == 0);
+    let probed = probe(input)?;
+    let picture = probed.streams.iter().find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0).filter(|_| !has_extension(output, SOUND_FILES));
+    let has_picture = picture.is_some();
     let dry = decode(input, 0.0, None)?;
     // A sound file gets room for the echo to ring out; a video keeps its length.
     let tail = match &reverb {
@@ -502,14 +549,27 @@ pub fn fx(input: &str, output: &str, options: &FxOptions) -> Result<Answer> {
     // Keep the same average loudness as before, without clipping.
     let gain = (rms(&dry) / rms(&result).max(1e-9)) as f32;
     result.iter_mut().flatten().for_each(|v| *v = (*v * gain).clamp(-0.99, 0.99));
-    if !has_picture {
-        save_sound(&result, output)?;
-    } else {
-        with_temp_dir(|folder| {
+    // A video keeps its length, so the echo is cut at its end: a short fade there, not a hard stop.
+    if has_picture && reverb.is_some() {
+        let fade = (0.3 * f64::from(RATE)) as usize;
+        for channel in &mut result {
+            let length = channel.len();
+            for (k, v) in channel[length.saturating_sub(fade)..].iter_mut().enumerate() {
+                *v *= 1.0 - k as f32 / fade as f32;
+            }
+        }
+    }
+    match picture {
+        None => save_sound(&result, output)?,
+        Some(picture) => with_temp_dir(|folder| {
             let sound = file_in(folder, "sound.wav");
             write_wav(&sound, &result, RATE)?;
-            ffmpeg(&strings!["-i", input, "-i", sound, "-map", "0:v", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", output])
-        })?;
+            let mut args = strings!["-i", input, "-i", sound, "-map", "0:v:0", "-map", "1:a:0"];
+            args.extend(picture_args(picture, output, true));
+            args.extend(sound_codec(output));
+            args.extend(strings!["-shortest", output]);
+            ffmpeg(&args)
+        })?,
     }
     let mut result = Answer::new();
     if let Some(reverb) = reverb {
@@ -1626,6 +1686,10 @@ impl rquickjs::loader::Loader for ScriptFiles {
 fn run_design_script(ctx: &OfflineAudioContext, script: &str, source: &str, duration: f64) -> Result<()> {
     let runtime = rquickjs::Runtime::new()?;
     runtime.set_loader(ScriptFiles, ScriptFiles);
+    // A script that never ends (an endless loop) is stopped after a time budget instead of hanging forever.
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs_f64(DESIGN_SECONDS);
+    runtime.set_interrupt_handler(Some(Box::new(move || started.elapsed() > budget)));
     let context = rquickjs::Context::full(&runtime)?;
     let studio = Rc::new(RefCell::new(Studio { base: ctx.base().clone(), nodes: vec![Node::Destination(ctx.destination())], listener: Default::default() }));
     let name = path_string(tidy_path(&std::path::absolute(script)?));
@@ -1644,15 +1708,25 @@ fn run_design_script(ctx: &OfflineAudioContext, script: &str, source: &str, dura
         let run: Function = js.globals().get("__design").map_err(fail)?;
         let length = ((duration * f64::from(RATE)).ceil()).max(1.0);
         let done: Promise = run.call((make, duration, length)).map_err(fail)?;
-        done.finish::<()>().map_err(fail)
+        done.finish::<()>().map_err(|error| {
+            if started.elapsed() > budget {
+                anyhow!("The design script ran for more than {DESIGN_SECONDS} seconds and was stopped (an endless loop?).")
+            } else {
+                fail(error)
+            }
+        })
     })
 }
+
+// How long a design script may run (building its sounds; rendering them comes after).
+const DESIGN_SECONDS: f64 = 120.0;
 
 // ---------- The mixer ----------
 
 /// One sound placed on a timeline (JSON: { "file", "at", "from", "to", "volume", "fadeIn", "fadeOut", "loop", "pan", "reverb", "role" }).
+/// A negative `at` starts the clip that far into its file (it is heard from the start of the mix).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Clip {
     pub file: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1695,34 +1769,46 @@ pub struct Mixed {
 struct Voice<'a> {
     data: &'a Channels,
     at: f64,
-    volume: f64,
 }
 
-// When people speak, from the voices' loudness every 50 ms: [start, end] in seconds.
+// When people speak, from each voice's loudness every 50 ms: [start, end] in seconds.
+// Each voice is judged against its own level (a quiet lavalier at -40 LUFS ducks the music as well as a loud one):
+// speech is a moment within 20 dB of that voice's loud parts (its 95th percentile) and well above its room tone.
 // Pauses shorter than 1.2 s count as speech, so the music does not pump up and down between sentences.
 fn speech_times(voices: &[Voice], length: f64) -> Vec<[f64; 2]> {
     const STEP: f64 = 0.05;
     let bins = (length / STEP).ceil() as usize + 1;
-    let (mut energy, mut counts) = (vec![0.0f64; bins], vec![0.0f64; bins]);
+    let mut speaking = vec![false; bins];
     for voice in voices {
         let (left, right) = (&voice.data[0], &voice.data[1]);
-        for i in (0..left.len()).step_by(4) {
-            let bin = ((voice.at + i as f64 / f64::from(RATE)) / STEP).floor();
-            if bin >= bins as f64 {
-                break;
+        let per_bin = (STEP * f64::from(RATE)) as usize;
+        let levels: Vec<f64> = left
+            .chunks(per_bin)
+            .zip(right.chunks(per_bin))
+            .map(|(l, r)| {
+                let sum: f64 = l.iter().zip(r).step_by(4).map(|(a, b)| (f64::from(*a + *b) / 2.0).powi(2)).sum();
+                (sum / (l.len().div_ceil(4)) as f64).sqrt()
+            })
+            .collect();
+        let mut sounding: Vec<f64> = levels.iter().copied().filter(|l| *l > 1e-5).collect();
+        if sounding.is_empty() {
+            continue;
+        }
+        sounding.sort_by(f64::total_cmp);
+        let at = |part: f64| sounding[((sounding.len() - 1) as f64 * part) as usize];
+        let (loud, room) = (at(0.95), at(0.1));
+        // 20 dB under the loud parts, at least 6 dB over the room tone, never under -60 dBFS.
+        let threshold = (loud * 0.1).max(room * 2.0).min(loud * 0.5).max(0.001);
+        for (n, level) in levels.iter().enumerate() {
+            let bin = ((voice.at + n as f64 * STEP) / STEP).round();
+            if *level >= threshold && bin >= 0.0 && (bin as usize) < bins {
+                speaking[bin as usize] = true;
             }
-            if bin < 0.0 {
-                continue;
-            }
-            let v = f64::from(left[i] + right[i]) / 2.0 * voice.volume;
-            energy[bin as usize] += v * v;
-            counts[bin as usize] += 1.0;
         }
     }
     let mut times: Vec<[f64; 2]> = Vec::new();
-    for bin in 0..bins {
-        // About -34 dB: quiet room tone stays under it, speech goes over it.
-        if counts[bin] == 0.0 || (energy[bin] / counts[bin]).sqrt() < 0.02 {
+    for (bin, on) in speaking.iter().enumerate() {
+        if !on {
             continue;
         }
         let start = bin as f64 * STEP;
@@ -1735,25 +1821,91 @@ fn speech_times(voices: &[Voice], length: f64) -> Vec<[f64; 2]> {
     times
 }
 
+// A clip's settings must make sense (a timeline is written by hand; the CLI's flags are checked the same way).
+fn check_clip(clip: &Clip) -> Result<()> {
+    let name = &clip.file;
+    if clip.from.is_some_and(|f| f < 0.0) {
+        bail!("{name}: \"from\" must be 0 or more.");
+    }
+    if let (Some(from), Some(to)) = (clip.from, clip.to)
+        && to <= from
+    {
+        bail!("{name}: \"to\" ({to}) must be after \"from\" ({from}).");
+    }
+    if clip.to.is_some_and(|t| t <= 0.0) {
+        bail!("{name}: \"to\" must be more than 0.");
+    }
+    if clip.volume.is_some_and(|v| !(0.0..=10.0).contains(&v)) {
+        bail!("{name}: \"volume\" is 0 (silent) to 10 (1 = as it is).");
+    }
+    if clip.pan.is_some_and(|p| !(-1.0..=1.0).contains(&p)) {
+        bail!("{name}: \"pan\" is -1 (left) to 1 (right).");
+    }
+    if clip.fade_in.is_some_and(|f| f < 0.0) || clip.fade_out.is_some_and(|f| f < 0.0) {
+        bail!("{name}: \"fadeIn\" and \"fadeOut\" are seconds, 0 or more.");
+    }
+    if let Some(role) = &clip.role
+        && !["voice", "music", "effect"].contains(&role.as_str())
+    {
+        bail!("{name}: \"role\" is \"voice\", \"music\" or \"effect\" (lowercase), not \"{role}\".");
+    }
+    if let Some(reverb) = &clip.reverb
+        && room(reverb).is_none()
+    {
+        bail!("{name}: unknown reverb \"{reverb}\". Rooms: {}", room_names().join(", "));
+    }
+    Ok(())
+}
+
 /// Mix sounds on a timeline with Web Audio. Music clips dip smoothly a moment before people speak
 /// and come back after (look-ahead ducking), by `duck` dB. length: the mix's length (default: until the last sound ends).
+/// Only the part of each file that is heard is read, and each sound is held in memory once.
 pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<Mixed> {
     if clips.is_empty() {
         bail!("Nothing to mix.");
     }
-    let decoded = clips.iter().map(|clip| decode(&clip.file, clip.from.unwrap_or(0.0), clip.to)).collect::<Result<Vec<_>>>()?;
-    let seconds = |n: usize| decoded[n][0].len() as f64 / f64::from(RATE);
-    let length = options.length.unwrap_or_else(|| clips.iter().enumerate().map(|(n, clip)| clip.at.unwrap_or(0.0) + seconds(n)).fold(f64::NEG_INFINITY, f64::max));
+    if options.duck.is_some_and(|d| !(0.0..=60.0).contains(&d)) {
+        bail!("--duck is 0 to 60 dB.");
+    }
+    if options.length.is_some_and(|l| l <= 0.0) {
+        bail!("--length must be more than 0.");
+    }
+    // A negative `at` starts that far into the file.
+    let clips: Vec<Clip> = clips
+        .iter()
+        .map(|clip| match clip.at.filter(|at| *at < 0.0) {
+            Some(at) => Clip { at: Some(0.0), from: Some(clip.from.unwrap_or(0.0) - at), ..clip.clone() },
+            None => clip.clone(),
+        })
+        .collect();
+    for clip in &clips {
+        check_clip(clip)?;
+    }
+    let mut decoded = Vec::new();
+    for clip in &clips {
+        let from = clip.from.unwrap_or(0.0);
+        // A clip that plays once needs no more than the mix's length after it starts.
+        let heard = options.length.filter(|_| !clip.repeat.unwrap_or(false)).map(|length| from + (length - clip.at.unwrap_or(0.0)).max(0.01));
+        let to = match (clip.to, heard) {
+            (Some(to), Some(heard)) => Some(to.min(heard)),
+            (to, heard) => to.or(heard),
+        };
+        decoded.push(decode(&clip.file, from, to)?);
+    }
+    let seconds: Vec<f64> = decoded.iter().map(|d| d[0].len() as f64 / f64::from(RATE)).collect();
+    let length = options.length.unwrap_or_else(|| clips.iter().enumerate().map(|(n, clip)| clip.at.unwrap_or(0.0) + seconds[n]).fold(f64::NEG_INFINITY, f64::max));
     let voices: Vec<Voice> = clips
         .iter()
         .enumerate()
-        .filter(|(_, clip)| clip.role.as_deref().unwrap_or("voice") == "voice")
-        .map(|(n, clip)| Voice { data: &decoded[n], at: clip.at.unwrap_or(0.0), volume: clip.volume.unwrap_or(1.0) })
+        .filter(|(_, clip)| clip.role.as_deref().unwrap_or("voice") == "voice" && clip.volume != Some(0.0))
+        .map(|(n, clip)| Voice { data: &decoded[n], at: clip.at.unwrap_or(0.0) })
         .collect();
     let speech = speech_times(&voices, length);
     let low = 10f64.powf(-options.duck.unwrap_or(12.0) / 20.0) as f32;
+    // Each decoded sound moves into its Web Audio buffer (no copy).
+    let mut buffers: Vec<Option<AudioBuffer>> = decoded.into_iter().map(|channels| Some(AudioBuffer::from(channels, RATE as f32))).collect();
 
-    let mut channels = render_audio(length, |ctx| {
+    let rendered = render_buffer(length, |ctx| {
         // The music bus: everything with role "music" goes through one volume that the speech times move.
         let music = ctx.create_gain();
         music.gain().set_value_at_time(1.0, 0.0);
@@ -1768,12 +1920,13 @@ pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<M
         for (n, clip) in clips.iter().enumerate() {
             let at = clip.at.unwrap_or(0.0);
             let repeat = clip.repeat.unwrap_or(false);
-            let plays = if repeat { length - at } else { seconds(n).min(length - at) };
-            if plays <= 0.0 {
+            let plays = if repeat { length - at } else { seconds[n].min(length - at) };
+            let Some(buffer) = buffers[n].take() else { continue };
+            if plays <= 0.0 || buffer.length() == 0 {
                 continue;
             }
             let mut source = ctx.create_buffer_source();
-            source.set_buffer(audio_buffer(ctx, &decoded[n]));
+            source.set_buffer(buffer);
             source.set_loop(repeat);
             // Volume with fades in and out.
             let volume = clip.volume.unwrap_or(1.0) as f32;
@@ -1809,12 +1962,25 @@ pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<M
         Ok(())
     })?;
     // Many loud sounds together can go over the top: bring the whole mix down just enough.
-    let loudest = channels.iter().flatten().fold(0.0f32, |most, v| most.max(v.abs()));
+    let channels: Vec<&[f32]> = (0..2).map(|c| rendered.get_channel_data(c)).collect();
+    let loudest = channels.iter().flat_map(|c| c.iter()).fold(0.0f32, |most, v| most.max(v.abs()));
     if loudest > 0.97 {
-        set_peak(&mut channels, 0.97);
+        let gain = 0.97 / loudest;
+        let scaled: Channels = channels.iter().map(|c| c.iter().map(|v| v * gain).collect()).collect();
+        drop(rendered);
+        save_sound(&scaled, output)?;
+    } else {
+        save_slices(&channels, output)?;
     }
-    save_sound(&channels, output)?;
     Ok(Mixed { length: round(length), speech: speech.iter().map(|[s, e]| [round(*s), round(*e)]).collect() })
+}
+
+// render_audio, giving the rendered Web Audio buffer itself (no copy of the whole mix).
+fn render_buffer(seconds: f64, build: impl FnOnce(&OfflineAudioContext) -> Result<()>) -> Result<AudioBuffer> {
+    let length = ((seconds * f64::from(RATE)).ceil() as usize).max(1);
+    let mut ctx = OfflineAudioContext::new(2, length, RATE as f32);
+    build(&ctx)?;
+    Ok(ctx.start_rendering_sync())
 }
 
 // ---------- Simple edits ----------
@@ -1841,26 +2007,106 @@ pub fn info(input: &str) -> Result<SoundInfo> {
     })
 }
 
-/// Keep only the part between start and end (in seconds).
+const SOUND_FILES: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff", "wma"];
+
+// Run a sound edit: `filter` on the first sound track. A video keeps its picture: copied as it is (no slow
+// re-encode, no quality loss) when the output's container takes it, encoded when it does not (.webm needs VP9),
+// left out for a sound output. copy: false when the edit changes the timing (trim), so the picture is cut exactly too.
+fn edit_sound(input: &str, output: &str, before_input: &[String], filter: &str, copy: bool, extra: &[String]) -> Result<()> {
+    let data = probe(&require_file(input)?)?;
+    if data.audio().is_none() {
+        bail!("No audio in {input}.");
+    }
+    let picture = data.streams.iter().find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0);
+    let mut args: Vec<String> = before_input.to_vec();
+    args.extend(strings!["-i", input]);
+    args.extend(extra.iter().cloned());
+    if let Some(picture) = picture.filter(|_| !has_extension(output, SOUND_FILES)) {
+        args.extend(strings!["-map", "0:v:0", "-map", "0:a:0"]);
+        args.extend(picture_args(picture, output, copy));
+    } else if picture.is_some() {
+        args.extend(strings!["-map", "0:a:0", "-vn"]);
+    }
+    if !filter.is_empty() {
+        args.extend(strings!["-filter:a", filter]);
+    }
+    args.extend(sound_codec(output));
+    args.push(output.to_string());
+    ffmpeg(&args)
+}
+
+// How a video's picture goes into the output of a sound edit: copied when the container takes it as it is
+// (and copy is allowed), else encoded so every player plays it (8-bit 4:2:0, even size).
+fn picture_args(picture: &Stream, output: &str, copy: bool) -> Vec<String> {
+    let codec = picture.codec_name.as_str();
+    let pix = picture.pix_fmt.as_deref().unwrap_or("");
+    let fits = if has_extension(output, &["mkv"]) {
+        true
+    } else if has_extension(output, &["webm"]) {
+        ["vp8", "vp9", "av1"].contains(&codec)
+    } else {
+        has_extension(output, &["mp4", "m4v", "mov"]) && ["h264", "hevc", "av1"].contains(&codec) && !pix.contains("10") && !pix.starts_with("yuv444")
+    };
+    if copy && fits {
+        strings!["-c:v", "copy"]
+    } else {
+        let mut args = strings!["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"];
+        args.extend(video_encoder(output, false, false));
+        args
+    }
+}
+
+// The sound encoder for an output: AAC 192k in video files, Opus in .webm, 16-bit for .wav, ffmpeg's choice otherwise.
+fn sound_codec(output: &str) -> Vec<String> {
+    if has_extension(output, &["webm"]) {
+        strings!["-c:a", "libopus", "-b:a", "160k"]
+    } else if has_extension(output, &["mp4", "m4v", "mov", "m4a"]) {
+        strings!["-c:a", "aac", "-b:a", "192k"]
+    } else if has_extension(output, &["wav"]) {
+        strings!["-c:a", "pcm_s16le"]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Keep only the part between start and end (in seconds). ffmpeg jumps straight to the start (fast on long files).
 pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
+    if start < 0.0 {
+        bail!("--start must be 0 or more.");
+    }
     if end <= start {
         bail!("--end must be bigger than --start.");
     }
-    ffmpeg(&strings!["-i", input, "-ss", start, "-to", end, output])
+    let length = info(input)?.duration;
+    if start >= length {
+        bail!("--start {start} is after the end of the sound ({}s).", round(length));
+    }
+    edit_sound(input, output, &strings!["-ss", start], "", false, &strings!["-t", end.min(length) - start])
 }
 
-/// Change the loudness: 2 = twice as loud, 0.5 = half as loud.
+/// Change the loudness: 2 = twice as loud, 0.5 = half as loud. Louder sound never clips: a limiter holds the
+/// peaks just under the top (-0.3 dB) instead of cutting them flat.
 pub fn volume(input: &str, output: &str, factor: f64) -> Result<()> {
-    if factor < 0.0 {
-        bail!("--factor must be 0 or more.");
+    if !(0.0..=100.0).contains(&factor) {
+        bail!("--factor must be 0 to 100.");
     }
-    ffmpeg(&strings!["-i", input, "-filter:a", format!("volume={factor}"), output])
+    let limiter = if factor > 1.0 { ",alimiter=limit=0.966:level=false:latency=1" } else { "" };
+    edit_sound(input, output, &[], &format!("volume={factor}{limiter}"), true, &[])
+}
+
+/// The loudest sample of a sound in dB (0 = the top, where it clips).
+pub fn peak_db(input: &str) -> Result<f64> {
+    let log = analyze(input, "audio", "volumedetect")?;
+    Ok(regex::Regex::new(r"max_volume: (-?[\d.]+|-inf) dB")?.captures(&log).map_or(-100.0, |found| if &found[1] == "-inf" { -100.0 } else { js_number(&found[1]) }))
 }
 
 /// Fade in at the start and/or fade out at the end (in seconds).
 pub fn fade(input: &str, output: &str, fade_in: f64, fade_out: f64) -> Result<()> {
     if fade_in == 0.0 && fade_out == 0.0 {
         bail!("Give --in, --out, or both.");
+    }
+    if fade_in < 0.0 || fade_out < 0.0 {
+        bail!("--in and --out are seconds, 0 or more.");
     }
     let mut filters = Vec::new();
     if fade_in != 0.0 {
@@ -1870,7 +2116,7 @@ pub fn fade(input: &str, output: &str, fade_in: f64, fade_out: f64) -> Result<()
         let start = (info(input)?.duration - fade_out).max(0.0);
         filters.push(format!("afade=t=out:st={start}:d={fade_out}"));
     }
-    ffmpeg(&strings!["-i", input, "-filter:a", filters.join(","), output])
+    edit_sound(input, output, &[], &filters.join(","), true, &[])
 }
 
 /// Faster or slower, keeping the pitch. 2 = twice as fast, 0.5 = half speed.
@@ -1878,7 +2124,7 @@ pub fn speed(input: &str, output: &str, factor: f64) -> Result<()> {
     if !(0.5..=100.0).contains(&factor) {
         bail!("--factor must be between 0.5 and 100.");
     }
-    ffmpeg(&strings!["-i", input, "-filter:a", format!("atempo={factor}"), output])
+    edit_sound(input, output, &[], &format!("atempo={factor}"), true, &[])
 }
 
 /// Higher or lower by semitones, keeping the length. 12 semitones = one octave up, -12 = one octave down.
@@ -1890,41 +2136,71 @@ pub fn pitch(input: &str, output: &str, semitones: f64) -> Result<()> {
     let ratio = 2f64.powf(semitones / 12.0);
     // Play faster/slower (changes pitch and length), then fix the length back with atempo.
     let filter = format!("asetrate={},aresample={rate},atempo={}", js_round(rate * ratio), 1.0 / ratio);
-    ffmpeg(&strings!["-i", input, "-filter:a", filter, output])
+    edit_sound(input, output, &[], &filter, true, &[])
 }
 
 /// Play backwards.
 pub fn reverse(input: &str, output: &str) -> Result<()> {
-    ffmpeg(&["-i", input, "-filter:a", "areverse", output])
+    edit_sound(input, output, &[], "areverse", true, &[])
 }
 
-/// Make the loudness even and standard for online video: -14 LUFS, peaks below -1.5 dB.
-/// Two passes: first measure the sound, then apply one exact correction (accurate even for short clips).
-/// Silence (quieter than -60 LUFS) is left as it is. Answers { lufs }: the loudness it measured.
+/// Make the loudness even and standard for online video: -14 LUFS, peaks below -1.5 dB (see `normalize_to`).
 pub fn normalize(input: &str, output: &str) -> Result<Answer> {
-    let target = "I=-14:TP=-1.5:LRA=11";
-    // Pass 1: measure. loudnorm prints its measurements as JSON at the end of the log.
-    let log = analyze(input, "audio", &format!("loudnorm={target}:print_format=json"))?;
-    let (open, close) = (log.rfind('{').unwrap_or(0), log.rfind('}').map(|i| i + 1).unwrap_or(0));
-    let measured: Value = serde_json::from_str(log.get(open..close).unwrap_or("{}")).unwrap_or(Value::Null);
-    let field = |name: &str| measured[name].as_str().unwrap_or("").to_string();
-    let lufs = js_number(&field("input_i"));
-    if lufs.is_nan() || lufs <= -60.0 {
-        ffmpeg(&["-i", input, "-ar", "48000", output])?;
-        return answer(json!({ "lufs": if lufs.is_finite() { lufs } else { -70.0 } }));
+    normalize_to(input, output, -14.0, -1.5)
+}
+
+/// Make the loudness `lufs` (-14 online video, -16 podcasts, -23 broadcast) with true peaks below `peak` dB.
+/// The sound is measured, turned up or down by the difference, and a true-peak limiter (at 4x the sample rate)
+/// holds the peaks 0.5 dB under `peak`, so they stay under it after AAC/MP3 encoding too. A sound with a few loud
+/// bangs is limited, never left quieter than asked. The result is measured: Answers { lufs (the input's loudness),
+/// before, after, peak (after, dBTP), reached } and a warning when it ends up more than 1 LU from the target.
+/// Silence (quieter than -60 LUFS) is left as it is. A video keeps its picture as it is.
+pub fn normalize_to(input: &str, output: &str, lufs: f64, peak: f64) -> Result<Answer> {
+    if !(-40.0..=-5.0).contains(&lufs) {
+        bail!("--lufs is -40 to -5 (-14 online video, -16 podcasts, -23 broadcast).");
     }
-    // Pass 2: correct, using the measurements.
-    let filter = format!(
-        "loudnorm={target}:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
-        field("input_i"),
-        field("input_tp"),
-        field("input_lra"),
-        field("input_thresh"),
-        field("target_offset")
-    );
-    // loudnorm works at a very high sample rate inside, so set a normal one (48000) for the output.
-    ffmpeg(&strings!["-i", input, "-filter:a", filter, "-ar", "48000", output])?;
-    answer(json!({ "lufs": lufs }))
+    if !(-9.0..=0.0).contains(&peak) {
+        bail!("--peak is -9 to 0 dB (true peak).");
+    }
+    let before = crate::areas::listen::loudness(input)?;
+    if before.lufs <= -60.0 {
+        edit_sound(input, output, &[], "aresample=48000", true, &[])?;
+        return answer(json!({ "lufs": before.lufs, "before": before.lufs, "after": before.lufs, "peak": before.peak, "reached": false, "warning": "The sound is silent (or too short to measure), so it was left as it is." }));
+    }
+    let level = |gain: f64, ceiling: f64| {
+        let limit = 10f64.powf(ceiling / 20.0);
+        format!("aformat=sample_fmts=flt,volume={}dB,aresample=192000,alimiter=limit={limit:.4}:level=false:latency=1,aresample=48000", round_to(gain, 2))
+    };
+    // When a few loud bangs set the measured loudness, limiting them lowers it: the gain is found by measuring
+    // the limited sound (quick, nothing is written) until it lands on the target.
+    let mut ceiling = peak - 0.5;
+    let mut gain = lufs - before.lufs;
+    for _ in 0..5 {
+        let log = analyze(input, "audio", &format!("{},ebur128", level(gain, ceiling)))?;
+        let summary = &log[log.rfind("Summary:").unwrap_or(0)..];
+        let measured = regex::Regex::new(r"I:\s+(-?[\d.]+) LUFS")?.captures(summary).map_or(lufs, |c| js_number(&c[1]));
+        if (measured - lufs).abs() <= 0.3 || gain >= 40.0 {
+            break;
+        }
+        gain = (gain + lufs - measured).min(40.0);
+    }
+    edit_sound(input, output, &[], &level(gain, ceiling), true, &[])?;
+    let mut after = crate::areas::listen::loudness(output)?;
+    // Lossy encoders (AAC, MP3) can push dense music's peaks up by a decibel or more: lower the ceiling by that much.
+    for _ in 0..3 {
+        if after.peak <= peak {
+            break;
+        }
+        ceiling -= after.peak - peak + 0.2;
+        edit_sound(input, output, &[], &level(gain, ceiling), true, &[])?;
+        after = crate::areas::listen::loudness(output)?;
+    }
+    let reached = (after.lufs - lufs).abs() <= 1.0;
+    let mut result = json!({ "lufs": before.lufs, "before": before.lufs, "after": after.lufs, "peak": after.peak, "reached": reached });
+    if !reached {
+        result["warning"] = json!(format!("It ended at {} LUFS, not {lufs}: the sound is very peaky. Try sound fx --voice podcast (a compressor) first.", after.lufs));
+    }
+    answer(result)
 }
 
 /// Repeat the sound `times` times in a row.
@@ -1941,10 +2217,10 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
         bail!("Give at least 2 inputs.");
     }
     for input in inputs {
-        require_file(input)?;
+        info(&require_file(input)?)?;
     }
-    // Give every input the same sample rate and channels so they can be joined.
-    let mut parts: Vec<String> = (0..inputs.len()).map(|n| format!("[{n}:a]aresample=44100,aformat=channel_layouts=stereo[a{n}]")).collect();
+    // Give every input the same sample rate (48000, like the rest of joEdit) and channels so they can be joined.
+    let mut parts: Vec<String> = (0..inputs.len()).map(|n| format!("[{n}:a]aresample={RATE},aformat=channel_layouts=stereo[a{n}]")).collect();
     let labels: String = (0..inputs.len()).map(|n| format!("[a{n}]")).collect();
     parts.push(format!("{labels}concat=n={}:v=0:a=1[out]", inputs.len()));
     let mut args: Vec<String> = inputs.iter().flat_map(|file| strings!["-i", file]).collect();
@@ -1966,7 +2242,11 @@ pub fn tone(output: &str, frequency: f64, duration: f64) -> Result<()> {
     if duration <= 0.0 {
         bail!("--duration must be more than 0.");
     }
-    ffmpeg(&strings!["-f", "lavfi", "-i", format!("sine=frequency={frequency}:duration={duration}"), output])
+    // Above half the sample rate a tone folds back to a wrong, lower pitch.
+    if !(1.0..=f64::from(RATE) / 2.0).contains(&frequency) {
+        bail!("--frequency is 1 to {} Hz (people hear about 20 to 20000).", RATE / 2);
+    }
+    ffmpeg(&strings!["-f", "lavfi", "-i", format!("sine=frequency={frequency}:sample_rate={RATE}:duration={duration}"), output])
 }
 
 // ---------- Sound effects (made from scratch, no downloads) ----------
@@ -2062,12 +2342,68 @@ pub fn timeline(json: &str, output: &str, options: &MixOptions) -> Result<Mixed>
 /// Reduce steady background noise (hiss, hum, fan). amount: 1 (gentle) to 40 (strong), in dB.
 /// A video input keeps its picture. Answers { noiseFloor }.
 pub fn denoise(input: &str, output: &str, amount: f64) -> Result<Answer> {
-    // The quietest 50 ms of the file (the gaps between words) tells how loud the noise is.
-    let log = analyze(input, "audio", "aformat=channel_layouts=mono,astats=length=0.05")?;
-    let quietest = regex::Regex::new(r"RMS (?:through|trough) dB: (-?[\d.]+)")?.captures(&log).map_or(-50.0, |found| js_number(&found[1]));
-    let noise_floor = round_to(quietest.clamp(-80.0, -20.0), 1);
-    ffmpeg(&strings!["-i", input, "-af", format!("afftdn=nr={amount}:nf={noise_floor}:tn=1"), "-c:v", "copy", output])?;
-    answer(json!({ "noiseFloor": noise_floor }))
+    if !(1.0..=40.0).contains(&amount) {
+        bail!("--amount is 1 (gentle) to 40 (strong), in dB.");
+    }
+    // The noise is measured in the quietest half second (a pause between words, where only the noise is).
+    let audio = crate::areas::listen::mono_samples(input, 16000, 0.0, None)?;
+    let (start, end, level) = quietest_stretch(&audio, 0.5);
+    let noise_floor = round_to((20.0 * level.max(1e-5).log10()).clamp(-80.0, -20.0), 1);
+    let hum = hum_frequency(&audio[(start * 16000.0) as usize..((end * 16000.0) as usize).min(audio.len())]);
+    // Mains hum (50 or 60 Hz and its overtones) is notched out; denoising alone barely touches it.
+    let notches: String = hum.map(|f0| (1..=4).map(|k| format!(",equalizer=f={}:t=q:w=12:g=-30", f0 * f64::from(k))).collect()).unwrap_or_default();
+    // afftdn's floor sits a little above the measured noise, with a fixed (not tracked) floor: then --amount works
+    // all the way (20 takes a pause's hiss down about 19 dB, 40 about 30) and speech keeps its level.
+    // (With the floor at the measured level and tracking on, it stopped at about 4 dB whatever the amount.)
+    let floor = round_to((noise_floor + 8.0).clamp(-80.0, -20.0), 1);
+    edit_sound(input, output, &[], &format!("afftdn=nr={amount}:nf={floor}:tn=0{notches}"), true, &[])?;
+    answer(json!({ "noiseFloor": noise_floor, "measuredAt": [round(start), round(end)], "hum": hum }))
+}
+
+// The quietest `seconds` of 16 kHz sound (10 ms steps): its start, end and loudness (RMS).
+fn quietest_stretch(audio: &[f32], seconds: f64) -> (f64, f64, f64) {
+    let total = audio.len() as f64 / 16000.0;
+    if total <= seconds * 2.0 {
+        let rms = (audio.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / audio.len().max(1) as f64).sqrt();
+        return (0.0, total, rms);
+    }
+    let steps: Vec<f64> = audio.chunks(160).map(|c| c.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / c.len() as f64).collect();
+    let width = (seconds * 100.0) as usize;
+    let mut sum: f64 = steps[..width].iter().sum();
+    let (mut best, mut best_sum) = (0, f64::INFINITY);
+    for k in 0..=steps.len() - width {
+        if k > 0 {
+            sum += steps[k + width - 1] - steps[k - 1];
+        }
+        // Digital silence (all zeros, e.g. a padded start) is not noise: skip it.
+        if sum < best_sum && sum > 1e-12 * width as f64 {
+            (best, best_sum) = (k, sum);
+        }
+    }
+    let start = best as f64 / 100.0;
+    (start, start + seconds, (best_sum.max(0.0) / width as f64).sqrt())
+}
+
+// Mains hum in a stretch of 16 kHz sound: 50 or 60 Hz when that line stands 12 dB above its neighbours.
+fn hum_frequency(audio: &[f32]) -> Option<f64> {
+    const SIZE: usize = 16384; // about 1 Hz per bin
+    if audio.len() < 4096 {
+        return None;
+    }
+    let mut re: Vec<f64> = (0..SIZE).map(|i| audio.get(i).map_or(0.0, |v| f64::from(*v)) * (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / SIZE as f64).cos())).collect();
+    let mut im = vec![0.0; SIZE];
+    fft(&mut re, &mut im);
+    let power = |hz: f64| {
+        let bin = (hz * SIZE as f64 / 16000.0).round() as usize;
+        (bin.saturating_sub(1)..=bin + 1).map(|b| re[b] * re[b] + im[b] * im[b]).fold(0.0, f64::max)
+    };
+    let stands_out = |hz: f64| {
+        let around = [hz - 8.0, hz - 6.0, hz + 6.0, hz + 8.0].iter().map(|f| power(*f)).sum::<f64>() / 4.0;
+        power(hz) / around.max(1e-20)
+    };
+    let (fifty, sixty) = (stands_out(50.0), stands_out(60.0));
+    let best = if sixty >= fifty { (60.0, sixty) } else { (50.0, fifty) };
+    (best.1 > 10f64.powf(1.2)).then_some(best.0)
 }
 
 /// Turn bass and treble up or down, in dB (e.g. bass 4, treble -2). A video input keeps its picture.
@@ -2075,12 +2411,15 @@ pub fn eq(input: &str, output: &str, bass: f64, treble: f64) -> Result<()> {
     if bass == 0.0 && treble == 0.0 {
         bail!("Give --bass, --treble, or both (in dB, e.g. 4 or -3).");
     }
-    ffmpeg(&strings!["-i", input, "-af", format!("bass=g={bass},treble=g={treble}"), "-c:v", "copy", output])
+    if !(-24.0..=24.0).contains(&bass) || !(-24.0..=24.0).contains(&treble) {
+        bail!("--bass and --treble are -24 to 24 dB.");
+    }
+    edit_sound(input, output, &[], &format!("bass=g={bass},treble=g={treble},alimiter=limit=0.966:level=false:latency=1"), true, &[])
 }
 
 /// Change format based on the output file extension (e.g. .wav → .mp3).
 pub fn convert(input: &str, output: &str) -> Result<()> {
-    ffmpeg(&["-i", input, output])
+    edit_sound(input, output, &[], "", true, &[])
 }
 
 // ---------- Commands ----------
@@ -2106,10 +2445,10 @@ pub fn commands() -> Commands {
         ),
         (
             "volume",
-            Command::new("volume <input> <output> --factor N (2 = louder, 0.5 = quieter)", |a| {
+            Command::new("volume <input> <output> --factor N (2 = louder, 0.5 = quieter; never clips)", |a| {
                 let (input, output) = in_out(a)?;
                 volume(&input, &output, number_flag(a, "factor")?)?;
-                answer(())
+                answer(json!({ "peak": peak_db(&output)? }))
             }),
         ),
         (
@@ -2146,9 +2485,9 @@ pub fn commands() -> Commands {
         ),
         (
             "normalize",
-            Command::new("normalize <input> <output>", |a| {
+            Command::new("normalize <input> <output> [--lufs -14] [--peak -1.5]  (-14 online video, -16 podcasts, -23 broadcast)", |a| {
                 let (input, output) = in_out(a)?;
-                normalize(&input, &output)
+                normalize_to(&input, &output, optional_number_flag(a, "lufs", -14.0)?, optional_number_flag(a, "peak", -1.5)?)
             }),
         ),
         (

@@ -23,20 +23,51 @@ fn subtitles_turns_a_transcript_into_srt_and_vtt_files() {
     ok(&["listen", "subtitles", &file("sub-words.json"), &file("subs.vtt")]);
     let vtt = fs::read_to_string(file("subs.vtt")).unwrap();
     assert!(Regex::new(r"^WEBVTT\n\n00:00:00\.500 --> ").unwrap().is_match(&vtt), "{vtt}");
-    assert_eq!(cli(&["listen", "subtitles", &file("sub-words.json"), &file("subs.txt")]).code, 1);
+    // .txt is the plain text, a cue per line.
+    ok(&["listen", "subtitles", &file("sub-words.json"), &file("subs.txt")]);
+    assert_eq!(fs::read_to_string(file("subs.txt")).unwrap(), "Hello there.\nSecond line\n");
+    assert_eq!(cli(&["listen", "subtitles", &file("sub-words.json"), &file("subs.json")]).code, 1);
 }
 
 #[test]
 fn subtitle_lines_count_characters_like_javascript() {
-    // An emoji is 2 UTF-16 units in JavaScript's .length: "😀😀😀😀 abc" is 12 long, over --max-chars 10.
+    // An emoji is 2 UTF-16 units in JavaScript's .length: "😀😀😀😀 abc" is 12 long, over --max-chars 10,
+    // so it is shown on two lines (one cue); at 12 it fits on one.
     let words = json!({ "words": [
         { "word": "😀😀😀😀", "start": 0.0, "end": 0.4 }, { "word": "abc", "start": 0.5, "end": 0.9 },
     ] });
     fs::write(file("emoji-words.json"), words.to_string()).unwrap();
+    let text_lines = |srt: &str| fs::read_to_string(file(srt)).unwrap().lines().skip(2).take_while(|l| !l.is_empty()).count();
     let result = ok_json(&["listen", "subtitles", &file("emoji-words.json"), &file("emoji.srt"), "--max-chars", "10"]);
-    assert_eq!(result["lines"], 2);
+    assert_eq!((result["lines"].as_u64(), text_lines("emoji.srt")), (Some(1), 2));
     let result = ok_json(&["listen", "subtitles", &file("emoji-words.json"), &file("emoji.srt"), "--max-chars", "12"]);
-    assert_eq!(result["lines"], 1);
+    assert_eq!((result["lines"].as_u64(), text_lines("emoji.srt")), (Some(1), 1));
+}
+
+#[test]
+fn subtitles_break_at_phrases_join_tiny_cues_and_stay_up_a_second() {
+    // Even timing, one sentence of 14 words with a comma in it, then a lone "Yes." right after.
+    let text = "Today we are going to talk about video editing, which is the art of telling stories. Yes.";
+    let words: Vec<serde_json::Value> =
+        text.split(' ').enumerate().map(|(n, w)| json!({ "word": w, "start": n as f64 * 0.3, "end": n as f64 * 0.3 + 0.25 })).collect();
+    fs::write(file("phrase-words.json"), json!({ "words": words }).to_string()).unwrap();
+    ok(&["listen", "subtitles", &file("phrase-words.json"), &file("phrase.srt"), "--max-chars", "32"]);
+    let srt = fs::read_to_string(file("phrase.srt")).unwrap();
+    let cues: Vec<&str> = srt.split("\n\n").filter(|c| !c.trim().is_empty()).collect();
+    // Each cue: at most two lines of 32, and at least 1 s on screen.
+    for cue in &cues {
+        let lines: Vec<&str> = cue.lines().collect();
+        assert!(lines.len() <= 4 && lines[2..].iter().all(|l| l.encode_utf16().count() <= 32), "{cue}");
+        let times: Vec<f64> = Regex::new(r"(\d\d):(\d\d):(\d\d),(\d\d\d)")
+            .unwrap()
+            .captures_iter(lines[1])
+            .map(|c| c[1].parse::<f64>().unwrap() * 3600.0 + c[2].parse::<f64>().unwrap() * 60.0 + c[3].parse::<f64>().unwrap() + c[4].parse::<f64>().unwrap() / 1000.0)
+            .collect();
+        assert!(times[1] - times[0] >= 0.99, "{cue}");
+    }
+    // The one-word "Yes." is not a cue of its own, and the sentence breaks after "editing," (the comma).
+    assert!(!cues.iter().any(|c| c.lines().skip(2).collect::<Vec<_>>().join(" ") == "Yes."), "{srt}");
+    assert!(cues[0].lines().skip(2).collect::<Vec<_>>().join(" ").ends_with("editing,"), "{srt}");
 }
 
 #[test]
