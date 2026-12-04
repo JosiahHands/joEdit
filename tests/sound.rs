@@ -1,0 +1,363 @@
+//! The sound area: edits with FFmpeg, mixing and effects with Web Audio, sound design scripts in QuickJS,
+//! sound effects made from scratch. Run with: cargo test --test sound
+
+mod common;
+
+use common::*;
+use joedit::areas::sound;
+use joedit::core::shared::{FFMPEG, probe};
+use std::fs;
+use std::process::Command;
+use std::sync::LazyLock;
+
+// Files that several tests start from, made once (tests run at the same time, in any order).
+
+// A 2 second 440 Hz tone, made by `sound tone`.
+static TONE: LazyLock<String> = LazyLock::new(|| {
+    ok(&["sound", "tone", &file("tone.wav"), "--frequency", "440", "--duration", "2"]);
+    file("tone.wav")
+});
+
+// sound.mp3 at half volume.
+static QUIET: LazyLock<String> = LazyLock::new(|| {
+    setup();
+    ok(&["sound", "volume", &file("sound.mp3"), &file("quiet.mp3"), "--factor", "0.5"]);
+    file("quiet.mp3")
+});
+
+// sound.mp3 with 2 second fades in and out.
+static FADED: LazyLock<String> = LazyLock::new(|| {
+    setup();
+    ok(&["sound", "fade", &file("sound.mp3"), &file("fade.mp3"), "--in", "2", "--out", "2"]);
+    file("fade.mp3")
+});
+
+// Music: a 6 s low tone. Voice: a 2 s high tone from 2 s to 4 s.
+static DUCK_FILES: LazyLock<(String, String)> = LazyLock::new(|| {
+    ok(&["sound", "tone", &file("duck-music.wav"), "--frequency", "220", "--duration", "6"]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=1000:duration=2", "-af", "adelay=2000|2000,apad=whole_dur=6", &file("duck-voice.wav")]);
+    (file("duck-music.wav"), file("duck-voice.wav"))
+});
+
+// A 440 Hz tone with white noise (hiss) over it.
+static HISS: LazyLock<String> = LazyLock::new(|| {
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=3:c=white:a=0.05", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+        "-filter_complex", "[0][1]amix=inputs=2:normalize=0", &file("hiss.wav"),
+    ]);
+    file("hiss.wav")
+});
+
+fn duration(path: &str) -> f64 {
+    sound::info(path).unwrap().duration
+}
+
+// Mean level in dB of part of a sound (from, length seconds), after a filter ("anull" = none).
+fn level(path: &str, from: f64, length: f64, filter: &str) -> f64 {
+    let output = Command::new(FFMPEG.as_str())
+        .args(["-hide_banner", "-ss", &from.to_string(), "-t", &length.to_string(), "-i", path, "-af", &format!("{filter},volumedetect"), "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    regex::Regex::new(r"mean_volume: (-?[\d.]+) dB").unwrap().captures(&log).map_or(-91.0, |found| found[1].parse().unwrap())
+}
+
+// The loudest moment in dB.
+fn peak(path: &str) -> f64 {
+    let output = Command::new(FFMPEG.as_str()).args(["-hide_banner", "-i", path, "-af", "volumedetect", "-f", "null", "-"]).output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    regex::Regex::new(r"max_volume: (-?[\d.]+) dB").unwrap().captures(&log).map(|found| found[1].parse().unwrap()).unwrap_or(f64::NAN)
+}
+
+#[test]
+fn tone_creates_a_sound() {
+    near(duration(&TONE), 2.0, 0.15);
+}
+
+#[test]
+fn info() {
+    setup();
+    let result = ok_json(&["sound", "info", &file("sound.mp3")]);
+    assert_eq!(result["codec"], "mp3");
+    assert!(result["sampleRate"].as_f64().unwrap() > 0.0);
+    assert!(result["channels"].as_f64().unwrap() >= 1.0);
+    near(result["duration"].as_f64().unwrap(), 5.0, 0.1);
+}
+
+#[test]
+fn info_works_on_a_videos_sound() {
+    setup();
+    near(duration(&file("in.mp4")), 3.0, 0.1);
+}
+
+#[test]
+fn info_fails_when_there_is_no_sound() {
+    setup();
+    assert_eq!(cli(&["sound", "info", &file("silent.mp4")]).code, 1);
+}
+
+#[test]
+fn trim() {
+    setup();
+    ok(&["sound", "trim", &file("sound.mp3"), &file("trim.mp3"), "--start", "1", "--end", "3"]);
+    near(duration(&file("trim.mp3")), 2.0, 0.1);
+}
+
+#[test]
+fn volume_makes_it_louder_and_quieter() {
+    setup();
+    ok(&["sound", "volume", &file("sound.mp3"), &file("loud.mp3"), "--factor", "2"]);
+    let base = loudness(&file("sound.mp3"), 0.0);
+    assert!(loudness(&file("loud.mp3"), 0.0) > base);
+    assert!(loudness(&QUIET, 0.0) < base);
+}
+
+#[test]
+fn fade_in_makes_the_start_quieter() {
+    setup();
+    assert!(loudness(&FADED, 0.5) < loudness(&file("sound.mp3"), 0.5) - 6.0);
+    near(duration(&FADED), 5.0, 0.1);
+}
+
+#[test]
+fn fade_needs_in_or_out() {
+    setup();
+    assert_eq!(cli(&["sound", "fade", &file("sound.mp3"), &file("x-fade.mp3")]).code, 1);
+}
+
+#[test]
+fn speed_2x_halves_duration() {
+    setup();
+    ok(&["sound", "speed", &file("sound.mp3"), &file("fast.mp3"), "--factor", "2"]);
+    near(duration(&file("fast.mp3")), 2.5, 0.1);
+}
+
+#[test]
+fn pitch_keeps_duration() {
+    setup();
+    ok(&["sound", "pitch", &file("sound.mp3"), &file("high.mp3"), "--semitones", "5"]);
+    ok(&["sound", "pitch", &file("sound.mp3"), &file("low.mp3"), "--semitones", "-12"]);
+    near(duration(&file("high.mp3")), 5.0, 0.15);
+    near(duration(&file("low.mp3")), 5.0, 0.15);
+    assert_eq!(cli(&["sound", "pitch", &file("sound.mp3"), &file("x-pitch.mp3"), "--semitones", "20"]).code, 1);
+}
+
+#[test]
+fn reverse() {
+    ok(&["sound", "reverse", &FADED, &file("reverse.mp3")]);
+    near(duration(&file("reverse.mp3")), 5.0, 0.1);
+}
+
+#[test]
+fn normalize() {
+    ok(&["sound", "normalize", &QUIET, &file("norm.wav")]);
+    near(duration(&file("norm.wav")), 5.0, 0.1);
+}
+
+#[test]
+fn loop_3_times() {
+    ok(&["sound", "loop", &TONE, &file("loop.wav"), "--times", "3"]);
+    near(duration(&file("loop.wav")), 6.0, 0.15);
+}
+
+#[test]
+fn concat_different_formats() {
+    setup();
+    ok(&["sound", "concat", &TONE, &file("sound.mp3"), &file("concat.mp3")]);
+    near(duration(&file("concat.mp3")), 7.0, 0.15);
+}
+
+#[test]
+fn mix_lasts_as_long_as_the_longest_input() {
+    setup();
+    ok(&["sound", "mix", &TONE, &file("sound.mp3"), &file("mix.mp3")]);
+    near(duration(&file("mix.mp3")), 5.0, 0.15);
+}
+
+#[test]
+fn convert_to_wav() {
+    setup();
+    ok(&["sound", "convert", &file("sound.mp3"), &file("out.wav")]);
+    assert_eq!(sound::info(&file("out.wav")).unwrap().codec, "pcm_s16le");
+}
+
+#[test]
+fn sfx_makes_every_effect_type_at_an_even_level() {
+    for kind in sound::SFX_TYPES {
+        let path = file(&format!("sfx-{kind}.wav"));
+        let result = ok_json(&["sound", "sfx", &path, "--type", kind]);
+        near(duration(&path), result["duration"].as_f64().unwrap(), 0.05);
+        // Every effect is leveled so its loudest moment is -3 dB.
+        let loudest = peak(&path);
+        assert!((loudest + 3.0).abs() < 0.6, "{kind} peaks at {loudest} dB");
+    }
+    ok(&["sound", "sfx", &file("long-riser.wav"), "--type", "riser", "--duration", "5"]);
+    near(duration(&file("long-riser.wav")), 5.0, 0.05);
+    assert_eq!(cli(&["sound", "sfx", &file("x-sfx.wav"), "--type", "kazoo"]).code, 1);
+}
+
+#[test]
+fn duck_turns_the_music_down_while_the_voice_speaks() {
+    let (music, voice) = &*DUCK_FILES;
+    ok(&["sound", "duck", music, voice, &file("ducked.wav"), "--amount", "12"]);
+    // Measure just the music (low tone) before and during the voice.
+    let music_at = |from: f64| level(&file("ducked.wav"), from, 1.0, "lowpass=f=400");
+    assert!(music_at(0.5) - music_at(2.7) > 6.0, "music before {} dB, under voice {} dB", music_at(0.5), music_at(2.7));
+}
+
+#[test]
+fn duck_starts_dipping_before_the_voice_and_reports_when_people_speak() {
+    let (music, voice) = &*DUCK_FILES;
+    let result = ok_json(&["sound", "duck", music, voice, &file("ducked2.wav")]);
+    let speech = result["speech"].as_array().unwrap();
+    assert_eq!(speech.len(), 1);
+    near(speech[0][0].as_f64().unwrap(), 2.0, 0.1);
+    near(speech[0][1].as_f64().unwrap(), 4.0, 0.1);
+    // Already quieter in the 0.15 s right before the voice starts.
+    assert!(level(&file("ducked2.wav"), 0.5, 0.5, "anull") - level(&file("ducked2.wav"), 1.8, 0.15, "anull") > 4.0, "no look-ahead dip");
+}
+
+#[test]
+fn timeline_places_loops_and_pans_clips_from_json() {
+    let _ = (&*DUCK_FILES, &*TONE);
+    let clips = serde_json::json!([
+        { "file": "duck-music.wav", "role": "music", "loop": true, "volume": 0.5 },
+        { "file": "tone.wav", "at": 3, "pan": -1 },
+    ]);
+    fs::write(file("clips.json"), clips.to_string()).unwrap();
+    let result = ok_json(&["sound", "timeline", &file("clips.json"), &file("timeline.wav"), "--length", "8"]);
+    near(duration(&file("timeline.wav")), 8.0, 0.05);
+    near(result["speech"][0][0].as_f64().unwrap(), 3.0, 0.1);
+    // Looped music is still playing at 7 s; the tone panned left is louder on the left.
+    assert!(level(&file("timeline.wav"), 6.5, 1.0, "anull") > -40.0, "loop stopped");
+    let side = |pan: &str| level(&file("timeline.wav"), 3.2, 1.0, &format!("pan=mono|c0={pan},highpass=f=300"));
+    assert!(side("c0") - side("c1") > 20.0, "pan did not move the tone left");
+}
+
+#[test]
+fn fx_adds_a_room_echo_that_rings_out() {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=600:duration=0.5", &file("blip.wav")]);
+    ok(&["sound", "fx", &file("blip.wav"), &file("blip-hall.wav"), "--reverb", "hall", "--mix", "0.5"]);
+    assert!(duration(&file("blip-hall.wav")) > 2.5, "no tail");
+    assert!(level(&file("blip-hall.wav"), 0.7, 0.5, "anull") > -60.0, "no echo after the sound ends");
+    assert_eq!(cli(&["sound", "fx", &file("blip.wav"), &file("x-fx.wav"), "--reverb", "bathroom"]).code, 1);
+    assert_eq!(cli(&["sound", "fx", &file("blip.wav"), &file("x-fx.wav")]).code, 1);
+}
+
+#[test]
+fn fx_telephone_voice_cuts_the_lows_video_keeps_its_picture() {
+    setup();
+    // A low hum and a mid tone: the telephone keeps the mid tone and loses the hum.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=120:duration=3", "-f", "lavfi", "-i", "sine=frequency=1500:duration=3",
+        "-filter_complex", "[0][1]amix=inputs=2", &file("two-tones.wav"),
+    ]);
+    ok(&["sound", "fx", &file("two-tones.wav"), &file("phone.wav"), "--voice", "telephone"]);
+    let low_share = |path: &str| level(path, 0.0, 3.0, "lowpass=f=250") - level(path, 0.0, 3.0, "highpass=f=800");
+    assert!(low_share(&file("two-tones.wav")) - low_share(&file("phone.wav")) > 15.0, "lows not cut");
+    ok(&["sound", "fx", &file("in.mp4"), &file("fx.mp4"), "--reverb", "room", "--width", "0"]);
+    let mut streams: Vec<String> = probe(&file("fx.mp4")).unwrap().streams.into_iter().map(|s| s.codec_type).collect();
+    streams.sort();
+    assert_eq!(streams, ["audio", "video"]);
+    near(duration(&file("fx.mp4")), 3.0, 0.15);
+}
+
+#[test]
+fn design_renders_an_agent_written_web_audio_script() {
+    let laser = [
+        "export default ({ ctx, duration, noise }) => {",
+        "  const o = ctx.createOscillator();",
+        "  o.frequency.setValueAtTime(1200, 0);",
+        "  o.frequency.exponentialRampToValueAtTime(100, duration);",
+        "  const hiss = ctx.createBufferSource();",
+        "  hiss.buffer = noise(duration, 'pink');",
+        "  o.connect(ctx.destination); hiss.connect(ctx.destination);",
+        "  o.start(0); hiss.start(0);",
+        "};",
+    ];
+    fs::write(file("laser.js"), laser.join("\n")).unwrap();
+    ok(&["sound", "design", &file("laser.js"), &file("laser.wav"), "--duration", "1.5"]);
+    near(duration(&file("laser.wav")), 1.5, 0.05);
+    assert!(level(&file("laser.wav"), 0.0, 60.0, "anull") > -30.0);
+    fs::write(file("silent.js"), "export default () => {};").unwrap();
+    assert!(cli(&["sound", "design", &file("silent.js"), &file("x-design.wav")]).stderr.contains("silence"));
+}
+
+#[test]
+fn design_scripts_get_the_rest_of_web_audio_and_clear_errors() {
+    // An LFO into a parameter, a feedback echo, a wave shaper, a filled buffer, a channel merger,
+    // a periodic wave and an async default export.
+    let script = r#"
+export default async ({ ctx, duration }) => {
+  const lfo = new OscillatorNode(ctx, { frequency: 5, type: "triangle" });
+  const depth = ctx.createGain(); depth.gain.value = 30;
+  const o = ctx.createOscillator(); o.type = "sawtooth"; o.frequency.value = 220;
+  lfo.connect(depth).connect(o.frequency);
+  const f = new BiquadFilterNode(ctx, { type: "lowpass", frequency: 900, Q: 4 });
+  const echo = ctx.createDelay(1); echo.delayTime.value = 0.2;
+  const feedback = ctx.createGain(); feedback.gain.value = 0.4;
+  const shaper = ctx.createWaveShaper(); shaper.curve = new Float32Array([-1, 0, 1]);
+  const buffer = ctx.createBuffer(1, 4800, ctx.sampleRate);
+  const source = ctx.createBufferSource(); source.buffer = buffer;
+  const data = buffer.getChannelData(0); for (let i = 0; i < data.length; i++) data[i] = Math.sin(i / 10);
+  const merger = ctx.createChannelMerger(2);
+  o.connect(f).connect(shaper).connect(ctx.destination);
+  f.connect(echo).connect(feedback).connect(echo); feedback.connect(ctx.destination);
+  source.connect(merger, 0, 1); merger.connect(ctx.destination);
+  const wave = ctx.createPeriodicWave(new Float32Array([0, 1, 0.5]), new Float32Array([0, 0, 0]));
+  const organ = ctx.createOscillator(); organ.setPeriodicWave(wave); organ.connect(ctx.destination);
+  if (o.type !== "sawtooth" || f.type !== "lowpass" || f.Q.value !== 4 || merger.numberOfInputs !== 2) throw new Error("settings not kept");
+  await Promise.resolve();
+  o.start(0); lfo.start(0); source.start(0.1); organ.start(0.5); organ.stop(1);
+};"#;
+    fs::write(file("synth.js"), script).unwrap();
+    let result = ok_json(&["sound", "design", &file("synth.js"), &file("synth.wav"), "--duration", "2"]);
+    assert_eq!(result["duration"], 2);
+    near(duration(&file("synth.wav")), 2.0, 0.05);
+    // A mistake names itself and where it is in the script; Web Audio's own rules are errors too.
+    fs::write(file("typo.js"), "export default ({ ctx }) => {\n  ctx.createOscilator();\n};").unwrap();
+    let typo = cli(&["sound", "design", &file("typo.js"), &file("x-typo.wav")]);
+    assert!(typo.stderr.contains("not a function") && typo.stderr.contains("typo.js:2"), "{}", typo.stderr);
+    fs::write(file("twice.js"), "export default ({ ctx }) => { const o = ctx.createOscillator(); o.start(); o.start(); };").unwrap();
+    assert!(cli(&["sound", "design", &file("twice.js"), &file("x-twice.wav")]).stderr.contains("twice"));
+    // A script can import its own helper file, next to it.
+    fs::write(file("drums.js"), "export const kick = (ctx) => { const o = ctx.createOscillator(); o.frequency.value = 60; o.connect(ctx.destination); o.start(0); };").unwrap();
+    fs::write(file("beat.js"), "import { kick } from './drums.js';\nexport default ({ ctx }) => kick(ctx);").unwrap();
+    ok(&["sound", "design", &file("beat.js"), &file("beat.wav"), "--duration", "0.5"]);
+    fs::write(file("no-default.js"), "export const x = 1;").unwrap();
+    assert!(cli(&["sound", "design", &file("no-default.js"), &file("x-nodefault.wav")]).stderr.contains("must export a function"));
+}
+
+#[test]
+fn denoise_removes_hiss_and_keeps_the_tone() {
+    ok(&["sound", "denoise", &HISS, &file("no-hiss.wav")]);
+    let band = |path: &str, filter: &str| level(path, 0.0, 60.0, filter);
+    assert!(band(&HISS, "highpass=f=2000") - band(&file("no-hiss.wav"), "highpass=f=2000") > 6.0, "hiss not reduced");
+    assert!((band(&HISS, "bandpass=f=440:w=50") - band(&file("no-hiss.wav"), "bandpass=f=440:w=50")).abs() < 2.0, "tone changed");
+}
+
+#[test]
+fn eq_boosts_bass_and_cuts_treble() {
+    ok(&["sound", "eq", &HISS, &file("eq.wav"), "--bass", "8", "--treble", "-8"]);
+    assert_ne!(loudness(&file("eq.wav"), 0.0), loudness(&HISS, 0.0));
+    assert_eq!(cli(&["sound", "eq", &HISS, &file("x-eq.wav")]).code, 1);
+}
+
+#[test]
+fn match_moves_the_tonal_balance_toward_a_reference() {
+    // A dull sound (low hum) matched to a bright one (high tone with noise) gets more treble.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=110:d=4", "-f", "lavfi", "-i", "anoisesrc=d=4:a=0.05", "-filter_complex", "amix=inputs=2", &file("dull.wav")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=3000:d=4", "-f", "lavfi", "-i", "anoisesrc=d=4:a=0.3", "-filter_complex", "amix=inputs=2", &file("bright.wav")]);
+    let result = ok_json(&["sound", "match", &file("dull.wav"), &file("matched.wav"), "--reference", &file("bright.wav")]);
+    let gap = |levels: &serde_json::Value| (levels["4 kHz"].as_f64().unwrap() - result["reference"]["4 kHz"].as_f64().unwrap()).abs();
+    assert!(gap(&result["after"]) < gap(&result["before"]), "{result}");
+    near(duration(&file("matched.wav")), 4.0, 0.15);
+}
+
+#[test]
+fn errors_missing_file_and_help() {
+    setup();
+    assert_eq!(cli(&["sound", "volume", &file("nope.mp3"), &file("x-volume.mp3"), "--factor", "2"]).code, 1);
+    assert_eq!(cli(&["sound", "mix", &file("sound.mp3"), &file("x-mix.mp3")]).code, 1);
+    assert_eq!(cli(&["sound", "help"]).code, 0);
+}
