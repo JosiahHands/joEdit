@@ -140,3 +140,66 @@ fn gallery_shows_every_effect_and_every_transition() {
     let transitions = ok_json(&["fx", "gallery", &file("fx-transitions.png"), "--kind", "transitions", "--input", &file("fx-a.mp4")]);
     assert!(transitions["count"].as_u64().unwrap() >= 70 && transitions["made"]["width"].as_u64().unwrap() > 1000, "{transitions}");
 }
+
+#[test]
+fn transitions_refuse_no_length_and_report_the_real_length() {
+    if !fx_files() {
+        return;
+    }
+    let zero = cli(&["fx", "transition", &file("fx-a.mp4"), &file("fx-b.mp4"), &file("x.mp4"), "--name", "fade", "--duration", "0"]);
+    assert!(zero.code == 1 && zero.stderr.contains("more than 0"), "{}", zero.stderr);
+    let result = ok_json(&["fx", "transition", &file("fx-still.png"), &file("fx-a.mp4"), &file("fx-still-a.mp4"), "--name", "cube", "--duration", "0.5"]);
+    near(result["length"].as_f64().unwrap(), result["made"]["duration"].as_f64().unwrap(), 0.1);
+}
+
+#[test]
+fn particles_over_a_see_through_picture_make_an_overlay() {
+    if !fx_files() {
+        return;
+    }
+    paint(&file("fx-clear.png"), 320, 180, |_, _| CLEAR);
+    ok(&["fx", "apply", &file("fx-clear.png"), &file("fx-snow.png"), "--effect", "snow"]);
+    let pixels = rgba(&file("fx-snow.png"), None);
+    let flakes = pixels.chunks(4).filter(|p| p[3] > 200 && p[0] > 200).count();
+    let clear = pixels.chunks(4).filter(|p| p[3] == 0).count();
+    assert!(flakes > 20 && clear > pixels.len() / 8, "flakes {flakes}, clear {clear}");
+    // As video, a .mov keeps the transparency.
+    ok(&["fx", "apply", &file("fx-clear.png"), &file("fx-snow.mov"), "--effect", "snow", "--duration", "0.5"]);
+    let format = joedit::core::shared::probe(&file("fx-snow.mov")).unwrap().streams[0].pix_fmt.clone().unwrap_or_default();
+    assert!(format.starts_with("yuva"), "{format}");
+    // On an opaque picture nothing turns see-through.
+    ok(&["fx", "apply", &file("fx-still.png"), &file("fx-snow-still.png"), "--effect", "snow"]);
+    assert!(rgba(&file("fx-snow-still.png"), None).chunks(4).all(|p| p[3] == 255));
+}
+
+#[test]
+fn svg_pictures_go_through_effects() {
+    if !fx_files() {
+        return;
+    }
+    fs::write(file("fx-square.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#204080"/></svg>"##).unwrap();
+    ok(&["fx", "apply", &file("fx-square.svg"), &file("fx-svg.png"), "--effect", "invert"]);
+    near_color(&pixel(&file("fx-svg.png"), 10, 10), 0xdf, 0xbf, 0x7f);
+}
+
+#[test]
+fn a_clip_goes_through_the_gpu_without_losing_or_reordering_frames() {
+    if !fx_files() {
+        return;
+    }
+    // A clip that gets brighter every frame: frames read ahead, drawn, read back late and written on another
+    // thread must stay in order, and none may be lost.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=3,geq=lum='N*2':cb=128:cr=128", "-pix_fmt", "yuv420p",
+        &file("fx-ramp.mp4"),
+    ]);
+    let result = ok_json(&["fx", "apply", &file("fx-ramp.mp4"), &file("fx-ramp-out.mkv"), "--effect", "invert"]);
+    assert_eq!(result["frames"], 90);
+    let mut last = 300.0;
+    for time in [0.5, 1.5, 2.5] {
+        frame_at(&file("fx-ramp-out.mkv"), time, &file("fx-ramp.png"));
+        let level = mean(&file("fx-ramp.png"), None) * 255.0;
+        assert!(level < last - 20.0, "frames out of order at {time} s: {level} after {last}");
+        last = level;
+    }
+}

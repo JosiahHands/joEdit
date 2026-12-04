@@ -20,10 +20,15 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::thread::ThreadId;
 use std::time::Instant;
 
-const PICTURE_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "heic", "avif"];
+const PICTURE_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "heic", "avif", "svg"];
 
 fn is_picture(path: &str) -> bool {
     has_extension(path, PICTURE_FILES)
+}
+
+// Does an ffmpeg pixel format carry transparency (yuva420p, rgba, gbrap, ya8 ...)?
+fn has_alpha(format: &str) -> bool {
+    ["yuva", "gbrap", "ya", "rgba", "bgra", "argb", "abgr"].iter().any(|start| format.starts_with(start))
 }
 
 // ---------- The GPU engine (raylib) ----------
@@ -140,6 +145,18 @@ struct Gl {
     get_shader_iv: unsafe extern "system" fn(u32, u32, *mut i32),
     get_shader_info_log: unsafe extern "system" fn(u32, i32, *mut i32, *mut c_char),
     delete_shader: unsafe extern "system" fn(u32),
+    // Pixel buffers, to read frames back without waiting (see Readback). None when the driver lacks them.
+    buffers: Option<GlBuffers>,
+}
+
+// The OpenGL functions for pixel buffers.
+struct GlBuffers {
+    gen_buffers: unsafe extern "system" fn(i32, *mut u32),
+    delete_buffers: unsafe extern "system" fn(i32, *const u32),
+    bind_buffer: unsafe extern "system" fn(u32, u32),
+    buffer_data: unsafe extern "system" fn(u32, isize, *const c_void, u32),
+    map_buffer_range: unsafe extern "system" fn(u32, isize, isize, u32) -> *mut c_void,
+    unmap_buffer: unsafe extern "system" fn(u32) -> u8,
 }
 
 // raylib and OpenGL, loaded on first use. The libraries stay loaded while the program runs.
@@ -250,6 +267,17 @@ fn start_gpu() -> Result<Gpu> {
             get_shader_iv: gl_function(&gl_library, "glGetShaderiv")?,
             get_shader_info_log: gl_function(&gl_library, "glGetShaderInfoLog")?,
             delete_shader: gl_function(&gl_library, "glDeleteShader")?,
+            buffers: (|| -> Result<GlBuffers> {
+                Ok(GlBuffers {
+                    gen_buffers: gl_function(&gl_library, "glGenBuffers")?,
+                    delete_buffers: gl_function(&gl_library, "glDeleteBuffers")?,
+                    bind_buffer: gl_function(&gl_library, "glBindBuffer")?,
+                    buffer_data: gl_function(&gl_library, "glBufferData")?,
+                    map_buffer_range: gl_function(&gl_library, "glMapBufferRange")?,
+                    unmap_buffer: gl_function(&gl_library, "glUnmapBuffer")?,
+                })
+            })()
+            .ok(),
         }
     };
     unsafe { (ray.rl_disable_color_blend)() }; // shaders write their colors as they are (keeps transparency)
@@ -279,6 +307,7 @@ struct Cache {
     shaders: HashMap<String, Shader>,           // compiled shaders by source
     locations: HashMap<(u32, String), i32>,     // uniform locations by shader and name
     textures: HashMap<String, Texture>,         // pictures by "slot:WxH"
+    sent: HashMap<String, Vec<u8>>,             // what a still's slot holds, so an unchanged still is not sent again
     targets: HashMap<String, Target>,           // off-screen pictures by "slot:WxH"
 }
 
@@ -352,9 +381,21 @@ fn upload(slot: &str, pixels: &[u8], width: u32, height: u32) -> Result<Texture>
     }
     let gpu = engine()?;
     let key = format!("{slot}:{width}x{height}");
+    // Pictures handed to shader_frame (a parallax's photo and depth map) are often the same every frame:
+    // those are only sent to the GPU when they changed.
+    let still = slot.starts_with("picture:");
     if let Some(texture) = CACHE.with_borrow(|cache| cache.textures.get(&key).copied()) {
+        if still && CACHE.with_borrow(|cache| cache.sent.get(&key).is_some_and(|sent| sent.as_slice() == pixels)) {
+            return Ok(texture);
+        }
         unsafe { (gpu.ray.update_texture)(texture, pixels.as_ptr().cast()) };
+        if still {
+            CACHE.with_borrow_mut(|cache| cache.sent.insert(key, pixels.to_vec()));
+        }
         return Ok(texture);
+    }
+    if still {
+        CACHE.with_borrow_mut(|cache| cache.sent.insert(key.clone(), pixels.to_vec()));
     }
     // 7 = RGBA, 8 bits each
     let image = Image { data: pixels.as_ptr().cast(), width: width as i32, height: height as i32, mipmaps: 1, format: 7 };
@@ -416,6 +457,99 @@ fn read_pixels(from: Target) -> Result<Vec<u8>> {
     Ok(pixels)
 }
 
+const PIXEL_PACK_BUFFER: u32 = 0x88eb;
+
+// Reading frames back from the GPU without waiting for it. A plain read (read_pixels) waits until the GPU has
+// finished the frame. Here each frame is copied into one of two pixel buffers on the GPU, and collected one frame
+// later, while the GPU works on the next. read(frame) starts a frame and answers the one before it; last() answers
+// the final one. Without pixel buffers in the driver, every read is a plain one.
+struct Readback {
+    buffers: Option<[u32; 2]>,
+    width: u32,
+    height: u32,
+    next: usize,
+    waiting: Option<usize>,
+}
+
+impl Readback {
+    fn new(width: u32, height: u32) -> Result<Readback> {
+        let gpu = engine()?;
+        let mut readback = Readback { buffers: None, width, height, next: 0, waiting: None };
+        if let Some(gl) = &gpu.gl.buffers {
+            let mut buffers = [0u32; 2];
+            let bytes = width as isize * height as isize * 4;
+            // SAFETY: plain OpenGL calls on the GPU's thread.
+            unsafe {
+                (gl.gen_buffers)(2, buffers.as_mut_ptr());
+                for buffer in buffers {
+                    (gl.bind_buffer)(PIXEL_PACK_BUFFER, buffer);
+                    (gl.buffer_data)(PIXEL_PACK_BUFFER, bytes, std::ptr::null(), 0x88e1); // GL_STREAM_READ
+                }
+                (gl.bind_buffer)(PIXEL_PACK_BUFFER, 0);
+            }
+            if buffers.iter().all(|b| *b != 0) {
+                readback.buffers = Some(buffers);
+            }
+        }
+        Ok(readback)
+    }
+
+    // Start reading this frame. Answers the frame before it (None at first), or this one with plain reads.
+    fn read(&mut self, from: Target) -> Result<Option<Vec<u8>>> {
+        let gpu = engine()?;
+        let (Some(buffers), Some(gl)) = (self.buffers, &gpu.gl.buffers) else { return read_pixels(from).map(Some) };
+        let (width, height) = (from.texture.width, from.texture.height);
+        if (width as u32, height as u32) != (self.width, self.height) {
+            bail!("A {width}x{height} frame does not fit {}x{} read buffers.", self.width, self.height);
+        }
+        // SAFETY: plain OpenGL calls on the GPU's thread; with a pixel buffer bound the pointer is an offset (0).
+        unsafe {
+            (gpu.ray.rl_enable_framebuffer)(from.id);
+            (gl.bind_buffer)(PIXEL_PACK_BUFFER, buffers[self.next]);
+            (gpu.gl.read_pixels)(0, 0, width, height, 0x1908, 0x1401, std::ptr::null_mut()); // GL_RGBA, GL_UNSIGNED_BYTE
+            (gl.bind_buffer)(PIXEL_PACK_BUFFER, 0);
+            (gpu.ray.rl_disable_framebuffer)();
+        }
+        let before = self.last()?;
+        self.waiting = Some(self.next);
+        self.next = 1 - self.next;
+        Ok(before)
+    }
+
+    // The frame still waiting in a pixel buffer (None when there is none).
+    fn last(&mut self) -> Result<Option<Vec<u8>>> {
+        let (Some(index), Some(buffers)) = (self.waiting.take(), self.buffers) else { return Ok(None) };
+        let gpu = engine()?;
+        let gl = gpu.gl.buffers.as_ref().context("No pixel buffers.")?;
+        let bytes = self.width as usize * self.height as usize * 4;
+        let mut pixels = vec![0u8; bytes];
+        // SAFETY: the mapped buffer holds `bytes` bytes until it is unmapped; they are copied before that.
+        unsafe {
+            (gl.bind_buffer)(PIXEL_PACK_BUFFER, buffers[index]);
+            let mapped = (gl.map_buffer_range)(PIXEL_PACK_BUFFER, 0, bytes as isize, 0x0001); // GL_MAP_READ_BIT
+            if mapped.is_null() {
+                (gl.bind_buffer)(PIXEL_PACK_BUFFER, 0);
+                bail!("The GPU could not hand back a frame (glMapBufferRange failed).");
+            }
+            std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), pixels.as_mut_ptr(), bytes);
+            (gl.unmap_buffer)(PIXEL_PACK_BUFFER);
+            (gl.bind_buffer)(PIXEL_PACK_BUFFER, 0);
+        }
+        Ok(Some(pixels))
+    }
+}
+
+impl Drop for Readback {
+    fn drop(&mut self) {
+        if let (Some(buffers), Ok(gpu)) = (self.buffers, engine())
+            && let Some(gl) = &gpu.gl.buffers
+        {
+            // SAFETY: deleting the buffers made in new(), on the GPU's thread.
+            unsafe { (gl.delete_buffers)(2, buffers.as_ptr()) };
+        }
+    }
+}
+
 // ---------- Effects ----------
 // Every effect is GLSL that defines `vec4 effect(vec2 uv)`: the color at uv (0..1, top-left = 0,0).
 // It can use pixel(uv) (the source picture), time, progress, amount, resolution, ratio
@@ -471,6 +605,17 @@ vec4 blurred(vec2 uv, float radius) {
     total += w;
   }
   return sum / total;
+}
+// Light added to a color. Where the picture is see-through, the light shows on its own (particles over a
+// transparent picture make an overlay).
+vec4 lit(vec4 c, vec3 light) {
+  float a = max(c.a, clamp(max(light.r, max(light.g, light.b)), 0.0, 1.0));
+  return a <= 0.0 ? vec4(0.0) : vec4((c.rgb * c.a + light) / a, a);
+}
+// A color laid over a picture, covering it by k (0..1), see-through pictures too.
+vec4 covered(vec4 c, vec3 color, float k) {
+  float a = k + c.a * (1.0 - k);
+  return a <= 0.0 ? vec4(0.0) : vec4((color * k + c.rgb * c.a * (1.0 - k)) / a, a);
 }
 float edges(vec2 uv) {
   vec2 p = 1.0 / resolution;
@@ -944,7 +1089,7 @@ const EFFECTS: &[Effect] = &[
     float size = 0.05 + 0.04 * random(cell + 9.0);
     flakes += smoothstep(size, size * 0.3, length(fract(p) - spot)) * (1.0 - f * 0.18);
   }
-  return vec4(mix(c.rgb, vec3(1.0), clamp(flakes, 0.0, 1.0)), c.a);
+  return covered(c, vec3(1.0), clamp(flakes, 0.0, 1.0));
 }"#,
     },
     Effect {
@@ -968,7 +1113,7 @@ const EFFECTS: &[Effect] = &[
     float y = random(cell + f * 5.0 + 2.0) * 0.5;
     drops += (1.0 - smoothstep(0.0, 0.06, abs(inCell.x - x))) * step(y, inCell.y) * step(inCell.y, y + 0.45) * (0.6 - f * 0.15);
   }
-  return vec4(c.rgb * vec3(0.85, 0.9, 0.98) + drops * 0.5, c.a);
+  return lit(vec4(c.rgb * vec3(0.85, 0.9, 0.98), c.a), vec3(drops * 0.5));
 }"#,
     },
     Effect {
@@ -979,7 +1124,7 @@ const EFFECTS: &[Effect] = &[
         own_amount: false,
         glsl: r#"vec4 effect(vec2 uv) {
   vec4 c = pixel(uv);
-  vec3 col = c.rgb;
+  vec4 col = c;
   for (int i = 0; i < 3; i++) {
     float f = float(i);
     float scale = 5.0 + f * 4.0;
@@ -993,9 +1138,9 @@ const EFFECTS: &[Effect] = &[
     vec2 d = mat2(cos(spin), -sin(spin), sin(spin), cos(spin)) * (fract(p) - spot);
     float flip = abs(sin(time * 4.0 + random(cell + 2.0) * 10.0)) * 0.05 + 0.01;
     float inside = step(abs(d.x), 0.1) * step(abs(d.y), flip);
-    col = mix(col, 0.55 + 0.45 * cos(6.2831 * (random(cell + 8.0) + vec3(0.0, 0.33, 0.67))), inside);
+    col = covered(col, 0.55 + 0.45 * cos(6.2831 * (random(cell + 8.0) + vec3(0.0, 0.33, 0.67))), inside);
   }
-  return vec4(col, c.a);
+  return col;
 }"#,
     },
     Effect {
@@ -1020,7 +1165,7 @@ const EFFECTS: &[Effect] = &[
     float flicker = 0.6 + 0.4 * sin(time * 9.0 + random(cell) * 40.0);
     light += vec3(1.0, 0.45, 0.1) * (exp(-d * d * 1200.0) * 2.0 + exp(-d * d * 80.0) * 0.15) * flicker;
   }
-  return vec4(c.rgb + light, c.a);
+  return lit(c, light);
 }"#,
     },
     Effect {
@@ -1043,7 +1188,7 @@ const EFFECTS: &[Effect] = &[
     float d = length(fract(p) - spot);
     light += exp(-d * d * 1500.0) * (0.35 + 0.25 * sin(time * 2.0 + random(cell) * 30.0));
   }
-  return vec4(c.rgb + light * vec3(1.0, 0.97, 0.9), c.a);
+  return lit(c, light * vec3(1.0, 0.97, 0.9));
 }"#,
     },
     Effect {
@@ -1066,7 +1211,7 @@ const EFFECTS: &[Effect] = &[
     float disc = smoothstep(r, r * 0.85, length(fract(p) - spot));
     light += mix(vec3(1.0, 0.75, 0.4), vec3(0.6, 0.8, 1.0), random(cell + 7.0)) * disc * (0.25 + 0.1 * sin(time + random(cell) * 20.0));
   }
-  return vec4(1.0 - (1.0 - c.rgb) * (1.0 - light), c.a);
+  return lit(vec4(1.0 - (1.0 - c.rgb) * (1.0 - light), c.a), light * (1.0 - c.a));
 }"#,
     },
     Effect {
@@ -1089,7 +1234,7 @@ const EFFECTS: &[Effect] = &[
     float blink = pow(0.5 + 0.5 * sin(time * 2.0 * speed + r0 * 40.0), 3.0);
     light += vec3(0.85, 1.0, 0.35) * (exp(-d * d * 1500.0) * 1.5 + exp(-d * d * 60.0) * 0.25) * blink;
   }
-  return vec4(c.rgb + light, c.a);
+  return lit(c, light);
 }"#,
     },
 ];
@@ -1396,7 +1541,13 @@ pub struct Moment {
 
 // Run the effects on a frame; the result stays on the GPU (for the preview window).
 fn run_effects(pixels: &[u8], width: u32, height: u32, steps: &[Step], moment: Moment) -> Result<Target> {
-    let mut texture = upload("source", pixels, width, height)?;
+    let texture = upload("source", pixels, width, height)?;
+    run_effects_on(texture, width, height, steps, moment)
+}
+
+// Run the effects on a picture that is on the GPU already.
+fn run_effects_on(source: Texture, width: u32, height: u32, steps: &[Step], moment: Moment) -> Result<Target> {
+    let mut texture = source;
     let mut last = target("a", width, height)?;
     for (n, step) in steps.iter().enumerate() {
         last = target(if n % 2 == 1 { "b" } else { "a" }, width, height)?;
@@ -1674,6 +1825,81 @@ pub fn transition_frames<'a>(
     })))
 }
 
+// ---------- Frames in and out on their own threads ----------
+// Decoding, the GPU and encoding each take time. Run one after the other for every frame, each waits on the
+// others; with the decoder and the encoder on their own threads (a few frames queued in between) all three
+// work at once. The GPU stays on its own thread (the OpenGL context lives there).
+
+/// Writes RGBA frames into a video on its own thread, so the next frame is made while the last one is encoded.
+/// `write(pixels)` for every frame, then `finish()`. A few frames wait in between, so memory stays small.
+pub struct FrameWriter {
+    frames: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    worker: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl FrameWriter {
+    /// Start writing a video (see `write_video`).
+    pub fn start(output: &str, options: &VideoOptions) -> Result<FrameWriter> {
+        let mut writer = write_video(output, options)?;
+        let (frames, received) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+        let worker = std::thread::spawn(move || -> Result<()> {
+            for pixels in received {
+                writer.write(&pixels)?;
+            }
+            writer.finish()
+        });
+        Ok(FrameWriter { frames: Some(frames), worker: Some(worker) })
+    }
+
+    /// Add one frame (width * height * 4 bytes of RGBA). Fails when the encoder stopped (its error says why).
+    pub fn write(&mut self, pixels: Vec<u8>) -> Result<()> {
+        let sent = self.frames.as_ref().map(|frames| frames.send(pixels));
+        if matches!(sent, Some(Err(_)) | None) {
+            self.end()?;
+            bail!("The video encoder stopped early.");
+        }
+        Ok(())
+    }
+
+    /// Close the video and wait for the encoder to finish.
+    pub fn finish(mut self) -> Result<()> {
+        self.end()
+    }
+
+    fn end(&mut self) -> Result<()> {
+        self.frames = None;
+        match self.worker.take() {
+            Some(worker) => worker.join().map_err(|_| anyhow!("The video encoder stopped."))?,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for FrameWriter {
+    fn drop(&mut self) {
+        let _ = self.end();
+    }
+}
+
+// The frames of a clip (see clip_frames), read on their own thread a few frames ahead.
+fn read_ahead(input: &str, size: ClipSize, start: Option<f64>, duration: Option<f64>) -> std::sync::mpsc::Receiver<Result<Frame>> {
+    let (sender, frames) = std::sync::mpsc::sync_channel(3);
+    let input = input.to_string();
+    std::thread::spawn(move || match clip_frames(&input, size, start, duration) {
+        Ok(reader) => {
+            for frame in reader {
+                if sender.send(frame).is_err() {
+                    break; // nobody wants more frames (an error, or the end): stop reading
+                }
+            }
+        }
+        Err(error) => {
+            let _ = sender.send(Err(error));
+        }
+    });
+    frames
+}
+
 // ---------- Commands ----------
 
 /// Options for `apply`. Defaults: amount 1, duration 5 (a picture in + a video out makes a clip that long).
@@ -1699,24 +1925,54 @@ pub fn apply(input: &str, output: &str, options: &ApplyOptions) -> Result<Answer
         save_picture(&picture, output, 0)?;
         return answer(json!({ "effects": options.effects }));
     }
-    let (width, height, fps, duration, audio);
+    let (width, height, fps, duration, audio, see_through);
     if is_picture(input) {
         let still = picture_frame(input, None)?;
+        see_through = still.pixels.chunks_exact(4).any(|p| p[3] < 255);
         (width, height, fps, duration, audio) = (even(f64::from(still.width)), even(f64::from(still.height)), 30.0, options.duration.unwrap_or(5.0), None);
     } else {
         let details = video::info(input)?;
         let rate = if details.fps > 0.0 { details.fps } else { 30.0 };
         (width, height, fps, duration) = (even(f64::from(details.width)), even(f64::from(details.height)), rate, details.duration);
         audio = details.has_audio.then(|| input.to_string());
+        see_through = probe(input)?.video().and_then(|v| v.pix_fmt.clone()).is_some_and(|format| has_alpha(&format));
     }
-    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, ..Default::default() })?;
-    let mut frames = 0;
+    // A see-through picture or video stays see-through in a .mov (ProRes 4444) or .webm (VP9 with alpha).
+    let transparent = see_through && has_extension(output, &["mov", "webm"]);
+    let mut writer = FrameWriter::start(output, &VideoOptions { width, height, fps, audio, transparent, ..Default::default() })?;
     let size = ClipSize { width, height, fps };
-    for frame in clip_frames(input, size, None, is_picture(input).then_some(duration))? {
-        let frame = frame?;
-        let moment = Moment { time: frame.time, progress: (frame.time / duration).min(1.0), amount: Some(amount) };
-        writer.write(&effect_frame(frame.pixels, width, height, &steps, moment)?)?;
-        frames += 1;
+    let mut frames = 0;
+    if is_picture(input) {
+        // A still: on the GPU once, then only the effects run for each frame.
+        let still = picture_frame(input, Some((width, height)))?;
+        let source = upload("still", &still.pixels, width, height)?;
+        let count = js_round(duration * fps).max(1.0) as u64;
+        let mut readback = Readback::new(width, height)?;
+        for n in 0..count {
+            let time = n as f64 / fps;
+            let moment = Moment { time, progress: (time / duration).min(1.0), amount: Some(amount) };
+            if let Some(pixels) = readback.read(run_effects_on(source, width, height, &steps, moment)?)? {
+                writer.write(pixels)?;
+            }
+            frames += 1;
+        }
+        if let Some(pixels) = readback.last()? {
+            writer.write(pixels)?;
+        }
+    } else {
+        // A video: decoded ahead on one thread and encoded on another, while the GPU does the effects.
+        let mut readback = Readback::new(width, height)?;
+        for frame in read_ahead(input, size, None, None) {
+            let frame = frame?;
+            let moment = Moment { time: frame.time, progress: (frame.time / duration).min(1.0), amount: Some(amount) };
+            if let Some(pixels) = readback.read(run_effects(&frame.pixels, width, height, &steps, moment)?)? {
+                writer.write(pixels)?;
+            }
+            frames += 1;
+        }
+        if let Some(pixels) = readback.last()? {
+            writer.write(pixels)?;
+        }
     }
     writer.finish()?;
     answer(json!({ "effects": options.effects, "frames": frames }))
@@ -1746,6 +2002,9 @@ fn describe_clip(file: &str, still_length: f64) -> Result<Clip> {
 pub fn transition(first: &str, second: &str, output: &str, name: &str, duration: f64, set: Option<&str>) -> Result<Answer> {
     require_file(first)?;
     require_file(second)?;
+    if !(duration > 0.0 && duration.is_finite()) {
+        bail!("--duration is the transition's length in seconds, more than 0 (for a straight cut use: {CLI} video concat).");
+    }
     let shader = prepare_transition(name, &parse_set(set.unwrap_or(""))?)?;
     let wanted = duration;
     let a = describe_clip(first, wanted + 1.0)?;
@@ -1767,24 +2026,29 @@ pub fn transition(first: &str, second: &str, output: &str, name: &str, duration:
             ffmpeg(&args)?;
             audio = Some(sound);
         }
-        let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, ..Default::default() })?;
+        let mut writer = FrameWriter::start(output, &VideoOptions { width, height, fps, audio, ..Default::default() })?;
         let size = ClipSize { width, height, fps };
+        let mut frames = 0u64;
         // 1. The first clip until the transition starts.
         if head > 0.0 {
-            for frame in clip_frames(first, size, None, Some(head))? {
-                writer.write(&frame?.pixels)?;
+            for frame in read_ahead(first, size, None, Some(head)) {
+                writer.write(frame?.pixels)?;
+                frames += 1;
             }
         }
         // 2. The overlap: both clips at once.
         for pixels in transition_frames(&shader, first, second, size, head, duration)? {
-            writer.write(&pixels?)?;
+            writer.write(pixels?)?;
+            frames += 1;
         }
         // 3. The rest of the second clip.
-        for frame in clip_frames(second, size, Some(duration), Some(b.length - duration))? {
-            writer.write(&frame?.pixels)?;
+        for frame in read_ahead(second, size, Some(duration), Some(b.length - duration)) {
+            writer.write(frame?.pixels)?;
+            frames += 1;
         }
         writer.finish()?;
-        answer(json!({ "transition": name, "duration": duration, "length": round(a.length + b.length - duration) }))
+        // The length of what was written (frames), not what was hoped for.
+        answer(json!({ "transition": name, "duration": duration, "length": round(frames as f64 / fps) }))
     })
 }
 
@@ -1818,13 +2082,26 @@ pub fn gallery(output: &str, kind: Option<&str>, input: Option<&str>) -> Result<
             tiles.push(Tile { pixels, width, height, label: effect.name.to_string() });
         }
     } else {
+        // Each transition at a quarter, half and three quarters of the way, side by side: many look like a plain
+        // color or one of the two pictures at any single moment.
         let second = card(1.0)?;
+        let gap = 4u32;
+        let tile_width = width * 3 + gap * 2;
         for name in all_transitions().keys() {
-            let pixels = transition_frame(&prepare_transition(name, &IndexMap::new())?, &first, &second, width, height, 0.5)?;
-            tiles.push(Tile { pixels, width, height, label: name.clone() });
+            let shader = prepare_transition(name, &IndexMap::new())?;
+            let moments: Vec<Vec<u8>> = [0.25, 0.5, 0.75].iter().map(|p| transition_frame(&shader, &first, &second, width, height, *p)).collect::<Result<_>>()?;
+            let mut pixels = vec![0u8; tile_width as usize * height as usize * 4];
+            for (n, moment) in moments.iter().enumerate() {
+                let left = n * (width + gap) as usize;
+                for (row, line) in moment.chunks_exact(width as usize * 4).enumerate() {
+                    let at = (row * tile_width as usize + left) * 4;
+                    pixels[at..at + line.len()].copy_from_slice(line);
+                }
+            }
+            tiles.push(Tile { pixels, width: tile_width, height, label: name.clone() });
         }
     }
-    let (columns, title) = if kind == "effects" { (6, "fx effects (at 1.5 s)") } else { (8, "fx transitions (halfway)") };
+    let (columns, title) = if kind == "effects" { (6, "fx effects (at 1.5 s)") } else { (4, "fx transitions (at 1/4, 1/2 and 3/4 of the way)") };
     look::board(&tiles, columns, output, Some(title))?;
     answer(json!({ "kind": kind, "count": tiles.len() }))
 }
@@ -1953,7 +2230,7 @@ pub fn list() -> Result<Answer> {
         "distort": group("distort"),
         "particles": group("particles"),
         "lut": "lut: a .cube color look, --effect lut --lut look.cube",
-        "yourOwn": "a .glsl file defining vec4 effect(vec2 uv) (uv 0..1, top-left 0,0). Use pixel(uv), time, progress, amount, resolution, ratio, random, noise, luma, mirrored, blurred(uv, px), edges(uv). Example: vec4 effect(vec2 uv) { vec4 c = pixel(uv); return vec4(c.rgb * (0.8 + 0.2 * sin(time * 6.0)), c.a); }",
+        "yourOwn": "a .glsl file defining vec4 effect(vec2 uv) (uv 0..1, top-left 0,0). Use pixel(uv), time, progress, amount, resolution, ratio, random, noise, luma, mirrored, blurred(uv, px), edges(uv), lit(color, light), covered(color, rgb, k). Example: vec4 effect(vec2 uv) { vec4 c = pixel(uv); return vec4(c.rgb * (0.8 + 0.2 * sin(time * 6.0)), c.a); }",
         "transitions": transitions,
         "count": { "effects": EFFECTS.len() + 1, "transitions": all_transitions().len() },
     }))
@@ -1972,7 +2249,7 @@ pub fn commands() -> Commands {
         (
             "apply",
             Command::new(
-                r#"apply <picture|video> <output> --effect bloom,grain|my.glsl [--set "strength=1.5,bloom.radius=20"] [--amount 1] [--lut look.cube] [--duration 5]  (picture in + video out: a clip of --duration s)"#,
+                r#"apply <picture|video> <output> --effect bloom,grain|my.glsl [--set "bloom.strength=1.5,bloom.radius=20"] [--amount 1] [--lut look.cube] [--duration 5]  (picture in + video out: a clip of --duration s)"#,
                 |a| {
                     let options = ApplyOptions {
                         effects: effect_list(Some(&string_flag(a, "effect")?)),
