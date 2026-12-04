@@ -1,7 +1,6 @@
 //! Voice: speaks text (the kokoro model via ONNX Runtime, or macOS `say`), clones voices with required consent
 //! (clone pack: Chatterbox) and splits music into stems (stems pack: Demucs). Movies use it for "voiceover".
-//!
-//! SKELETON: every `todo!()` is to be filled in from areas/voice.ts. Signatures are what the other areas use.
+//! Kokoro reads sounds (phonemes), which eSpeak NG makes from the text (the pure Rust `espeak-ng` crate).
 
 use crate::core::shared::*;
 
@@ -60,23 +59,450 @@ pub struct SpeakOptions {
     pub words: Option<String>,
 }
 
+// ---------- Text to sounds (phonemes) ----------
+// Kokoro reads sounds (IPA phonemes), not letters. eSpeak NG turns text into them, like Kokoro does in Python.
+// It is the `espeak-ng` crate (pure Rust), with the data of these five languages built into joEdit.
+
+// The espeak-ng language of each voice's first letter.
+fn espeak_language(voice: &str) -> &'static str {
+    match voice.chars().next() {
+        Some('a') => "en-us",
+        Some('e') => "es",
+        Some('f') => "fr-fr",
+        Some('i') => "it",
+        Some('p') => "pt-br",
+        _ => "en", // b: British English
+    }
+}
+
+// The language code of each voice's first letter (for finding word times).
+fn language(voice: &str) -> &'static str {
+    match voice.chars().next() {
+        Some('e') => "es",
+        Some('f') => "fr",
+        Some('i') => "it",
+        Some('p') => "pt",
+        _ => "en",
+    }
+}
+
+// The version of the espeak-ng crate (lib/Cargo.toml): its data folder is named after it.
+const ESPEAK_VERSION: &str = "0.3.0";
+const ESPEAK_FILES: &[&str] = &["phontab", "phondata", "phonindex", "intonations", "en_dict", "es_dict", "fr_dict", "it_dict", "pt_dict"];
+
+// espeak-ng reads its data from files, so the data built into joEdit is written to a folder once
+// (in the system's temporary folder; written again if anything in it went missing).
+fn espeak_data() -> Result<std::path::PathBuf> {
+    let folder = std::env::temp_dir().join(format!("joedit-espeak-ng-data-{ESPEAK_VERSION}"));
+    let complete = |folder: &std::path::Path| ESPEAK_FILES.iter().all(|name| folder.join(name).exists());
+    if complete(&folder) {
+        return Ok(folder);
+    }
+    let fresh = make_temp_dir("joedit-espeak-")?;
+    for language in ["en", "es", "fr", "it", "pt"] {
+        espeak_ng::install_bundled_language(&fresh, language)?;
+    }
+    // Put it in place in one step, so another joEdit running at the same time never sees half of it.
+    if !complete(&folder) {
+        remove_folder(&folder);
+    }
+    if std::fs::rename(&fresh, &folder).is_err() {
+        remove_folder(&fresh); // another joEdit put it there first
+    }
+    if !complete(&folder) {
+        bail!("Could not write the espeak-ng data to {}.", folder.display());
+    }
+    Ok(folder)
+}
+
+// The sounds (IPA phonemes) of some text in a language (an espeak-ng voice: en-us, en, es, fr-fr, it, pt-br).
+// espeak-ng answers one line per clause; they are joined with spaces.
+fn phonemes(text: &str, language: &str) -> Result<String> {
+    let translator = load_model(&format!("espeak:{language}"), || Ok(espeak_ng::Translator::new(language, Some(&espeak_data()?))?))?;
+    let sounds = translator.text_to_ipa(text).map_err(|error| anyhow!("espeak-ng could not read \"{text}\": {error}"))?;
+    Ok(sounds.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+// A regular expression with look-around (fancy-regex). The patterns are fixed, so they always compile.
+fn pattern(source: &str) -> fancy_regex::Regex {
+    fancy_regex::Regex::new(source).expect("a valid pattern")
+}
+
+// Years and times as words are said: "1984" → "19 84", "2005" → "20 oh 5", "12:30" → "12 30", "3:00" → "3 o'clock".
+fn split_num(number: &str) -> String {
+    if number.contains('.') {
+        return number.to_string();
+    }
+    if let Some((hours, minutes)) = number.split_once(':') {
+        let (hours, minutes) = (js_number(hours), js_number(minutes));
+        return if minutes == 0.0 {
+            format!("{hours} o'clock")
+        } else if minutes < 10.0 {
+            format!("{hours} oh {minutes}")
+        } else {
+            format!("{hours} {minutes}")
+        };
+    }
+    let year: u32 = number.chars().take(4).collect::<String>().parse().unwrap_or(0);
+    if year < 1100 || year % 1000 < 10 {
+        return number.to_string();
+    }
+    let (century, rest) = (&number[..2], number[2..4].parse::<u32>().unwrap_or(0));
+    let plural = if number.ends_with('s') { "s" } else { "" };
+    if (100..=999).contains(&(year % 1000)) {
+        if rest == 0 {
+            return format!("{century} hundred{plural}");
+        }
+        if rest < 10 {
+            return format!("{century} oh {rest}{plural}");
+        }
+    }
+    format!("{century} {rest}{plural}")
+}
+
+// Money as it is said: "$5" → "5 dollars", "£1.50" → "1 pound and 50 pence".
+fn flip_money(money: &str) -> String {
+    let dollar = money.starts_with('$');
+    let unit = if dollar { "dollar" } else { "pound" };
+    let amount: String = money.chars().skip(1).collect();
+    if js_number(&amount).is_nan() {
+        return format!("{amount} {unit}s");
+    }
+    let Some((whole, cents)) = amount.split_once('.') else {
+        let plural = if amount == "1" { "" } else { "s" };
+        return format!("{amount} {unit}{plural}");
+    };
+    let cents: u32 = format!("{cents:0<2}").parse().unwrap_or(0);
+    let plural = if whole == "1" { "" } else { "s" };
+    let small = match (dollar, cents == 1) {
+        (true, true) => "cent",
+        (true, false) => "cents",
+        (false, true) => "penny",
+        (false, false) => "pence",
+    };
+    format!("{whole} {unit}{plural} and {cents} {small}")
+}
+
+// Decimals as they are said: "3.14" → "3 point 1 4".
+fn point_num(number: &str) -> String {
+    let (whole, decimals) = number.split_once('.').unwrap_or((number, ""));
+    let digits: Vec<String> = decimals.chars().map(String::from).collect();
+    format!("{whole} point {}", digits.join(" "))
+}
+
+// English text tidied the way Kokoro's own normalize_text does it (quotes, titles, numbers, money, initials).
+fn normalize_english(text: &str) -> String {
+    let mut text = text.to_string();
+    let simple: &[(&str, &str)] = &[
+        (r"[‘’]", "'"),
+        (r"«", "“"),
+        (r"»", "”"),
+        (r"[“”]", "\""),
+        (r"\(", "«"),
+        (r"\)", "»"),
+        (r"、", ", "),
+        (r"。", ". "),
+        (r"！", "! "),
+        (r"，", ", "),
+        (r"：", ": "),
+        (r"；", "; "),
+        (r"？", "? "),
+        (r"[^\S \n]", " "),
+    ];
+    for (find, put) in simple {
+        text = pattern(find).replace_all(&text, *put).into_owned();
+    }
+    text = pattern("  +").replacen(&text, 1, " ").into_owned(); // only the first run of spaces, as Kokoro does
+    let words: &[(&str, &str)] = &[
+        (r"(?<=\n) +(?=\n)", ""),
+        (r"\bD[Rr]\.(?= [A-Z])", "Doctor"),
+        (r"\b(?:Mr\.|MR\.(?= [A-Z]))", "Mister"),
+        (r"\b(?:Ms\.|MS\.(?= [A-Z]))", "Miss"),
+        (r"\b(?:Mrs\.|MRS\.(?= [A-Z]))", "Mrs"),
+        (r"(?i)\betc\.(?! [A-Z])", "etc"),
+        (r"(?i)\b(y)eah?\b", "${1}e'a"),
+    ];
+    for (find, put) in words {
+        text = pattern(find).replace_all(&text, *put).into_owned();
+    }
+    let years = pattern(r"\d*\.\d+|\b\d{4}s?\b|(?<!:)\b(?:[1-9]|1[0-2]):[0-5]\d\b(?!:)");
+    text = years.replace_all(&text, |found: &fancy_regex::Captures| split_num(&found[0])).into_owned();
+    text = pattern(r"(?<=\d),(?=\d)").replace_all(&text, "").into_owned();
+    let money = pattern(r"(?i)[$£]\d+(?:\.\d+)?(?: hundred| thousand| (?:[bm]|tr)illion)*\b|[$£]\d+\.\d\d?\b");
+    text = money.replace_all(&text, |found: &fancy_regex::Captures| flip_money(&found[0])).into_owned();
+    text = pattern(r"\d*\.\d+").replace_all(&text, |found: &fancy_regex::Captures| point_num(&found[0])).into_owned();
+    let rest: &[(&str, &str)] = &[(r"(?<=\d)-(?=\d)", " to "), (r"(?<=\d)S", " S"), (r"(?<=[BCDFGHJ-NP-TV-Z])'?s\b", "'S"), (r"(?<=X')S\b", "s")];
+    for (find, put) in rest {
+        text = pattern(find).replace_all(&text, *put).into_owned();
+    }
+    text = pattern(r"(?:[A-Za-z]\.){2,} [a-z]").replace_all(&text, |found: &fancy_regex::Captures| found[0].replace('.', "-")).into_owned();
+    text = pattern(r"(?i)(?<=[A-Z])\.(?=[A-Z])").replace_all(&text, "-").into_owned();
+    text.trim().to_string()
+}
+
+// Punctuation stays as it is (it shapes the pauses): the text between is turned into sounds.
+// Answers the pieces in order, each with true when it is punctuation.
+fn split_punctuation<'t>(text: &'t str, punctuation: &fancy_regex::Regex) -> Vec<(bool, &'t str)> {
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    for found in punctuation.find_iter(text).flatten() {
+        if at < found.start() {
+            pieces.push((false, &text[at..found.start()]));
+        }
+        pieces.push((true, found.as_str()));
+        at = found.end();
+    }
+    if at < text.len() {
+        pieces.push((false, &text[at..]));
+    }
+    pieces
+}
+
+// English text to Kokoro's sounds, as Kokoro's own phonemize does it (American "a" voices or British "b").
+fn english_sounds(text: &str, american: bool) -> Result<String> {
+    let text = normalize_english(text);
+    let punctuation = pattern(r#"(\s*[;:,.!?¡¿—…"«»“”(){}\[\]]+\s*)+"#);
+    let mut sounds = String::new();
+    for (is_punctuation, piece) in split_punctuation(&text, &punctuation) {
+        sounds += &if is_punctuation { piece.to_string() } else { phonemes(piece, if american { "en-us" } else { "en" })? };
+    }
+    // Kokoro's fixes for espeak's English: its own name, sounds it was not trained on, "hundred", plural "z".
+    let fixes: &[(&str, &str)] = &[
+        ("kəkˈoːɹoʊ", "kˈoʊkəɹoʊ"),
+        ("kəkˈɔːɹoʊ", "kˈoʊkəɹoʊ"),
+        ("kəkˈɔːɹəʊ", "kˈəʊkəɹəʊ"),
+        ("ʲ", "j"),
+        ("r", "ɹ"),
+        ("x", "k"),
+        ("ɬ", "l"),
+        ("(?<=[a-zɹː])(?=hˈʌndɹɪd)", " "),
+        (r#" z(?=[;:,.!?¡¿—…"«»“” ]|$)"#, "z"),
+    ];
+    for (find, put) in fixes {
+        sounds = pattern(find).replace_all(&sounds, *put).into_owned();
+    }
+    if american {
+        sounds = pattern("(?<=nˈaɪn)ti(?!ː)").replace_all(&sounds, "di").into_owned();
+    }
+    Ok(sounds.trim().to_string())
+}
+
+// Other languages: the words become espeak sounds, punctuation stays as it is.
+fn other_sounds(text: &str, language: &str) -> Result<String> {
+    let punctuation = pattern(r#"[.,;:!?¡¿—…"«»“”()]+\s*"#);
+    let mut sounds = String::new();
+    for (is_punctuation, piece) in split_punctuation(text, &punctuation) {
+        sounds += &if is_punctuation || piece.trim().is_empty() { piece.to_string() } else { phonemes(piece, language)? };
+    }
+    Ok(sounds.trim().to_string())
+}
+
+// ---------- Kokoro (runs in ONNX Runtime) ----------
+
+// Kokoro's sounds and their numbers (from the model's tokenizer.json: one number per sound).
+fn kokoro_vocabulary() -> Result<std::sync::Arc<std::collections::HashMap<char, i64>>> {
+    load_model("kokoro:vocabulary", || {
+        let file = require_model("kokoro")?.join("tokenizer.json");
+        let tokenizer = read_json(&path_string(&file))?;
+        let Some(vocabulary) = tokenizer["model"]["vocab"].as_object() else { bail!("{} has no vocabulary.", file.display()) };
+        Ok(vocabulary.iter().filter_map(|(sound, id)| Some((sound.chars().next()?, id.as_i64()?))).collect())
+    })
+}
+
+// A voice's style: 510 rows of 256 numbers, one row per length of the sounds (voices/<voice>.bin in the model folder).
+fn kokoro_voice(voice: &str) -> Result<std::sync::Arc<Vec<f32>>> {
+    load_model(&format!("kokoro:voice:{voice}"), || {
+        let file = require_model("kokoro")?.join("voices").join(format!("{voice}.bin"));
+        let bytes = std::fs::read(&file).map_err(|_| anyhow!("The Kokoro voice {voice} is missing ({}). Add it with: {CLI} install kokoro", file.display()))?;
+        Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+    })
+}
+
+// The Kokoro model, on the processor (CPU, as Kokoro runs everywhere). ONNX Runtime would otherwise hand it to
+// CoreML on macOS, which takes minutes (or never finishes) to prepare this model.
+fn kokoro_model() -> Result<std::sync::Arc<std::sync::Mutex<ort::session::Session>>> {
+    use ort::session::{Session, builder::AutoDevicePolicy};
+    let file = require_model("kokoro")?.join("onnx").join("model.onnx");
+    load_model("kokoro:model", || {
+        let session = Session::builder(&onnx_environment()?)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_auto_device(AutoDevicePolicy::PreferCPU)
+            .map_err(|e| anyhow!("{e}"))?
+            .commit_from_file(&file)
+            .map_err(|e| anyhow!("Could not load {}: {e}", file.display()))?;
+        Ok(std::sync::Mutex::new(session))
+    })
+}
+
+// Kokoro says up to about 500 sounds at once, so long text is spoken in pieces: paragraphs, then sentences.
+fn pieces(text: &str) -> Vec<String> {
+    let sentence_end = pattern(r"(?<=[.!?…])\s+");
+    let mut result = Vec::new();
+    for paragraph in text.split('\n').map(str::trim).filter(|p| !p.is_empty()) {
+        let mut current = String::new();
+        for sentence in sentence_end.split(paragraph).flatten() {
+            if !current.is_empty() && current.chars().count() + sentence.chars().count() > 250 {
+                result.push(std::mem::take(&mut current));
+            }
+            current = if current.is_empty() { sentence.to_string() } else { format!("{current} {sentence}") };
+        }
+        if !current.is_empty() {
+            result.push(current);
+        }
+    }
+    result
+}
+
+// Sounds to speech with a Kokoro voice: 24000-per-second mono sound.
+fn kokoro_generate(sounds: &str, voice: &str, speed: f64) -> Result<Vec<f32>> {
+    use ort::value::Tensor;
+    let vocabulary = kokoro_vocabulary()?;
+    // The sounds' numbers, at most 510 of them, between two 0s (Kokoro's start and end mark "$").
+    let mut ids: Vec<i64> = sounds.chars().filter_map(|sound| vocabulary.get(&sound).copied()).take(510).collect();
+    ids.insert(0, 0);
+    ids.push(0);
+    // The voice's style for this many sounds.
+    let styles = kokoro_voice(voice)?;
+    let row = 256 * (ids.len() - 2).min(509);
+    let Some(style) = styles.get(row..row + 256) else { bail!("The Kokoro voice {voice} is damaged. Add it again with: {CLI} install kokoro") };
+    let session = kokoro_model()?;
+    let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+    let length = ids.len();
+    let inputs = ort::inputs![
+        "input_ids" => Tensor::from_array(([1, length], ids))?,
+        "style" => Tensor::from_array(([1, 256], style.to_vec()))?,
+        "speed" => Tensor::from_array(([1], vec![speed as f32]))?,
+    ];
+    let outputs = session.run(inputs)?;
+    let (_, audio) = outputs[0].try_extract_tensor::<f32>()?;
+    Ok(audio.to_vec())
+}
+
+// Speak text with a Kokoro voice. Returns 24000-per-second mono sound.
+fn kokoro_speak(text: &str, voice: &str, speed: f64) -> Result<Vec<f32>> {
+    require_model("kokoro")?;
+    let mut all = Vec::new();
+    for piece in pieces(text) {
+        let sounds = match voice.chars().next() {
+            Some('a') | Some('b') => english_sounds(&piece, voice.starts_with('a'))?,
+            _ => other_sounds(&piece, espeak_language(voice))?,
+        };
+        all.extend(kokoro_generate(&sounds, voice, speed)?);
+        all.extend(std::iter::repeat_n(0.0, (24000.0 * 0.15_f64).round() as usize)); // a short breath between pieces
+    }
+    Ok(all)
+}
+
+// The time of every word: Whisper listens to the speech, then the script's own spelling is used when the words line up.
+fn word_times(speech: &str, text: &str, voice: &str, output: &str) -> Result<usize> {
+    crate::areas::listen::transcribe(speech, output, "base", language(voice))?;
+    let mut transcript = read_json(output)?;
+    let script: Vec<&str> = text.split_whitespace().collect();
+    let count = transcript["words"].as_array().map_or(0, Vec::len);
+    if script.len() == count {
+        for (word, spelled) in transcript["words"].as_array_mut().into_iter().flatten().zip(&script) {
+            word["word"] = json!(spelled);
+        }
+        transcript["text"] = json!(script.join(" "));
+        std::fs::write(output, json_pretty(&transcript))?;
+    }
+    Ok(count)
+}
+
 /// Speak text into a sound file. Answers { engine, ... }.
+/// Any sound format works for the output (.wav, .mp3, …).
 pub fn speak(output: &str, text: &str, options: &SpeakOptions) -> Result<Answer> {
-    let _ = (output, text, options);
-    todo!("voice::speak")
+    if text.trim().is_empty() {
+        bail!("Give the words to say with --text (or --file script.txt).");
+    }
+    let engine = options.engine.as_deref().unwrap_or("kokoro");
+    let speed = options.speed.unwrap_or(1.0);
+    with_temp_dir(|folder| {
+        let raw = file_in(folder, if engine == "say" { "speech.aiff" } else { "speech.wav" });
+        let mut result = Answer::new();
+        result.insert("engine".into(), json!(engine));
+        if engine == "say" {
+            if !has_program("say") {
+                bail!("The say engine is only on macOS. Use the kokoro engine (the default).");
+            }
+            let mut args = Vec::new();
+            if let Some(voice) = &options.voice {
+                args.extend(strings!["-v", voice]);
+            }
+            args.extend(strings!["-r", js_round(180.0 * speed), "-o", raw, text]);
+            run("say", &args)?;
+            result.insert("voice".into(), json!(options.voice.as_deref().unwrap_or("default")));
+        } else {
+            let voice_name = options.voice.as_deref().unwrap_or("af_heart");
+            if voice(voice_name).is_none() {
+                bail!("Unknown voice \"{voice_name}\". See: {CLI} voice voices");
+            }
+            let speech = kokoro_speak(text, voice_name, speed)?;
+            crate::areas::sound::write_wav(&raw, &[speech.clone()], 24000)?;
+            result.insert("voice".into(), json!(voice_name));
+            result.insert("duration".into(), json!(round(speech.len() as f64 / 24000.0)));
+            if let Some(words) = &options.words {
+                result.insert("words".into(), json!(word_times(&raw, text, voice_name, words)?));
+            }
+        }
+        ffmpeg(&strings!["-i", raw, output])?;
+        Ok(result)
+    })
 }
 
 /// The Kokoro voices and the macOS say voices. Answers { kokoro, say }.
 pub fn voices() -> Result<Answer> {
-    todo!("voice::voices")
+    let kokoro: Vec<Value> = VOICES.iter().map(|(name, description)| json!({ "name": name, "description": description })).collect();
+    let mut say = Vec::new();
+    if has_program("say") {
+        // Lines look like: "Daniel              en_GB    # Hello! My name is Daniel."
+        let spaces = pattern(r"\s{2,}");
+        for line in run("say", &["-v", "?"])?.trim().split('\n') {
+            let line = line.split('#').next().unwrap_or("").trim();
+            say.push(spaces.replace_all(line, " ").into_owned());
+        }
+    }
+    answer(json!({ "kokoro": kokoro, "say": say }))
 }
 
 /// Speak text in the voice of a sample (clone pack). consent: who agreed, and when (required).
 /// emotion and pace: 0..1 (default 0.5). Answers the pack's result plus { consentFile }
 /// (bench reads seconds, loadSeconds, ramGb, vramGb).
+/// The consent is saved next to the output and in its metadata, and Chatterbox watermarks the audio.
 pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64, pace: f64) -> Result<Answer> {
-    let _ = (output, sample, text, consent, emotion, pace);
-    todo!("voice::clone")
+    use sha2::{Digest, Sha256};
+    require_file(sample)?;
+    if consent.trim().chars().count() < 10 {
+        bail!(
+            "Cloning a voice needs --consent \"...\" : who the voice belongs to and that they agreed, e.g. --consent \"Sam Lee agreed on 2026-11-18 to use their voice for the product video\"."
+        );
+    }
+    if text.trim().is_empty() {
+        bail!("Give the words to say with --text (or --file script.txt).");
+    }
+    let made = with_temp_dir(|folder| {
+        let prepared = file_in(folder, "sample.wav");
+        ffmpeg(&strings!["-i", sample, "-ac", "1", "-ar", "24000", prepared])?;
+        let raw = file_in(folder, "speech.wav");
+        let made = run_pack("clone", &strings![raw, "--sample", prepared, "--text", text, "--emotion", emotion, "--pace", pace])?;
+        ffmpeg(&strings!["-i", raw, "-metadata", format!("comment=AI voice clone (Chatterbox, watermarked). Consent: {consent}"), output])?;
+        Ok(made)
+    })?;
+    let name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let record = [
+        "joEdit voice clone record".to_string(),
+        format!("date: {}", iso_now()),
+        format!("consent: {consent}"),
+        format!("voice sample: {} (sha256 {})", name(sample), hex::encode(Sha256::digest(std::fs::read(sample)?))),
+        format!("output: {} (watermarked by Chatterbox/Perth)", name(output)),
+        format!("text: {text}"),
+    ]
+    .join("\n");
+    let consent_file = format!("{output}.consent.txt");
+    std::fs::write(&consent_file, record + "\n")?;
+    let mut result = answer(made)?;
+    result.insert("consentFile".into(), json!(consent_file));
+    Ok(result)
 }
 
 /// The stems Demucs makes.
@@ -84,9 +510,44 @@ pub const STEMS: &[&str] = &["vocals", "drums", "bass", "other"];
 
 /// Split music into vocals.wav, drums.wav, bass.wav and other.wav (stems pack). only: one stem and the rest
 /// ("" = all). model: htdemucs. Answers { folder, stems, ... } (bench reads seconds, loadSeconds, ramGb, vramGb).
+/// `only` keeps one stem plus everything else mixed together (e.g. only "vocals" gives vocals.wav and
+/// without-vocals.wav: voice isolation and karaoke).
 pub fn stems(input: &str, folder: &str, only: &str, model: &str) -> Result<Answer> {
-    let _ = (input, folder, only, model);
-    todo!("voice::stems")
+    require_file(input)?;
+    if !only.is_empty() && !STEMS.contains(&only) {
+        bail!("--only must be one of: {}", STEMS.join(", "));
+    }
+    let result = with_temp_dir(|temp| {
+        let prepared = file_in(temp, "music.wav");
+        ffmpeg(&strings!["-i", input, "-vn", "-ac", "2", "-ar", "44100", prepared])?;
+        run_pack("stems", &strings![prepared, folder, "--model", model])
+    })?;
+    // The pack answers { stems: { vocals: file, ... }, device, seconds, ramGb, ... }.
+    let mut measured = answer(result)?;
+    let files = measured.shift_remove("stems").unwrap_or(Value::Null);
+    let mut start = Answer::new();
+    start.insert("folder".into(), json!(folder));
+    if only.is_empty() {
+        let names: Vec<String> = files.as_object().map(|f| f.keys().cloned().collect()).unwrap_or_default();
+        start.insert("stems".into(), json!(names));
+        start.extend(measured);
+        return Ok(start);
+    }
+    // Mix the other stems into one file, then remove them.
+    let others: Vec<String> = STEMS.iter().filter(|name| **name != only).map(|name| file_in(folder, &format!("{name}.wav"))).collect();
+    let rest = file_in(folder, &format!("without-{only}.wav"));
+    let mut args = Vec::new();
+    for other in &others {
+        args.extend(strings!["-i", other]);
+    }
+    args.extend(strings!["-filter_complex", format!("amix=inputs={}:normalize=0", others.len()), rest]);
+    ffmpeg(&args)?;
+    for other in &others {
+        let _ = std::fs::remove_file(other);
+    }
+    start.insert("stems".into(), json!([only, format!("without-{only}")]));
+    start.extend(measured);
+    Ok(start)
 }
 
 // ---------- Commands ----------

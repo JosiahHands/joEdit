@@ -1,9 +1,7 @@
 //! 3D: renders Python scene scripts with headless Blender (packs/blender/run.py and packs/blender/kit.py),
 //! plus a 3D title and a turntable of a model. Not a uv pack: it uses the Blender installed on this computer.
 //! (The file is 3d.rs; its module is `three_d`, as a name cannot start with a digit.)
-//!
-//! SKELETON: every `todo!()` is to be filled in from areas/3d.ts. Signatures are what the other areas use.
-//! Done already (doctor and the tests need them): windows_blenders, find_blender.
+//! A scene script uses joEdit's kit (packs/blender/kit.py): shapes, 3D text, models, materials, lights, cameras, keyframes.
 
 use crate::core::shared::*;
 use std::path::Path;
@@ -74,16 +72,132 @@ pub struct RenderOptions {
     pub transparent: bool,      // see-through background (.png, .mov or .webm)
 }
 
+// Outputs that are one picture; anything else is a video.
+const PICTURE: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
 /// Render a Python scene script (it uses packs/blender/kit.py) to a picture or video. Answers what was rendered.
+/// A .png/.jpg/.webp output is one picture (frame `frame`); anything else is a video.
 pub fn render(script: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
-    let _ = (script, output, options);
-    todo!("3d::render")
+    require_file(script)?;
+    let engine = options.engine.as_deref().unwrap_or("eevee");
+    if !ENGINES.contains(&engine) {
+        bail!("Unknown engine \"{engine}\". Engines: {}", ENGINES.join(", "));
+    }
+    let draft = options.draft;
+    let fps = options.fps.unwrap_or(30.0);
+    let still = has_extension(output, PICTURE);
+    // FRAMES is always the whole animation, so a still of frame N shows the scene as it is at N
+    // (keyframes set at FRAMES stay at the end instead of collapsing onto N).
+    let frames = js_round(options.duration.unwrap_or(4.0) * fps).max(1.0);
+    let still_frame = options.frame.unwrap_or(1.0).max(1.0);
+    let scale = if draft { 0.5 } else { 1.0 };
+    let even = |n: f64| js_round(n * scale / 2.0) * 2.0;
+    let width = even(options.width.unwrap_or(1920.0));
+    let height = even(options.height.unwrap_or(1080.0));
+    let samples = options.samples.unwrap_or(if draft {
+        8.0
+    } else if engine == "cycles" {
+        128.0
+    } else {
+        64.0
+    });
+    let started = std::time::Instant::now();
+
+    with_temp_dir(|folder| {
+        let settings = folder.join("settings.json");
+        let frame_folder = folder.join("frames");
+        let printed_file = folder.join("printed.txt");
+        write_json_file(
+            &settings,
+            &json!({
+                "script": path_string(std::path::absolute(script)?), "folder": path_string(&frame_folder), "width": width, "height": height,
+                "fps": fps, "frames": frames, "engine": engine, "samples": samples, "transparent": options.transparent,
+                "fonts": path_string(&*FONTS), "still": if still { still_frame } else { 0.0 }, "printed": path_string(&printed_file),
+            }),
+        )?;
+        let run_py = LIB.join("packs").join("blender").join("run.py");
+        let blender = std::process::Command::new(find_blender()?)
+            .args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"])
+            .arg(&run_py)
+            .arg("--")
+            .arg(&settings)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| anyhow!("Blender could not start: {error}"))?;
+        // What the scene script printed (its print() calls), so the agent can debug with it.
+        let printed = std::fs::read_to_string(&printed_file).map(|text| text.trim().to_string()).unwrap_or_default();
+        if !blender.status.success() {
+            // Show the scene script's own error when there is one, otherwise the end of Blender's log.
+            let log = format!("{}\n{}", String::from_utf8_lossy(&blender.stdout), String::from_utf8_lossy(&blender.stderr));
+            let message = match log.find("Error in the scene script:") {
+                Some(at) => log[at..].to_string(),
+                None => {
+                    let lines: Vec<&str> = log.trim().split('\n').collect();
+                    format!("Blender failed:\n{}", lines[lines.len().saturating_sub(15)..].join("\n"))
+                }
+            };
+            if printed.is_empty() {
+                bail!("{message}");
+            }
+            bail!("{message}\nThe script printed:\n{printed}");
+        }
+        if still {
+            ffmpeg(&strings!["-i", file_in(&frame_folder, "still.png"), "-frames:v", "1", "-update", "1", output])?;
+        } else {
+            let count = std::fs::read_dir(&frame_folder).map(|entries| entries.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".png")).count()).unwrap_or(0);
+            if count == 0 {
+                bail!("Blender rendered no frames.");
+            }
+            let mut args = strings!["-framerate", fps, "-start_number", "1", "-i", file_in(&frame_folder, "%04d.png")];
+            args.extend(video_encoder(output, options.transparent, false));
+            args.push(output.to_string());
+            ffmpeg(&args)?;
+        }
+        let mut result = answer(json!({
+            "width": width, "height": height, "frames": if still { 1.0 } else { frames }, "engine": engine, "samples": samples,
+            "draft": draft, "seconds": round_to(started.elapsed().as_secs_f64(), 1),
+        }))?;
+        if !printed.is_empty() {
+            result.insert("printed".into(), json!(printed.split('\n').collect::<Vec<_>>()));
+        }
+        Ok(result)
+    })
+}
+
+// A scene script written by joEdit (turntable, title) is rendered like any other.
+fn render_generated(code: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
+    with_temp_dir(|folder| {
+        let script = file_in(folder, "scene.py");
+        std::fs::write(&script, code)?;
+        render(&script, output, options)
+    })
+}
+
+// A text as a Python string (JSON strings are valid Python strings).
+fn python_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_default()
 }
 
 /// A model (.glb, .obj, .fbx, .stl) turning on a stand. background default "#15151A", turns default 1.
+/// For products, characters, generated models.
 pub fn turntable(model: &str, output: &str, options: &RenderOptions, background: Option<&str>, turns: f64) -> Result<Answer> {
-    let _ = (model, output, options, background, turns);
-    todo!("3d::turntable")
+    require_file(model)?;
+    let background = python_string(background.unwrap_or("#15151A"));
+    let model = python_string(&path_string(std::path::absolute(model)?));
+    let degrees = 360.0 * turns;
+    let code = format!(
+        r#"
+model = load({model}, size=2.0)
+sky({background})
+ground({background}, reflect=0.25)
+studio_light("soft", target=(0, 0, 1))
+camera(location=(0, -6.5, 2.2), target=(0, 0, 0.9), lens=50)
+# Turn exactly {turns} time(s); the frame after the last is the start again, so it loops seamlessly.
+keyframe(model, "rotation_euler", {{1: (0, 0, 0), FRAMES + 1: (0, 0, {degrees})}}, ease=False)
+"#
+    );
+    let options = RenderOptions { duration: options.duration.or(Some(6.0)), ..options.clone() };
+    render_generated(&code, output, &options)
 }
 
 /// The 3D title's own options (colors and font default to the brand's).
@@ -99,8 +213,48 @@ pub struct TitleOptions {
 
 /// An extruded 3D title that swings into place under studio light, with a slow camera push.
 pub fn title(output: &str, options: &RenderOptions, title: &TitleOptions) -> Result<Answer> {
-    let _ = (output, options, title);
-    todo!("3d::title")
+    if title.text.trim().is_empty() {
+        bail!("Give the title with --text \"...\".");
+    }
+    let brand = load_brand(title.brand.as_deref())?;
+    let color = python_string(title.color.as_deref().unwrap_or(&brand.colors.primary));
+    let background = python_string(title.background.as_deref().unwrap_or(&brand.colors.background));
+    let (text, font) = (python_string(&title.text), python_string(title.font.as_deref().unwrap_or("BebasNeue")));
+    let subtitle = match &title.subtitle {
+        Some(subtitle) if !subtitle.is_empty() => format!(
+            r##"
+sub = text3d({}, size=0.32 * scale, depth=0.04, bevel=0.005, font="Montserrat",
+             material=material("#FFFFFF", rough=0.5))
+keyframe(sub, "location", {{seconds(0.9): (0, -0.2, -0.5), seconds(1.7): (0, -0.2, 0.32)}})"##,
+            python_string(subtitle)
+        ),
+        _ => String::new(),
+    };
+    let code = format!(
+        r#"
+import math
+sky({background})
+ground({background}, reflect=0.15)
+studio_light("dramatic", target=(0, 0, 1))
+cam = camera(location=(0, -9, 1.6), target=(0, 0, 1.1), lens=50)
+keyframe(cam, "location", {{1: (0, -9, 1.6), FRAMES: (0, -7.6, 1.35)}})
+
+title = text3d({text}, size=1.4, depth=0.35, bevel=0.03, font={font},
+               material=material({color}, metal=0.6, rough=0.25))
+# Fit the title in about 80% of the frame width at the camera's distance.
+bpy.context.view_layer.update()
+fov = 2 * math.atan(18 / 50)
+visible = 2 * 7.6 * math.tan(fov / 2) * min(1, WIDTH / HEIGHT)
+scale = min(1, 0.8 * visible / max(title.dimensions.x, 0.01))
+title.scale = (scale, scale, scale)
+landed = seconds(1.2)
+keyframe(title, "location", {{1: (0, 2.5, 1.15), landed: (0, 0, 1.15)}})
+keyframe(title, "rotation_euler", {{1: (90, 0, -40), landed: (90, 0, 0)}})
+{subtitle}
+"#
+    );
+    let options = RenderOptions { duration: options.duration.or(Some(4.0)), ..options.clone() };
+    render_generated(&code, output, &options)
 }
 
 // ---------- Commands ----------
