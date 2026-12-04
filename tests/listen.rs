@@ -163,12 +163,16 @@ fn beats_finds_downbeats_the_click_tracks_loud_first_click_of_each_bar() {
     }
 }
 
-// Low hum for 3 seconds, then a bright tone joins (a "drop").
+// Low hum for 3 seconds, then a bright tone joins (a "drop"). Made once: two tests read it at the same time, and
+// writing it again under one of them handed it a half-written file (no drop in it).
 fn make_drop() {
-    run_ffmpeg(&[
-        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=60:d=6", "-f", "lavfi", "-i", "sine=f=4000:d=3",
-        "-filter_complex", "[1]adelay=3000|3000,volume=4[b];[0][b]amix=inputs=2:duration=first", &file("drop.wav"),
-    ]);
+    static DROP: std::sync::Once = std::sync::Once::new();
+    DROP.call_once(|| {
+        run_ffmpeg(&[
+            "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=60:d=6", "-f", "lavfi", "-i", "sine=f=4000:d=3",
+            "-filter_complex", "[1]adelay=3000|3000,volume=4[b];[0][b]amix=inputs=2:duration=first", &file("drop.wav"),
+        ]);
+    });
 }
 
 #[test]

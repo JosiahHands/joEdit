@@ -454,12 +454,16 @@ fn titles_fit_the_frame_wrap_cjk_and_long_words_and_read_right_to_left() {
     ok(&["graphics", "title", &file("still-none.png"), "--text", long, "--animation", "none"]);
     ok(&["graphics", "title", &file("still-rise.png"), "--text", long]);
     assert!(region_diff(&file("still-none.png"), &file("still-rise.png"), "1920x1080+0+0") < 0.01, "the still misses words");
-    // Arabic reads right to left: the first word comes in first, on the right.
+    // Arabic reads right to left: the first word comes in first, at the right end of the title. Measured against the
+    // whole title, as each system's Arabic font is its own width (one line on macOS, two with Linux's DejaVu Sans).
     assert!(joedit::areas::graphics::right_to_left("مرحبا بكم") && !joedit::areas::graphics::right_to_left("Hello مرحبا"));
     ok(&["graphics", "title", &file("rtl.mp4"), "--text", "مرحبا بكم في العرض الجديد", "--width", "640", "--height", "360", "--duration", "3"]);
-    frame_at(&file("rtl.mp4"), 0.3, &file("rtl-early.png"));
+    frame_at(&file("rtl.mp4"), 0.15, &file("rtl-early.png"));
+    frame_at(&file("rtl.mp4"), 2.0, &file("rtl-full.png"));
     let (left, _, right, _) = ink_box(&file("rtl-early.png"), 640).expect("no word in yet");
-    assert!(left > 320 && right > 560, "the first Arabic words are not on the right: {left}..{right}");
+    let (full_left, _, full_right, _) = ink_box(&file("rtl-full.png"), 640).expect("no title");
+    let middle = (full_left + full_right) / 2;
+    assert!(left > middle && right + 10 >= full_right, "the first Arabic word is at {left}..{right}, not at the right of the title {full_left}..{full_right}");
 }
 
 #[test]

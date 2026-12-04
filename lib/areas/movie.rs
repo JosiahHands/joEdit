@@ -466,7 +466,7 @@ const BLENDS: &[(&str, BlendMode)] = &[
     ("luminosity", BlendMode::Luminosity),
 ];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 7; // bump to throw away old cached scenes after changing how scenes render
+const CACHE_VERSION: u32 = 8; // bump to throw away old cached scenes after changing how scenes render
 
 // A blend mode by name (TypeScript's BLENDS[name]).
 fn blend(name: &str) -> Option<BlendMode> {
@@ -1521,7 +1521,10 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
     }
     let color = ffmpeg_color(scene.color.as_deref().unwrap_or("black"))?;
     let inputs = [strings!["-f", "lavfi", "-i", format!("color=c={color}:s={width}x{height}:r={}:d={}", num(fps), num(duration))], silence.clone()].concat();
-    Ok(SceneSource { source: Source { inputs, graphs: vec![format!("[0:v]{fit}[v]")], cwd: None }, sound: format!("[1:a]{AUDIO_FORMAT}[a]"), made: None })
+    // ffmpeg's color source draws BT.601 YUV. Left to the automatic conversion to BT.709, a brand color came out
+    // up to 5/255 darker on Linux and Windows (x86) and 2/255 on macOS; this explicit one is exact on all of them.
+    let exact = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int";
+    Ok(SceneSource { source: Source { inputs, graphs: vec![format!("[0:v]{exact},{fit}[v]")], cwd: None }, sound: format!("[1:a]{AUDIO_FORMAT}[a]"), made: None })
 }
 
 // A generator's working copy that can go into the cache as it is (only silence added): H.264 4:2:0 at the movie's size.
