@@ -256,4 +256,128 @@ fn transcribe_gives_words_with_times() {
     let result = ok_json(&["listen", "transcribe", &file("speech.aiff"), &file("speech.json")]);
     assert!(result["text"].as_str().unwrap().to_lowercase().contains("hello"), "{result}");
     assert!(result["words"].as_u64().unwrap() >= 5, "{result}");
+    // .txt is the plain text.
+    ok(&["listen", "transcribe", &file("speech.aiff"), &file("speech.txt")]);
+    let text = fs::read_to_string(file("speech.txt")).unwrap();
+    assert!(text.to_lowercase().contains("hello") && !text.contains('{'), "{text}");
+}
+
+// ---------- v3 audit fixes ----------
+
+// macOS speech (the voice tests' source), `seconds` long or more: a paragraph said `times` times with pauses.
+fn spoken(name: &str, times: usize) -> String {
+    let text = "Okay, welcome back to the channel. Today we are going to fix a broken motor. The first thing you need is a meter. Let's get started.";
+    let status = std::process::Command::new("say").args(["-o", &file(&format!("{name}-once.aiff")), text]).status().unwrap();
+    assert!(status.success());
+    let once = file(&format!("{name}-once.aiff"));
+    let mut args: Vec<String> = ["-loglevel", "error", "-y"].map(String::from).to_vec();
+    for _ in 0..times {
+        args.extend(["-i".to_string(), once.clone()]);
+    }
+    let parts: String = (0..times).map(|n| format!("[{n}:a]aresample=16000,apad=pad_dur=0.8[p{n}];")).collect();
+    let labels: String = (0..times).map(|n| format!("[p{n}]")).collect();
+    args.extend(["-filter_complex".to_string(), format!("{parts}{labels}concat=n={times}:v=0:a=1"), "-ac".to_string(), "1".to_string(), file(&format!("{name}.wav"))]);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_ffmpeg(&refs);
+    file(&format!("{name}.wav"))
+}
+
+#[test]
+fn transcribe_hears_no_words_in_tones_music_and_noise() {
+    if !has_whisper() {
+        return skip("whisper model not installed");
+    }
+    setup();
+    // A steady tone (in.mp4), beeps, and pink noise: Whisper used to write "I'm sorry.", "you" or "Thank you." here.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*1000*t)*lt(mod(t,0.71),0.1)':s=16000:d=12", &file("beeps.wav")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=c=pink:a=0.1:d=12:r=16000", &file("pink.wav")]);
+    for sound in [file("in.mp4"), file("beeps.wav"), file("pink.wav")] {
+        let result = ok_json(&["listen", "transcribe", &sound, &file("nothing.json")]);
+        assert_eq!(result["words"], 0, "{sound}: {result}");
+        assert!(result["note"].as_str().unwrap().contains("No speech"), "{result}");
+    }
+    // Burning captions of nothing says so, instead of burning an invented word.
+    let run = cli(&["video", "captions", &file("in.mp4"), &file("x.mp4")]);
+    assert!(run.code == 1 && run.stderr.contains("No speech"), "{}", run.stderr);
+}
+
+#[test]
+fn transcribe_reads_long_sound_window_after_window_without_losing_or_repeating_sentences() {
+    if !has_whisper() || !cfg!(target_os = "macos") {
+        return skip("whisper model not installed (or not macOS)");
+    }
+    // About 80 s: the paragraph 9 times, so sentences fall across the 30 s windows.
+    let sound = spoken("long-talk", 9);
+    ok(&["listen", "transcribe", &sound, &file("long-talk.json")]);
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("long-talk.json")).unwrap()).unwrap();
+    let words = saved["words"].as_array().unwrap();
+    let starts: Vec<f64> = words.iter().map(|w| w["start"].as_f64().unwrap()).collect();
+    assert!(starts.windows(2).all(|w| w[1] >= w[0]), "times go backwards");
+    let text: String = words.iter().map(|w| w["word"].as_str().unwrap().to_lowercase()).collect::<Vec<_>>().join(" ");
+    let text = Regex::new(r"[^a-z ]").unwrap().replace_all(&text, "").to_string();
+    for phrase in ["welcome back to the channel", "fix a broken motor", "first thing you need is a meter"] {
+        assert_eq!(text.matches(phrase).count(), 9, "{phrase}: {text}");
+    }
+}
+
+#[test]
+fn transcribe_finds_the_language_from_the_speech_not_a_noisy_intro() {
+    if !has_whisper() || !cfg!(target_os = "macos") {
+        return skip("whisper model not installed (or not macOS)");
+    }
+    let talk = spoken("intro-talk", 1);
+    // 35 s of loud pink noise first (it used to be heard as "nn", Norwegian Nynorsk).
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=c=pink:a=0.1:d=35:r=16000", "-i", &talk,
+        "-filter_complex", "[0][1]concat=n=2:v=0:a=1", &file("noisy-intro.wav"),
+    ]);
+    let result = ok_json(&["listen", "transcribe", &file("noisy-intro.wav"), &file("noisy-intro.json")]);
+    assert_eq!(result["language"], "en", "{result}");
+    assert!(result["text"].as_str().unwrap().to_lowercase().contains("broken motor"), "{result}");
+}
+
+#[test]
+fn beats_finds_no_beat_in_silence_and_follows_a_tempo_change() {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "8", &file("quiet.wav")]);
+    let silent = ok_json(&["listen", "beats", &file("quiet.wav")]);
+    assert_eq!((silent["bpm"].as_f64(), silent["count"].as_u64()), (Some(0.0), Some(0)), "{silent}");
+    assert!(silent["note"].as_str().unwrap().contains("silent"), "{silent}");
+    // Speech-like sound without a pulse (noise bursts at random-ish times): no beat.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='random(0)*0.5*gt(sin(2*PI*0.37*t)*sin(2*PI*1.13*t)*sin(2*PI*2.71*t),0.1)':s=11025:d=12", &file("bursts.wav")]);
+    let loose = ok_json(&["listen", "beats", &file("bursts.wav")]);
+    assert!(loose["confidence"].as_f64().unwrap() < 0.15 && loose["count"] == 0, "{loose}");
+    // 104 BPM for 10 s, then 135 BPM: the beats follow the change.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi",
+        "-i", "aevalsrc='0.8*sin(2*PI*1000*t)*if(lt(t,10),lt(mod(t,60/104),0.03),lt(mod(t-10,60/135),0.03))':s=44100:d=20",
+        &file("speedup.wav"),
+    ]);
+    let result = ok_json(&["listen", "beats", &file("speedup.wav")]);
+    assert!(result["confidence"].as_f64().unwrap() > 0.3, "{result}");
+    assert!(result["tempo"].as_array().unwrap().iter().any(|t| (t[1].as_f64().unwrap() - 135.0).abs() < 3.0), "{result}");
+    let clicks: Vec<f64> = (0..18).map(|k| k as f64 * 60.0 / 104.0).chain((0..23).map(|k| 10.0 + k as f64 * 60.0 / 135.0)).collect();
+    let late: Vec<f64> = result["beats"].as_array().unwrap().iter().map(|b| b.as_f64().unwrap()).filter(|b| *b > 11.0).collect();
+    assert!(late.len() >= 18, "{result}");
+    for beat in late {
+        let off = clicks.iter().map(|c| (c - beat).abs()).fold(f64::INFINITY, f64::min);
+        assert!(off < 0.05, "beat at {beat} is {off} s from a click");
+    }
+}
+
+#[test]
+fn loudness_of_short_sounds_bands_of_silence_and_energy_of_long_sounds() {
+    setup();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=1000:d=0.1", "-af", "volume=-12dB", &file("blip.wav")]);
+    let blip = ok_json(&["listen", "loudness", &file("blip.wav")]);
+    assert!(blip["verdict"].as_str().unwrap().contains("too short"), "{blip}");
+    assert!(blip["peak"].as_f64().unwrap() > -35.0 && blip["rms"].is_number(), "{blip}");
+    // A video without sound: a clear message, not an ffmpeg error.
+    let run = cli(&["listen", "loudness", &file("silent.mp4")]);
+    assert!(run.code == 1 && run.stderr.contains("No audio"), "{}", run.stderr);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "300", &file("long-quiet.wav")]);
+    let bands = ok_json(&["listen", "bands", &file("long-quiet.wav")]);
+    assert_eq!((bands["verdict"].as_str(), bands["strongest"].is_null()), (Some("silent"), true), "{bands}");
+    // 5 minutes at the default 0.1 s would be 3000 numbers per list: at most 1200.
+    let energy = ok_json(&["listen", "energy", &file("long-quiet.wav")]);
+    assert!(energy["full"].as_array().unwrap().len() <= 1200 && energy["note"].is_string(), "{}", energy["every"]);
 }

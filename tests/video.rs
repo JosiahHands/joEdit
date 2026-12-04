@@ -545,3 +545,237 @@ fn errors_missing_file_and_help() {
     assert_eq!(cli(&["video", "trim", &file("in.mp4"), &file("x.mp4"), "--start", "2", "--end", "1"]).code, 1);
     assert_eq!(cli(&["video"]).code, 0);
 }
+
+// ---------- v3 audit fixes ----------
+
+// The picture stream's codec, pixel format, size, frame rate and colour transfer, as ffprobe says.
+fn picture_stream(path: &str) -> String {
+    let output = std::process::Command::new(joedit::core::shared::FFPROBE.as_str())
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt,width,height,r_frame_rate,color_transfer", "-of", "csv=p=0", path])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+// A 641x361 4:4:4 clip at 24000/1001 fps with mono sound: odd size, a pixel format players refuse.
+fn odd_clip() -> String {
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24000/1001", "-f", "lavfi", "-i", "sine=f=440",
+        "-t", "2", "-vf", "scale=641:361", "-pix_fmt", "yuv444p", "-c:v", "libx264", "-ac", "1", &file("odd.mp4"),
+    ]);
+    file("odd.mp4")
+}
+
+#[test]
+fn every_video_output_plays_everywhere_even_from_odd_4_4_4_input() {
+    setup();
+    let odd = odd_clip();
+    let edits: Vec<(&str, Vec<&str>)> = vec![
+        ("trim", vec!["--start", "0.5", "--end", "1.5"]),
+        ("grade", vec!["--look", "noir", "--strength", "0.5"]),
+        ("effects", vec!["--vignette", "0.5"]),
+        ("fade", vec!["--in", "0.5", "--color", "white"]),
+        ("speed", vec!["--factor", "2"]),
+        ("reverse", vec![]),
+        ("convert", vec![]),
+        ("interpolate", vec!["--fps", "30", "--method", "motion"]),
+    ];
+    for (command, extra) in edits {
+        let output = file(&format!("odd-{command}.mp4"));
+        let mut args = vec!["video", command, odd.as_str(), output.as_str()];
+        args.extend(extra);
+        ok(&args);
+        let stream = picture_stream(&output);
+        assert!(stream.starts_with("h264,640,360,yuv420p,"), "{command}: {stream}");
+        // The moov atom is at the front (+faststart), so web players start at once.
+        let bytes = fs::read(&output).unwrap();
+        let find = |tag: &[u8]| bytes.windows(4).position(|w| w == tag).unwrap();
+        assert!(find(b"moov") < find(b"mdat"), "{command}: moov at the end");
+    }
+    // The exact frame rate is kept (24000/1001, not 1199/50).
+    ok(&["video", "concat", &odd, &odd, &file("odd-concat.mp4")]);
+    assert!(picture_stream(&file("odd-concat.mp4")).contains("24000/1001"), "{}", picture_stream(&file("odd-concat.mp4")));
+}
+
+#[test]
+fn hdr_footage_is_tone_mapped_to_normal_colours() {
+    setup();
+    // An iPhone-like HLG clip: 10-bit HEVC, BT.2020, arib-std-b67.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=1",
+        "-vf", "zscale=tin=bt709:min=bt709:pin=bt709:rin=pc:t=arib-std-b67:p=bt2020:m=bt2020nc:r=tv,format=yuv420p10le",
+        "-c:v", "libx265", "-x265-params", "log-level=error", "-tag:v", "hvc1",
+        "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc", &file("hlg.mp4"),
+    ]);
+    if !std::path::Path::new(&file("hlg.mp4")).exists() {
+        return skip("this ffmpeg cannot make an HLG test clip");
+    }
+    assert_eq!(ok_json(&["video", "info", &file("hlg.mp4")])["hdr"], true);
+    ok(&["video", "trim", &file("hlg.mp4"), &file("hlg-sdr.mp4"), "--start", "0", "--end", "0.5"]);
+    let stream = picture_stream(&file("hlg-sdr.mp4"));
+    assert!(stream.starts_with("h264,320,240,yuv420p,") && stream.contains("bt709"), "{stream}");
+    // The frame looks more like the SDR picture it was made from than a plain (washed-out) decode does.
+    ok(&["video", "frame", &file("hlg.mp4"), &file("hlg.png"), "--time", "0.5"]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-ss", "0.5", "-i", &file("hlg.mp4"), "-frames:v", "1", &file("hlg-plain.png")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=1", "-ss", "0.5", "-frames:v", "1", &file("hlg-source.png")]);
+    let (mapped, plain) = (region_diff(&file("hlg-source.png"), &file("hlg.png"), "320x240+0+0"), region_diff(&file("hlg-source.png"), &file("hlg-plain.png"), "320x240+0+0"));
+    assert!(mapped < plain, "tone-mapped {mapped} vs plain {plain}");
+}
+
+#[test]
+fn jump_cuts_keep_picture_and_sound_together() {
+    // A white flash and a beep together every 0.71 s, with silence between: 60 cuts.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=160x120:r=30:d=45",
+        "-f", "lavfi", "-i", "aevalsrc='0.6*sin(2*PI*1000*t)*lt(mod(t,0.71),0.1)':s=48000:d=45",
+        "-filter_complex", "[0]drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(mod(t,0.71),0.1)'[v]",
+        "-map", "[v]", "-map", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("beeps.mp4"),
+    ]);
+    let result = ok_json(&["video", "remove-silence", &file("beeps.mp4"), &file("beeps-cut.mp4"), "--min", "0.3", "--pad", "0.05"]);
+    assert!(result["cuts"].as_u64().unwrap() >= 50, "{result}");
+    // The answer is the real length, and picture and sound are equally long.
+    let streams = probe(&file("beeps-cut.mp4")).unwrap();
+    near(result["after"].as_f64().unwrap(), streams.duration(), 0.05);
+    // Every flash still has its beep: compare where each starts.
+    let frames = std::process::Command::new(joedit::core::shared::FFMPEG.as_str())
+        .args(["-loglevel", "error", "-i", &file("beeps-cut.mp4"), "-vf", "scale=4:4,format=gray", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap()
+        .stdout;
+    let bright: Vec<bool> = frames.chunks(16).map(|f| f.iter().map(|v| u32::from(*v)).sum::<u32>() / 16 > 128).collect();
+    let flashes: Vec<f64> = (1..bright.len()).filter(|&i| bright[i] && !bright[i - 1]).map(|i| i as f64 / 30.0).collect();
+    let samples = std::process::Command::new(joedit::core::shared::FFMPEG.as_str())
+        .args(["-loglevel", "error", "-i", &file("beeps-cut.mp4"), "-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "-"])
+        .output()
+        .unwrap()
+        .stdout;
+    let sound: Vec<f32> = samples.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs()).collect();
+    let loud: Vec<bool> = sound.chunks(40).map(|c| c.iter().copied().fold(0.0, f32::max) > 0.2).collect();
+    let beeps: Vec<f64> = (1..loud.len()).filter(|&i| loud[i] && !loud[i - 1]).map(|i| i as f64 * 40.0 / 8000.0).collect();
+    assert!(flashes.len() >= 50 && beeps.len() >= 50, "{} flashes, {} beeps", flashes.len(), beeps.len());
+    let offsets: Vec<f64> = beeps.iter().map(|b| flashes.iter().map(|f| b - f).min_by(|x, y| x.abs().total_cmp(&y.abs())).unwrap()).collect();
+    let (first, last) = (offsets[..5].iter().sum::<f64>() / 5.0, offsets[offsets.len() - 5..].iter().sum::<f64>() / 5.0);
+    assert!((last - first).abs() < 0.04, "drift: {first} s at the start, {last} s at the end");
+}
+
+#[test]
+fn frame_at_the_very_end_gives_the_last_frame() {
+    setup();
+    let length = info(&file("in.mp4")).duration;
+    for name in ["end.png", "end.jpg"] {
+        let _ = fs::remove_file(file(name));
+        ok(&["video", "frame", &file("in.mp4"), &file(name), "--time", &length.to_string()]);
+        assert!(fs::metadata(file(name)).unwrap().len() > 0, "{name} not made");
+    }
+    assert_eq!(cli(&["video", "frame", &file("in.mp4"), &file("x.png"), "--time", "99"]).code, 1);
+}
+
+#[test]
+fn phone_footage_with_a_changing_frame_rate_keeps_its_length() {
+    // 2 s at 60 fps, then 4 s at 20 fps (one frame in three kept), with 6 s of sound.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=60:d=6", "-f", "lavfi", "-i", "sine=f=300:d=6",
+        "-vf", "select='lt(t,2)+gte(t,2)*not(mod(n,3))'", "-fps_mode", "vfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("vfr.mp4"),
+    ]);
+    let details = ok_json(&["video", "info", &file("vfr.mp4")]);
+    assert_eq!(details["vfr"], true, "{details}");
+    assert!(details["avgFps"].as_f64().unwrap() < 45.0, "{details}");
+    // Slow motion keeps the clip's frame rate (not half of it).
+    ok(&["video", "speed", &file("in.mp4"), &file("slow-30.mp4"), "--factor", "0.5"]);
+    assert!(picture_stream(&file("slow-30.mp4")).ends_with(",30/1"), "{}", picture_stream(&file("slow-30.mp4")));
+    if !has_asset("upscaler") {
+        return skip("upscaler asset not installed");
+    }
+    ok(&["video", "upscale", &file("vfr.mp4"), &file("vfr-big.mp4"), "--style", "fast"]);
+    let made = probe(&file("vfr-big.mp4")).unwrap();
+    near(made.duration(), 6.0, 0.15);
+}
+
+#[test]
+fn trim_is_frame_exact_and_checks_its_numbers() {
+    setup();
+    ok(&["video", "trim", &file("in.mp4"), &file("trim-late.mp4"), "--start", "2", "--end", "3"]);
+    frame_at(&file("in.mp4"), 2.0, &file("trim-source.png"));
+    frame_at(&file("trim-late.mp4"), 0.0, &file("trim-first.png"));
+    assert!(region_diff(&file("trim-source.png"), &file("trim-first.png"), "320x240+0+0") < 0.03);
+    assert_eq!(cli(&["video", "trim", &file("in.mp4"), &file("x.mp4"), "--start", "-1", "--end", "1"]).code, 1);
+    assert!(cli(&["video", "trim", &file("sound.mp3"), &file("x.mp4"), "--start", "0", "--end", "1"]).stderr.contains("no picture"));
+}
+
+#[test]
+fn clear_errors_instead_of_ffmpeg_ones() {
+    setup();
+    let says = |args: &[&str], text: &str| {
+        let run = cli(args);
+        assert!(run.code == 1 && run.stderr.contains(text), "{}: {}", args.join(" "), run.stderr);
+    };
+    says(&["video", "crop", &file("in.mp4"), &file("x.mp4"), "--x", "300", "--y", "0", "--width", "100", "--height", "100"], "outside");
+    says(&["video", "fade", &file("in.mp4"), &file("x.mp4"), "--in", "1", "--color", "notacolor"], "Unknown color");
+    says(&["video", "fade", &file("in.mp4"), &file("x.mp4"), "--in", "-1"], "0 or more");
+    says(&["video", "add-audio", &file("in.mp4"), &file("x.mp4"), "--audio", &file("silent.mp4")], "no sound");
+    says(&["video", "pip", &file("in.mp4"), &file("silent.mp4"), &file("x.mp4"), "--size", "2"], "--size");
+    paint(&file("sticker.png"), 20, 20, |_, _| RED);
+    says(&["video", "overlay", &file("in.mp4"), &file("sticker.png"), &file("x.mp4"), "--width", "5"], "--width");
+}
+
+#[test]
+fn mute_and_convert_make_webm_and_gif() {
+    setup();
+    ok(&["video", "mute", &file("in.mp4"), &file("muted.webm")]);
+    assert!(picture_stream(&file("muted.webm")).starts_with("vp9,"));
+    ok(&["video", "concat", &file("in.mp4"), &file("silent.mp4"), &file("joined.gif")]);
+    assert_eq!(picture::info(&file("joined.gif")).unwrap().format, "GIF");
+}
+
+#[test]
+fn a_full_frame_layer_covers_the_frame_and_text_can_be_timed() {
+    setup();
+    // A see-through layer the video's size (like a lower third from graphics): placed over the whole frame.
+    paint(&file("frame-layer.png"), 320, 240, |x, y| if x < 40 && y < 40 { RED } else { CLEAR });
+    ok(&["video", "overlay", &file("in.mp4"), &file("frame-layer.png"), &file("layered.mp4")]);
+    frame_at(&file("layered.mp4"), 1.0, &file("layered.png"));
+    assert!(pixel(&file("layered.png"), 20, 20).starts_with("srgb(2"), "{}", pixel(&file("layered.png"), 20, 20));
+    // Text only from 1 s to 2 s.
+    ok(&["video", "text", &file("in.mp4"), &file("timed-text.mp4"), "--text", "HELLO", "--x", "20", "--y", "20", "--size", "60", "--box", "#000000", "--at", "1", "--duration", "1"]);
+    let shown = |time: f64| {
+        frame_at(&file("timed-text.mp4"), time, &file("timed.png"));
+        frame_at(&file("in.mp4"), time, &file("untimed.png"));
+        region_diff(&file("timed.png"), &file("untimed.png"), "120x60+20+20") > 0.1
+    };
+    assert!(!shown(0.5) && shown(1.5) && !shown(2.5));
+}
+
+#[test]
+fn reframe_can_make_a_full_size_phone_video() {
+    setup();
+    ok(&["video", "reframe", &file("in.mp4"), &file("phone-1080.mp4"), "--aspect", "9:16", "--width", "270"]);
+    let made = info(&file("phone-1080.mp4"));
+    assert_eq!(made.width, 270);
+    near(f64::from(made.height), 480.0, 6.0);
+}
+
+#[test]
+fn transcripts_for_another_file_are_refused() {
+    setup();
+    let words = json!({ "words": [{ "word": "late", "start": 30.0, "end": 30.5 }] });
+    fs::write(file("late.json"), words.to_string()).unwrap();
+    let run = cli(&["video", "remove-fillers", &file("in.mp4"), &file("x.mp4"), "--transcript", &file("late.json")]);
+    assert!(run.code == 1 && run.stderr.contains("another"), "{}", run.stderr);
+    let run = cli(&["video", "captions", &file("in.mp4"), &file("x.mp4"), "--transcript", &file("late.json")]);
+    assert!(run.code == 1 && run.stderr.contains("another"), "{}", run.stderr);
+}
+
+#[test]
+fn captions_take_layout_flags() {
+    setup();
+    let words = json!({ "words": [{ "word": "Big", "start": 0.2, "end": 0.7 }, { "word": "words.", "start": 0.8, "end": 1.6 }] });
+    fs::write(file("layout-words.json"), words.to_string()).unwrap();
+    ok(&[
+        "video", "captions", &file("in.mp4"), &file("cap-layout.mp4"), "--transcript", &file("layout-words.json"),
+        "--style", "minimal", "--position", "top", "--size", "40", "--box", "none", "--uppercase", "--margin", "0.05",
+    ]);
+    frame_at(&file("in.mp4"), 1.0, &file("cap-l-before.png"));
+    frame_at(&file("cap-layout.mp4"), 1.0, &file("cap-l-after.png"));
+    assert!(region_diff(&file("cap-l-before.png"), &file("cap-l-after.png"), "320x80+0+0") > 0.03, "no caption at the top");
+    assert!(region_diff(&file("cap-l-before.png"), &file("cap-l-after.png"), "320x80+0+160") < 0.03, "caption at the bottom");
+}

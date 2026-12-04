@@ -1688,12 +1688,13 @@ fn run_design_script(ctx: &OfflineAudioContext, script: &str, source: &str, dura
     runtime.set_loader(ScriptFiles, ScriptFiles);
     // A script that never ends (an endless loop) is stopped after a time budget instead of hanging forever.
     let started = std::time::Instant::now();
-    let budget = std::time::Duration::from_secs_f64(DESIGN_SECONDS);
+    let seconds = design_seconds();
+    let budget = std::time::Duration::from_secs_f64(seconds);
     runtime.set_interrupt_handler(Some(Box::new(move || started.elapsed() > budget)));
     let context = rquickjs::Context::full(&runtime)?;
     let studio = Rc::new(RefCell::new(Studio { base: ctx.base().clone(), nodes: vec![Node::Destination(ctx.destination())], listener: Default::default() }));
     let name = path_string(tidy_path(&std::path::absolute(script)?));
-    context.with(|js| -> Result<()> {
+    let result = context.with(|js| -> Result<()> {
         let fail = |error| script_error(&js, error);
         js.globals().set("__studio", studio_object(&js, &studio).map_err(fail)?).map_err(fail)?;
         js.eval::<(), _>(DESIGN_PRELUDE).map_err(fail)?;
@@ -1708,18 +1709,18 @@ fn run_design_script(ctx: &OfflineAudioContext, script: &str, source: &str, dura
         let run: Function = js.globals().get("__design").map_err(fail)?;
         let length = ((duration * f64::from(RATE)).ceil()).max(1.0);
         let done: Promise = run.call((make, duration, length)).map_err(fail)?;
-        done.finish::<()>().map_err(|error| {
-            if started.elapsed() > budget {
-                anyhow!("The design script ran for more than {DESIGN_SECONDS} seconds and was stopped (an endless loop?).")
-            } else {
-                fail(error)
-            }
-        })
-    })
+        done.finish::<()>().map_err(fail)
+    });
+    if result.is_err() && started.elapsed() > budget {
+        bail!("The design script ran for more than {seconds} seconds and was stopped (an endless loop?).");
+    }
+    result
 }
 
-// How long a design script may run (building its sounds; rendering them comes after).
-const DESIGN_SECONDS: f64 = 120.0;
+// How long a design script may run (building its sounds; rendering them comes after): 120 s, or JOEDIT_DESIGN_SECONDS.
+fn design_seconds() -> f64 {
+    std::env::var("JOEDIT_DESIGN_SECONDS").ok().map(|s| js_number(&s)).filter(|s| *s > 0.0).unwrap_or(120.0)
+}
 
 // ---------- The mixer ----------
 

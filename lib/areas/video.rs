@@ -5,7 +5,7 @@
 //! CLI:     joedit video <command> <input> <output> [--flags]
 //! Library: joedit::areas::video::trim(...)
 
-use crate::areas::{graphics, listen, look, picture};
+use crate::areas::{fx, graphics, listen, look, picture};
 use crate::core::shared::*;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -717,6 +717,7 @@ pub struct CaptionsOptions {
     pub model: Option<String>,
     pub brand: Option<String>,
     pub speakers: bool,
+    pub layout: graphics::CaptionLayout, // font, size, colours, box, capitals, length, lines, margin, animation
 }
 
 /// What `captions` made.
@@ -742,7 +743,7 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
         // does not keep a caption up for many seconds.
         let words: Vec<listen::Word> = words.into_iter().map(|w| listen::Word { end: w.end.min(w.start + 1.5), ..w }).collect();
         let overlay = file_in(folder, "captions.mov");
-        let made = graphics::captions_overlay(
+        let made = graphics::captions_overlay_with(
             &words,
             &overlay,
             &graphics::CaptionsOverlayOptions {
@@ -755,6 +756,7 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
                 brand: Some(load_brand(options.brand.as_deref())?),
                 speaker_colors: options.speakers,
             },
+            &options.layout,
         )?;
         let graph = format!("[0:v]{}null[main];[main][1:v]overlay=0:0:eof_action=pass,{}[v]", first_filters(&details), last_filters(output));
         let mut args = strings!["-i", input, "-i", overlay, "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"];
@@ -1088,7 +1090,8 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     let (width, height) = (details.width / 2 * 2, details.height / 2 * 2);
     let rate = if details.fps > 0.0 { fraction(&details.rate) } else { 30.0 };
     let audio = details.has_audio.then(|| input.to_string());
-    let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, ..Default::default() })?;
+    // The encoder runs on its own thread, so blurring and encoding overlap.
+    let mut writer = fx::FrameWriter::start(output, &VideoOptions { width, height, fps: rate, audio, ..Default::default() })?;
     let graph = details.hdr.then(|| format!("[0:v]{}null[pre]", first_filters(&details)));
     let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), graph, ..Default::default() })?;
     let mut blurred = 0;
@@ -1101,7 +1104,7 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
         if !boxes.is_empty() {
             blurred += 1;
         }
-        writer.write(&frame.pixels)?;
+        writer.write(frame.pixels)?;
     }
     writer.finish()?;
     let most = checks.iter().map(|c| c.things.len()).max().unwrap_or(0);
@@ -1976,9 +1979,21 @@ pub fn commands() -> Commands {
         (
             "captions",
             Command::new(
-                "captions <input> <output> [--transcript words.json] [--style karaoke|pop|bold|minimal] [--position bottom|center|top] [--speakers] [--brand brand.json] [--model base]  (--speakers: a color per speaker; use a transcript from listen speakers)",
+                "captions <input> <output> [--transcript words.json] [--style karaoke|pop|bold|minimal] [--position bottom|center|top] [--animation none|fade|pop] [--font \"Bebas Neue\"] [--size N] [--color white] [--highlight \"#FFD166\"] [--box \"rgba(0,0,0,0.6)\"|none] [--uppercase] [--max-chars N] [--max-lines 2] [--margin 0.12] [--speakers] [--brand brand.json] [--model base]  (--speakers: a color per speaker; use a transcript from listen speakers)",
                 |a| {
                     let (input, output) = in_out(a)?;
+                    let layout = graphics::CaptionLayout {
+                        font: a.flag_string("font"),
+                        size: a.number("size")?,
+                        color: a.flag_string("color"),
+                        highlight: a.flag_string("highlight"),
+                        background: a.flag_string("box"),
+                        uppercase: a.flag("uppercase").map(|v| v != "false"),
+                        max_chars: a.number("max-chars")?.map(|n| n.max(1.0) as usize),
+                        max_lines: a.number("max-lines")?.map(|n| n.max(1.0) as usize),
+                        margin: a.number("margin")?,
+                        animation: a.flag_string("animation"),
+                    };
                     let options = CaptionsOptions {
                         transcript: a.flag_string("transcript"),
                         style: a.flag("style").map(graphics::CaptionStyle::parse).transpose()?,
@@ -1986,6 +2001,7 @@ pub fn commands() -> Commands {
                         model: a.flag_string("model"),
                         brand: a.flag_string("brand"),
                         speakers: a.is_true("speakers"),
+                        layout,
                     };
                     answer(captions(&input, &output, &options)?)
                 },

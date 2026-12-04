@@ -1669,7 +1669,7 @@ impl Whisper {
             // ("Thank you.", "you") count as no speech whenever it was not sure there was speech.
             let said = self.decode(&text).trim().to_lowercase();
             let invented = no_speech > 0.3 && HALLUCINATIONS.contains(&said.trim_end_matches(['.', '!', '?']));
-            let hallucinated = (no_speech > 0.4 && avg_logprob < -1.0) || (no_speech > 0.85 && avg_logprob < -0.5) || repetition(&text) > 2.4 || invented;
+            let hallucinated = (no_speech > 0.4 && avg_logprob < -1.0) || (no_speech > 0.85 && avg_logprob < -0.5) || looping(&text) || invented;
             if hallucinated {
                 dropped += 1;
             } else if keep > 0 {
@@ -1863,14 +1863,24 @@ impl Whisper {
 // What Whisper writes for music, noise and silence (it was trained on subtitles that end that way).
 const HALLUCINATIONS: &[&str] = &["you", "thank you", "thanks for watching", "thank you for watching", "i'm sorry", "bye", "so", "okay", "uh", "um", "hmm"];
 
-// How much a text repeats itself: tokens per different run of 3 tokens (about 1 for real speech; "you you you ..."
-// or one sentence over and over is far higher). openai-whisper uses the gzip ratio for the same check (2.4).
-fn repetition(tokens: &[i64]) -> f64 {
-    if tokens.len() < 12 {
-        return 1.0;
+// True when Whisper is stuck in a loop: a short run of tokens (up to 8: "you", "2 tbps.") said 4 times or more in
+// a row, covering half the text. (openai-whisper checks the gzip ratio; that also catches a speaker who really
+// says the same sentence again, so this looks only for short loops, which people do not make.)
+fn looping(tokens: &[i64]) -> bool {
+    for period in 1..=8 {
+        let mut best = 0;
+        for start in 0..tokens.len().saturating_sub(period) {
+            let mut repeats = 1;
+            while start + (repeats + 1) * period <= tokens.len() && tokens[start + repeats * period..start + (repeats + 1) * period] == tokens[start..start + period] {
+                repeats += 1;
+            }
+            best = best.max(repeats);
+        }
+        if best >= 4 && best * period * 2 >= tokens.len() {
+            return true;
+        }
     }
-    let runs: HashSet<&[i64]> = tokens.windows(3).collect();
-    (tokens.len() - 2) as f64 / runs.len() as f64
+    false
 }
 
 // Punctuation joins its word: opening marks the word after, closing marks the word before
