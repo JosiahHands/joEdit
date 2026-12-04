@@ -13,11 +13,11 @@ use std::rc::Rc;
 use std::sync::Once;
 use web_audio_api::context::{BaseAudioContext, ConcreteBaseAudioContext, OfflineAudioContext};
 use web_audio_api::node::{
-    AudioBufferSourceNode, AudioDestinationNode, AudioNode, AudioScheduledSourceNode, BiquadFilterNode, BiquadFilterOptions, BiquadFilterType, ChannelCountMode,
-    ChannelInterpretation, ChannelMergerNode, ChannelSplitterNode, ConstantSourceNode, ConvolverNode, DelayNode, DynamicsCompressorNode, GainNode, IIRFilterNode,
-    OscillatorNode, OscillatorType, OverSampleType, StereoPannerNode, WaveShaperNode,
+    AnalyserNode, AudioBufferSourceNode, AudioDestinationNode, AudioNode, AudioScheduledSourceNode, BiquadFilterNode, BiquadFilterOptions, BiquadFilterType,
+    ChannelCountMode, ChannelInterpretation, ChannelMergerNode, ChannelSplitterNode, ConstantSourceNode, ConvolverNode, DelayNode, DistanceModelType,
+    DynamicsCompressorNode, GainNode, IIRFilterNode, OscillatorNode, OscillatorType, OverSampleType, PannerNode, PanningModelType, StereoPannerNode, WaveShaperNode,
 };
-use web_audio_api::{AudioBuffer, AudioParam, PeriodicWaveOptions};
+use web_audio_api::{AudioBuffer, AudioListener, AudioParam, AutomationRate, PeriodicWaveOptions};
 
 // ---------- Sound as numbers ----------
 // Web Audio works on channels of numbers between -1 and 1. joEdit always uses stereo at 48000 per second.
@@ -544,14 +544,18 @@ pub fn design(script: &str, output: &str, duration: f64) -> Result<Answer> {
 }
 
 // The Web Audio a design script sees: JavaScript classes (ctx, nodes, params, buffers) over the
-// web-audio-api nodes in Rust, which `__studio` reaches by number (see Studio below).
-const DESIGN_PRELUDE: &str = r#"
+// web-audio-api nodes in Rust, which `__studio` reaches by number (see Studio below). Plus the bits of
+// Node a sample-based script needs: node:fs, node:path, node:url, URL and import.meta.
+const DESIGN_PRELUDE: &str = r##"
 (() => {
   const studio = globalThis.__studio;
   delete globalThis.__studio;
   const RATE = studio.rate;
+  const LISTENER = -2; // the number Rust knows ctx.listener's AudioParams by
   const num = (value) => (value === undefined ? 0 : Number(value));
-  // Buffers go to Rust just before rendering, so a script may fill a buffer after giving it to a node.
+  const invalidState = (message) => Object.assign(new Error(`InvalidStateError - ${message}`), { name: "InvalidStateError" });
+  // Buffers are live, as in Node: their numbers go to Rust just before rendering, so changing a buffer's
+  // channel data after giving it to a node (even after start) is what the render plays.
   const pending = new Set();
 
   class AudioParam {
@@ -562,6 +566,8 @@ const DESIGN_PRELUDE: &str = r#"
     get defaultValue() { return this._call("defaultValue"); }
     get minValue() { return this._call("minValue"); }
     get maxValue() { return this._call("maxValue"); }
+    get automationRate() { return studio.rate_of(this._node, this._name, ""); }
+    set automationRate(v) { studio.rate_of(this._node, this._name, String(v)); }
     setValueAtTime(v, t) { this._call("setValueAtTime", v, t); return this; }
     linearRampToValueAtTime(v, t) { this._call("linearRampToValueAtTime", v, t); return this; }
     exponentialRampToValueAtTime(v, t) { this._call("exponentialRampToValueAtTime", v, t); return this; }
@@ -583,14 +589,35 @@ const DESIGN_PRELUDE: &str = r#"
     copyFromChannel(destination, c, start = 0) { destination.set(this._channels[c].subarray(start, start + destination.length)); }
     copyToChannel(source, c, start = 0) { this._channels[c].set(source.subarray(0, this.length - start), start); }
   }
+  // A buffer around channels Rust made (noise, decoded samples).
+  const bufferOf = (channels) => {
+    const buffer = new AudioBuffer({ numberOfChannels: 0, length: 0, sampleRate: RATE });
+    buffer._channels = channels;
+    buffer.length = channels[0]?.length ?? 0;
+    return buffer;
+  };
 
-  // The AudioParams of each kind of node, and the plain settings an options object may give.
+  // The AudioParams of each kind of node.
   const PARAMS = {
     oscillator: ["frequency", "detune"], gain: ["gain"], biquad: ["frequency", "detune", "Q", "gain"],
     source: ["playbackRate", "detune"], constant: ["offset"], delay: ["delayTime"],
-    compressor: ["threshold", "knee", "ratio", "attack", "release"], panner: ["pan"],
+    compressor: ["threshold", "knee", "ratio", "attack", "release"], stereoPanner: ["pan"],
+    panner: ["positionX", "positionY", "positionZ", "orientationX", "orientationY", "orientationZ"],
   };
-  const SETTINGS = new Set(["type", "buffer", "loop", "loopStart", "loopEnd", "curve", "oversample", "normalize", "channelCount", "channelCountMode", "channelInterpretation"]);
+  // True if an options object may set this key (a setter or a plain field, not a method).
+  const settable = (object, key) => {
+    for (let p = object; p; p = Object.getPrototypeOf(p)) {
+      const d = Object.getOwnPropertyDescriptor(p, key);
+      if (d) return Boolean(d.set || (d.writable && typeof d.value !== "function"));
+    }
+    return false;
+  };
+  // A plain setting kept in Rust (type, loop, fftSize ...), as a getter and setter on a class.
+  const setting = (Class, key, kind = String) => Object.defineProperty(Class.prototype, key, {
+    get() { const v = studio.get(this._id, key); return kind === Number ? Number(v) : kind === Boolean ? v === "true" : v; },
+    set(v) { studio.set(this._id, key, String(kind === Boolean ? Boolean(v) : v)); },
+    configurable: true,
+  });
 
   class AudioNode {
     constructor(context, kind, options, count = 0, feedforward = [], feedback = []) {
@@ -601,7 +628,7 @@ const DESIGN_PRELUDE: &str = r#"
         if (this[key] instanceof AudioParam) this[key].value = value;
         else if (key === "periodicWave") this.setPeriodicWave(value);
         else if (key === "disableNormalization") this.normalize = !value;
-        else if (SETTINGS.has(key)) this[key] = value;
+        else if (settable(this, key)) this[key] = value;
       }
     }
     connect(destination, output = 0, input = 0) {
@@ -612,22 +639,22 @@ const DESIGN_PRELUDE: &str = r#"
       studio.connect(this._id, destination._id, num(output), num(input));
       return destination;
     }
-    disconnect(destination) {
-      if (destination instanceof AudioParam) studio.disconnect(this._id, destination._node, destination._name);
-      else if (destination instanceof AudioNode) studio.disconnect(this._id, destination._id, "");
-      else studio.disconnect(this._id, -1, "");
+    // disconnect(), disconnect(output), disconnect(node or param), disconnect(node or param, output), disconnect(node, output, input)
+    disconnect(destination, output, input) {
+      const one = (n) => (n === undefined ? -1 : num(n));
+      if (destination === undefined) studio.disconnect(this._id, -1, "", -1, -1);
+      else if (typeof destination === "number") studio.disconnect(this._id, -1, "", num(destination), -1);
+      else if (destination instanceof AudioParam) studio.disconnect(this._id, destination._node, destination._name, one(output), -1);
+      else studio.disconnect(this._id, destination._id, "", one(output), one(input));
     }
-    get channelCount() { return Number(studio.get(this._id, "channelCount")); }
-    set channelCount(v) { studio.set(this._id, "channelCount", String(v)); }
-    get channelCountMode() { return studio.get(this._id, "channelCountMode"); }
-    set channelCountMode(v) { studio.set(this._id, "channelCountMode", String(v)); }
-    get channelInterpretation() { return studio.get(this._id, "channelInterpretation"); }
-    set channelInterpretation(v) { studio.set(this._id, "channelInterpretation", String(v)); }
     get numberOfInputs() { return Number(studio.get(this._id, "numberOfInputs")); }
     get numberOfOutputs() { return Number(studio.get(this._id, "numberOfOutputs")); }
     addEventListener() {}
     removeEventListener() {}
   }
+  setting(AudioNode, "channelCount", Number);
+  setting(AudioNode, "channelCountMode");
+  setting(AudioNode, "channelInterpretation");
 
   class AudioScheduledSourceNode extends AudioNode {
     start(when = 0, offset, duration) { studio.start(this._id, num(when), offset === undefined ? -1 : num(offset), duration === undefined ? -1 : num(duration)); }
@@ -641,22 +668,24 @@ const DESIGN_PRELUDE: &str = r#"
 
   class OscillatorNode extends AudioScheduledSourceNode {
     constructor(context, options) { super(context, "oscillator", options); }
-    get type() { return studio.get(this._id, "type"); }
-    set type(v) { studio.set(this._id, "type", String(v)); }
     setPeriodicWave(wave) { studio.wave(this._id, wave._real, wave._imag, wave._disable); }
   }
+  setting(OscillatorNode, "type");
 
   class AudioBufferSourceNode extends AudioScheduledSourceNode {
     constructor(context, options) { super(context, "source", options); }
     get buffer() { return this._buffer ?? null; }
-    set buffer(b) { this._buffer = b; pending.add(this); }
-    get loop() { return studio.get(this._id, "loop") === "true"; }
-    set loop(v) { studio.set(this._id, "loop", String(Boolean(v))); }
-    get loopStart() { return Number(studio.get(this._id, "loopStart")); }
-    set loopStart(v) { studio.set(this._id, "loopStart", String(v)); }
-    get loopEnd() { return Number(studio.get(this._id, "loopEnd")); }
-    set loopEnd(v) { studio.set(this._id, "loopEnd", String(v)); }
+    set buffer(b) {
+      // As in Node: a source takes one buffer for good (null does not count).
+      if (b && this._buffer_set) throw invalidState("cannot assign buffer twice");
+      if (b) this._buffer_set = true;
+      this._buffer = b ?? null;
+      pending.add(this);
+    }
   }
+  setting(AudioBufferSourceNode, "loop", Boolean);
+  setting(AudioBufferSourceNode, "loopStart", Number);
+  setting(AudioBufferSourceNode, "loopEnd", Number);
 
   class ConstantSourceNode extends AudioScheduledSourceNode {
     constructor(context, options) { super(context, "constant", options); }
@@ -668,9 +697,8 @@ const DESIGN_PRELUDE: &str = r#"
 
   class BiquadFilterNode extends AudioNode {
     constructor(context, options) { super(context, "biquad", options); }
-    get type() { return studio.get(this._id, "type"); }
-    set type(v) { studio.set(this._id, "type", String(v)); }
   }
+  setting(BiquadFilterNode, "type");
 
   class DelayNode extends AudioNode {
     constructor(context, options = {}) { super(context, "delay", options, options?.maxDelayTime ?? 1); }
@@ -679,18 +707,16 @@ const DESIGN_PRELUDE: &str = r#"
   class ConvolverNode extends AudioNode {
     constructor(context, options) { super(context, "convolver", options); }
     get buffer() { return this._buffer ?? null; }
-    set buffer(b) { this._buffer = b; pending.add(this); }
-    get normalize() { return studio.get(this._id, "normalize") === "true"; }
-    set normalize(v) { studio.set(this._id, "normalize", String(Boolean(v))); }
+    set buffer(b) { this._buffer = b ?? null; pending.add(this); }
   }
+  setting(ConvolverNode, "normalize", Boolean);
 
   class WaveShaperNode extends AudioNode {
     constructor(context, options) { super(context, "shaper", options); }
     get curve() { return this._curve ?? null; }
     set curve(c) { this._curve = c ? Float32Array.from(c) : null; if (c) studio.shape(this._id, this._curve); }
-    get oversample() { return studio.get(this._id, "oversample"); }
-    set oversample(v) { studio.set(this._id, "oversample", String(v)); }
   }
+  setting(WaveShaperNode, "oversample");
 
   class DynamicsCompressorNode extends AudioNode {
     constructor(context, options) { super(context, "compressor", options); }
@@ -698,8 +724,41 @@ const DESIGN_PRELUDE: &str = r#"
   }
 
   class StereoPannerNode extends AudioNode {
-    constructor(context, options) { super(context, "panner", options); }
+    constructor(context, options) { super(context, "stereoPanner", options); }
   }
+
+  // 3D position of a sound, heard from ctx.listener.
+  class PannerNode extends AudioNode {
+    constructor(context, options) { super(context, "panner", options); }
+    setPosition(x, y, z) { this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z; }
+    setOrientation(x, y, z) { this.orientationX.value = x; this.orientationY.value = y; this.orientationZ.value = z; }
+  }
+  setting(PannerNode, "panningModel");
+  setting(PannerNode, "distanceModel");
+  for (const key of ["refDistance", "maxDistance", "rolloffFactor", "coneInnerAngle", "coneOuterAngle", "coneOuterGain"]) setting(PannerNode, key, Number);
+
+  class AudioListener {
+    constructor() {
+      for (const name of ["positionX", "positionY", "positionZ", "forwardX", "forwardY", "forwardZ", "upX", "upY", "upZ"]) this[name] = new AudioParam(LISTENER, name);
+    }
+    setPosition(x, y, z) { this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z; }
+    setOrientation(x, y, z, upX, upY, upZ) {
+      this.forwardX.value = x; this.forwardY.value = y; this.forwardZ.value = z;
+      this.upX.value = upX; this.upY.value = upY; this.upZ.value = upZ;
+    }
+  }
+
+  // An analyser sees the sound while it plays; before rendering it sees silence.
+  class AnalyserNode extends AudioNode {
+    constructor(context, options) { super(context, "analyser", options); }
+    get frequencyBinCount() { return Number(studio.get(this._id, "frequencyBinCount")); }
+    getFloatFrequencyData(array) { array.set(studio.analyse(this._id, "floatFrequency").slice(0, array.length)); }
+    getByteFrequencyData(array) { array.set(studio.analyse(this._id, "byteFrequency").slice(0, array.length)); }
+    getFloatTimeDomainData(array) { array.set(studio.analyse(this._id, "floatTime").slice(0, array.length)); }
+    getByteTimeDomainData(array) { array.set(studio.analyse(this._id, "byteTime").slice(0, array.length)); }
+  }
+  setting(AnalyserNode, "fftSize", Number);
+  for (const key of ["minDecibels", "maxDecibels", "smoothingTimeConstant"]) setting(AnalyserNode, key, Number);
 
   class ChannelMergerNode extends AudioNode {
     constructor(context, options = {}) { super(context, "merger", options, options?.numberOfInputs ?? 6); }
@@ -722,15 +781,19 @@ const DESIGN_PRELUDE: &str = r#"
     }
   }
 
+  const notOffline = (what) => () => { throw new Error(`${what} is not available in sound design (it needs live sound or runs script code while rendering). Use files with ctx.decodeAudioData, buffers you fill, and AudioParam automation.`); };
+
   class OfflineAudioContext {
     constructor(length, sampleRate) {
       this.length = length;
       this.sampleRate = sampleRate;
       this.numberOfChannels = 2;
       this.destination = new AudioDestinationNode(this);
+      this.oncomplete = null;
     }
     get currentTime() { return 0; }
     get state() { return "suspended"; }
+    get listener() { return (this._listener ??= new AudioListener()); }
     createOscillator() { return new OscillatorNode(this); }
     createGain() { return new GainNode(this); }
     createBiquadFilter() { return new BiquadFilterNode(this); }
@@ -741,23 +804,121 @@ const DESIGN_PRELUDE: &str = r#"
     createWaveShaper() { return new WaveShaperNode(this); }
     createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
     createStereoPanner() { return new StereoPannerNode(this); }
+    createPanner() { return new PannerNode(this); }
+    createAnalyser() { return new AnalyserNode(this); }
     createChannelMerger(numberOfInputs = 6) { return new ChannelMergerNode(this, { numberOfInputs }); }
     createChannelSplitter(numberOfOutputs = 6) { return new ChannelSplitterNode(this, { numberOfOutputs }); }
     createIIRFilter(feedforward, feedback) { return new IIRFilterNode(this, { feedforward, feedback }); }
     createBuffer(numberOfChannels, length, sampleRate) { return new AudioBuffer({ numberOfChannels, length, sampleRate }); }
     createPeriodicWave(real, imag, options = {}) { return new PeriodicWave(this, { real, imag, ...options }); }
-    decodeAudioData() { return Promise.reject(new Error("decodeAudioData is not available in sound design: build sounds from oscillators, noise and buffers.")); }
+    // Any sound file's bytes (an ArrayBuffer, Buffer or typed array) → an AudioBuffer at the context's rate.
+    decodeAudioData(data, success, failure) {
+      try {
+        const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        const buffer = bufferOf(studio.decode(bytes));
+        success?.(buffer);
+        return Promise.resolve(buffer);
+      } catch (error) {
+        failure?.(error);
+        return Promise.reject(error);
+      }
+    }
+    resume() { return Promise.resolve(); }
+    suspend() { return Promise.reject(new Error("suspend is not available in sound design: joEdit renders the whole sound after your function returns.")); }
+    startRendering() { return Promise.reject(new Error("joEdit renders the sound after your function returns: do not call startRendering.")); }
+    addEventListener() {}
+    removeEventListener() {}
   }
+  for (const name of ["createScriptProcessor", "createMediaElementSource", "createMediaStreamSource", "createMediaStreamTrackSource", "createMediaStreamDestination"]) {
+    OfflineAudioContext.prototype[name] = notOffline(name);
+  }
+
+  // ---------- Node built-ins: URL, node:url, node:path, node:fs ----------
+
+  // Enough of URL for files: new URL("./kick.wav", import.meta.url).
+  class URL {
+    constructor(url, base) {
+      url = String(url);
+      if (/^[a-z][a-z\d+.-]+:/i.test(url)) this.href = url; // a scheme has 2+ letters, so "C:\" is not one
+      else if (base === undefined) throw new TypeError(`Invalid URL: ${url}`);
+      else {
+        const root = String(base instanceof URL ? base.href : base);
+        const origin = root.match(/^[a-z][a-z\d+.-]*:\/\/[^/]*/i)?.[0] ?? "";
+        const folder = url.startsWith("/") ? "" : root.slice(origin.length).replace(/[?#].*$/, "").replace(/[^/]*$/, "");
+        const parts = [];
+        for (const part of (folder + url).split("/")) {
+          if (part === "..") parts.length > 1 && parts.pop();
+          else if (part !== ".") parts.push(part);
+        }
+        this.href = origin + parts.join("/");
+      }
+    }
+    get protocol() { return this.href.slice(0, this.href.indexOf(":") + 1); }
+    get pathname() { return this.href.replace(/^[a-z][a-z\d+.-]*:(\/\/[^/]*)?/i, "").replace(/[?#].*$/, ""); }
+    toString() { return this.href; }
+    toJSON() { return this.href; }
+  }
+
+  const path = {
+    sep: studio.sep,
+    delimiter: studio.windows ? ";" : ":",
+    join: (...parts) => studio.path("join", parts.map(String)),
+    resolve: (...parts) => studio.path("resolve", parts.map(String)),
+    normalize: (p) => studio.path("normalize", [String(p)]),
+    dirname: (p) => studio.path("dirname", [String(p)]),
+    basename: (p, ext) => {
+      const base = studio.path("basename", [String(p)]);
+      return ext && base.endsWith(ext) && base !== ext ? base.slice(0, -ext.length) : base;
+    },
+    extname: (p) => studio.path("extname", [String(p)]),
+    isAbsolute: (p) => studio.path("isAbsolute", [String(p)]) === "true",
+    relative: (from, to) => studio.path("relative", [String(from), String(to)]),
+  };
+
+  const fileURLToPath = (url) => {
+    const href = url instanceof URL ? url.href : String(url);
+    if (!href.startsWith("file:")) throw new TypeError(`The URL must be of scheme file: ${href}`);
+    const file = decodeURIComponent(new URL(href).pathname);
+    return studio.windows ? file.replace(/^\/([A-Za-z]:)/, "$1").replaceAll("/", "\\") : file;
+  };
+  const pathToFileURL = (file) => {
+    let absolute = path.resolve(String(file)).replaceAll("\\", "/");
+    if (!absolute.startsWith("/")) absolute = `/${absolute}`;
+    return new URL(`file://${encodeURI(absolute).replaceAll("?", "%3F").replaceAll("#", "%23")}`);
+  };
+  const toPath = (file) => (file instanceof URL ? fileURLToPath(file) : String(file));
+
+  const fs = {
+    readFileSync(file, options) {
+      const name = toPath(file);
+      const encoding = typeof options === "string" ? options : options?.encoding;
+      if (encoding) return studio.readText(name);
+      const bytes = studio.readFile(name);
+      bytes.toString = () => studio.readText(name); // like a Buffer: JSON.parse(readFileSync(file)) works
+      return bytes;
+    },
+    existsSync: (file) => studio.exists(toPath(file)),
+    readdirSync: (folder) => studio.readdir(toPath(folder)),
+    writeFileSync(file, data) {
+      if (typeof data === "string") studio.writeText(toPath(file), data);
+      else studio.writeBytes(toPath(file), data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    },
+    mkdirSync: (folder) => studio.mkdir(toPath(folder)),
+  };
+  const promises = {
+    readFile: async (file, options) => fs.readFileSync(file, options),
+    writeFile: async (file, data) => fs.writeFileSync(file, data),
+    readdir: async (folder) => fs.readdirSync(folder),
+    mkdir: async (folder) => fs.mkdirSync(folder),
+  };
+  fs.promises = promises;
+  // What `import ... from "node:fs"` (and "fs", "node:path" ...) gives a script.
+  globalThis.__joeditNode = { "node:fs": fs, "node:fs/promises": promises, "node:path": path, "node:url": { URL, fileURLToPath, pathToFileURL } };
 
   // Run a script's default export, then hand the buffers to Rust.
   globalThis.__design = (make, duration, length) => {
     const ctx = new OfflineAudioContext(length, RATE);
-    const noise = (seconds, color = "white") => {
-      const buffer = new AudioBuffer({ numberOfChannels: 2, length: 1, sampleRate: RATE });
-      buffer._channels = studio.noise(num(seconds), String(color));
-      buffer.length = buffer._channels[0].length;
-      return buffer;
-    };
+    const noise = (seconds, color = "white") => bufferOf(studio.noise(num(seconds), String(color)));
     return Promise.resolve(make({ ctx, duration, noise })).then(() => {
       for (const node of pending) {
         if (node._buffer) studio.buffer(node._id, num(node._buffer.sampleRate), ...node._buffer._channels);
@@ -768,11 +929,14 @@ const DESIGN_PRELUDE: &str = r#"
   const log = (...items) => studio.log(items.map((item) => (typeof item === "string" ? item : JSON.stringify(item))).join(" "));
   Object.assign(globalThis, {
     AudioParam, AudioBuffer, AudioNode, AudioScheduledSourceNode, OscillatorNode, AudioBufferSourceNode, ConstantSourceNode, GainNode,
-    BiquadFilterNode, DelayNode, ConvolverNode, WaveShaperNode, DynamicsCompressorNode, StereoPannerNode, ChannelMergerNode,
-    ChannelSplitterNode, IIRFilterNode, PeriodicWave, console: { log, info: log, warn: log, error: log },
+    BiquadFilterNode, DelayNode, ConvolverNode, WaveShaperNode, DynamicsCompressorNode, StereoPannerNode, PannerNode, AudioListener,
+    AnalyserNode, ChannelMergerNode, ChannelSplitterNode, IIRFilterNode, PeriodicWave, URL, console: { log, info: log, warn: log, error: log },
   });
 })();
-"#;
+"##;
+
+// ctx.listener's AudioParams are reached by this number (it is not a node).
+const LISTENER: i32 = -2;
 
 // One Web Audio node a design script made.
 enum Node {
@@ -786,7 +950,9 @@ enum Node {
     Convolver(ConvolverNode),
     Shaper(WaveShaperNode),
     Compressor(DynamicsCompressorNode),
-    Panner(StereoPannerNode),
+    StereoPanner(StereoPannerNode),
+    Panner(PannerNode),
+    Analyser(AnalyserNode),
     Merger(ChannelMergerNode),
     Splitter(ChannelSplitterNode),
     Iir(IIRFilterNode),
@@ -805,7 +971,9 @@ impl Node {
             Node::Convolver(n) => n,
             Node::Shaper(n) => n,
             Node::Compressor(n) => n,
+            Node::StereoPanner(n) => n,
             Node::Panner(n) => n,
+            Node::Analyser(n) => n,
             Node::Merger(n) => n,
             Node::Splitter(n) => n,
             Node::Iir(n) => n,
@@ -831,7 +999,13 @@ impl Node {
             (Node::Compressor(n), "ratio") => n.ratio(),
             (Node::Compressor(n), "attack") => n.attack(),
             (Node::Compressor(n), "release") => n.release(),
-            (Node::Panner(n), "pan") => n.pan(),
+            (Node::StereoPanner(n), "pan") => n.pan(),
+            (Node::Panner(n), "positionX") => n.position_x(),
+            (Node::Panner(n), "positionY") => n.position_y(),
+            (Node::Panner(n), "positionZ") => n.position_z(),
+            (Node::Panner(n), "orientationX") => n.orientation_x(),
+            (Node::Panner(n), "orientationY") => n.orientation_y(),
+            (Node::Panner(n), "orientationZ") => n.orientation_z(),
             _ => return None,
         })
     }
@@ -853,6 +1027,9 @@ const FILTER_TYPES: &[(&str, BiquadFilterType)] = &[
 const COUNT_MODES: &[(&str, ChannelCountMode)] = &[("max", ChannelCountMode::Max), ("clamped-max", ChannelCountMode::ClampedMax), ("explicit", ChannelCountMode::Explicit)];
 const INTERPRETATIONS: &[(&str, ChannelInterpretation)] = &[("speakers", ChannelInterpretation::Speakers), ("discrete", ChannelInterpretation::Discrete)];
 const OVERSAMPLES: &[(&str, OverSampleType)] = &[("none", OverSampleType::None), ("2x", OverSampleType::X2), ("4x", OverSampleType::X4)];
+const PANNING_MODELS: &[(&str, PanningModelType)] = &[("equalpower", PanningModelType::EqualPower), ("HRTF", PanningModelType::HRTF)];
+const DISTANCE_MODELS: &[(&str, DistanceModelType)] = &[("linear", DistanceModelType::Linear), ("inverse", DistanceModelType::Inverse), ("exponential", DistanceModelType::Exponential)];
+const AUTOMATION_RATES: &[(&str, AutomationRate)] = &[("a-rate", AutomationRate::A), ("k-rate", AutomationRate::K)];
 
 // A setting by its name ("lowpass" → Lowpass), and back.
 fn setting<T: Copy>(table: &[(&str, T)], name: &str) -> std::result::Result<T, String> {
@@ -872,6 +1049,7 @@ type Answered<T> = std::result::Result<T, String>;
 struct Studio {
     base: ConcreteBaseAudioContext,
     nodes: Vec<Node>,
+    listener: std::cell::OnceCell<AudioListener>, // made when a script first uses ctx.listener
 }
 
 impl Studio {
@@ -884,6 +1062,21 @@ impl Studio {
     }
 
     fn param(&self, id: i32, name: &str) -> Answered<&AudioParam> {
+        if id == LISTENER {
+            let listener = self.listener.get_or_init(|| self.base.listener());
+            return Ok(match name {
+                "positionX" => listener.position_x(),
+                "positionY" => listener.position_y(),
+                "positionZ" => listener.position_z(),
+                "forwardX" => listener.forward_x(),
+                "forwardY" => listener.forward_y(),
+                "forwardZ" => listener.forward_z(),
+                "upX" => listener.up_x(),
+                "upY" => listener.up_y(),
+                "upZ" => listener.up_z(),
+                _ => return Err(format!("The listener has no AudioParam \"{name}\".")),
+            });
+        }
         self.node(id)?.param(name).ok_or_else(|| format!("This node has no AudioParam \"{name}\"."))
     }
 
@@ -899,7 +1092,9 @@ impl Studio {
             "convolver" => Node::Convolver(base.create_convolver()),
             "shaper" => Node::Shaper(base.create_wave_shaper()),
             "compressor" => Node::Compressor(base.create_dynamics_compressor()),
-            "panner" => Node::Panner(base.create_stereo_panner()),
+            "stereoPanner" => Node::StereoPanner(base.create_stereo_panner()),
+            "panner" => Node::Panner(base.create_panner()),
+            "analyser" => Node::Analyser(base.create_analyser()),
             "merger" => Node::Merger(base.create_channel_merger(count as usize)),
             "splitter" => Node::Splitter(base.create_channel_splitter(count as usize)),
             "iir" => Node::Iir(base.create_iir_filter(feedforward, feedback)),
@@ -929,6 +1124,15 @@ impl Studio {
         Ok(0.0)
     }
 
+    // An AudioParam's automationRate ("a-rate" or "k-rate"); `value` changes it unless empty.
+    fn automation_rate(&self, id: i32, name: &str, value: &str) -> Answered<String> {
+        let param = self.param(id, name)?;
+        if !value.is_empty() {
+            param.set_automation_rate(setting(AUTOMATION_RATES, value)?);
+        }
+        Ok(setting_name(AUTOMATION_RATES, param.automation_rate()))
+    }
+
     // A node's plain setting (type, loop, channelCount ...) as text.
     fn get(&self, id: i32, key: &str) -> Answered<String> {
         let node = self.node(id)?;
@@ -942,6 +1146,19 @@ impl Studio {
             (Node::Convolver(n), "normalize") => n.normalize().to_string(),
             (Node::Shaper(n), "oversample") => setting_name(OVERSAMPLES, n.oversample()),
             (Node::Compressor(n), "reduction") => n.reduction().to_string(),
+            (Node::Panner(n), "panningModel") => setting_name(PANNING_MODELS, n.panning_model()),
+            (Node::Panner(n), "distanceModel") => setting_name(DISTANCE_MODELS, n.distance_model()),
+            (Node::Panner(n), "refDistance") => n.ref_distance().to_string(),
+            (Node::Panner(n), "maxDistance") => n.max_distance().to_string(),
+            (Node::Panner(n), "rolloffFactor") => n.rolloff_factor().to_string(),
+            (Node::Panner(n), "coneInnerAngle") => n.cone_inner_angle().to_string(),
+            (Node::Panner(n), "coneOuterAngle") => n.cone_outer_angle().to_string(),
+            (Node::Panner(n), "coneOuterGain") => n.cone_outer_gain().to_string(),
+            (Node::Analyser(n), "fftSize") => n.fft_size().to_string(),
+            (Node::Analyser(n), "frequencyBinCount") => n.frequency_bin_count().to_string(),
+            (Node::Analyser(n), "minDecibels") => n.min_decibels().to_string(),
+            (Node::Analyser(n), "maxDecibels") => n.max_decibels().to_string(),
+            (Node::Analyser(n), "smoothingTimeConstant") => n.smoothing_time_constant().to_string(),
             (_, "channelCount") => audio.channel_count().to_string(),
             (_, "channelCountMode") => setting_name(COUNT_MODES, audio.channel_count_mode()),
             (_, "channelInterpretation") => setting_name(INTERPRETATIONS, audio.channel_interpretation()),
@@ -961,12 +1178,52 @@ impl Studio {
             (Node::Source(n), "loopEnd") => n.set_loop_end(number),
             (Node::Convolver(n), "normalize") => n.set_normalize(value == "true"),
             (Node::Shaper(n), "oversample") => n.set_oversample(setting(OVERSAMPLES, value)?),
+            (Node::Panner(n), "panningModel") => n.set_panning_model(setting(PANNING_MODELS, value)?),
+            (Node::Panner(n), "distanceModel") => n.set_distance_model(setting(DISTANCE_MODELS, value)?),
+            (Node::Panner(n), "refDistance") => n.set_ref_distance(number),
+            (Node::Panner(n), "maxDistance") => n.set_max_distance(number),
+            (Node::Panner(n), "rolloffFactor") => n.set_rolloff_factor(number),
+            (Node::Panner(n), "coneInnerAngle") => n.set_cone_inner_angle(number),
+            (Node::Panner(n), "coneOuterAngle") => n.set_cone_outer_angle(number),
+            (Node::Panner(n), "coneOuterGain") => n.set_cone_outer_gain(number),
+            (Node::Analyser(n), "fftSize") => n.set_fft_size(number as usize),
+            (Node::Analyser(n), "minDecibels") => n.set_min_decibels(number),
+            (Node::Analyser(n), "maxDecibels") => n.set_max_decibels(number),
+            (Node::Analyser(n), "smoothingTimeConstant") => n.set_smoothing_time_constant(number),
             (n, "channelCount") => n.audio().set_channel_count(number as usize),
             (n, "channelCountMode") => n.audio().set_channel_count_mode(setting(COUNT_MODES, value)?),
             (n, "channelInterpretation") => n.audio().set_channel_interpretation(setting(INTERPRETATIONS, value)?),
             _ => return Err(format!("This node has no setting \"{key}\".")),
         }
         Ok(())
+    }
+
+    // What an analyser sees now: "floatFrequency", "byteFrequency", "floatTime" or "byteTime".
+    fn analyse(&mut self, id: i32, kind: &str) -> Answered<Vec<f64>> {
+        let Node::Analyser(n) = self.node_mut(id)? else { return Err("Only analysers analyse.".into()) };
+        let (bins, size) = (n.frequency_bin_count(), n.fft_size());
+        Ok(match kind {
+            "floatFrequency" => {
+                let mut data = vec![0.0f32; bins];
+                n.get_float_frequency_data(&mut data);
+                data.into_iter().map(f64::from).collect()
+            }
+            "byteFrequency" => {
+                let mut data = vec![0u8; bins];
+                n.get_byte_frequency_data(&mut data);
+                data.into_iter().map(f64::from).collect()
+            }
+            "floatTime" => {
+                let mut data = vec![0.0f32; size];
+                n.get_float_time_domain_data(&mut data);
+                data.into_iter().map(f64::from).collect()
+            }
+            _ => {
+                let mut data = vec![0u8; size];
+                n.get_byte_time_domain_data(&mut data);
+                data.into_iter().map(f64::from).collect()
+            }
+        })
     }
 
     // start(when, offset, duration) of a source; a negative offset or duration means "not given".
@@ -1002,13 +1259,22 @@ impl Studio {
         Ok(())
     }
 
-    // Disconnect from everything (to < 0), from one node, or from one AudioParam of it.
-    fn disconnect(&self, from: i32, to: i32, name: &str) -> Answered<()> {
+    // Like Node's disconnect: everything (to < 0, output < 0), one output (to < 0), everything to one node or
+    // AudioParam (name), or only from one output of this node, or only that output to one input.
+    fn disconnect(&self, from: i32, to: i32, name: &str, output: i32, input: i32) -> Answered<()> {
         let node = self.node(from)?.audio();
-        match (to, name) {
-            (..0, _) => node.disconnect(),
-            (_, "") => node.disconnect_dest(self.node(to)?.audio()),
-            _ => node.disconnect_dest(self.param(to, name)?),
+        if to == -1 {
+            match output {
+                ..0 => node.disconnect(),
+                _ => node.disconnect_output(output as usize),
+            }
+            return Ok(());
+        }
+        let target: &dyn AudioNode = if name.is_empty() { self.node(to)?.audio() } else { self.param(to, name)? };
+        match (output, input) {
+            (..0, _) => node.disconnect_dest(target),
+            (_, ..0) => node.disconnect_dest_from_output(target, output as usize),
+            _ => node.disconnect_dest_from_output_to_input(target, output as usize, input as usize),
         }
         Ok(())
     }
@@ -1065,16 +1331,84 @@ fn guard<'js, T>(js: &Ctx<'js>, work: impl FnOnce() -> Answered<T>) -> rquickjs:
     }
 }
 
-// A Float32Array's numbers.
-fn floats(array: &TypedArray<'_, f32>) -> Vec<f32> {
-    // SAFETY: the slice is copied at once, before any JavaScript runs again.
+// A Float32Array's numbers, and a Uint8Array's bytes.
+// SAFETY (both): the slice is copied at once, before any JavaScript runs again.
+fn floats_of(array: &TypedArray<'_, f32>) -> Vec<f32> {
     unsafe { array.as_slice().to_vec() }
+}
+fn bytes_of(array: &TypedArray<'_, u8>) -> Vec<u8> {
+    unsafe { array.as_slice().to_vec() }
+}
+
+// A file error the way Node words it: "ENOENT: no such file or directory, open 'kick.wav'".
+fn file_error(error: std::io::Error, action: &str, path: &str) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => format!("ENOENT: no such file or directory, {action} '{path}'"),
+        _ => format!("{error}, {action} '{path}'"),
+    }
+}
+
+// A path tidied without touching the disk: "a/./b/../c" → "a/c" (Node's path.normalize).
+fn tidy_path(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut tidy = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(tidy.components().next_back(), Some(Component::Normal(_))) => _ = tidy.pop(),
+            other => tidy.push(other),
+        }
+    }
+    if tidy.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { tidy }
+}
+
+// node:path's functions, done with Rust's paths (so Windows drive letters and backslashes work).
+fn node_path(action: &str, parts: &[String]) -> Answered<String> {
+    let first = Path::new(parts.first().map(String::as_str).unwrap_or(""));
+    Ok(match action {
+        // join: every part added (an absolute part does not start over); resolve: like cd into each part.
+        "join" => path_string(tidy_path(Path::new(&parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(std::path::MAIN_SEPARATOR_STR)))),
+        "resolve" => {
+            let mut path = std::env::current_dir().map_err(|e| e.to_string())?;
+            parts.iter().for_each(|part| path.push(part));
+            path_string(tidy_path(&path))
+        }
+        "normalize" => path_string(tidy_path(first)),
+        "dirname" => first.parent().map(|p| if p.as_os_str().is_empty() { ".".into() } else { path_string(p) }).unwrap_or_else(|| path_string(first)),
+        "basename" => first.file_name().map(path_string).unwrap_or_default(),
+        "extname" => first.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default(),
+        "isAbsolute" => first.is_absolute().to_string(),
+        "relative" => {
+            let absolute = |p: &str| std::path::absolute(p).map(|p| tidy_path(&p)).map_err(|e| e.to_string());
+            let (from, to) = (absolute(parts.first().map_or(".", String::as_str))?, absolute(parts.get(1).map_or(".", String::as_str))?);
+            let shared = from.components().zip(to.components()).take_while(|(a, b)| a == b).count();
+            let mut relative = std::path::PathBuf::new();
+            from.components().skip(shared).for_each(|_| relative.push(".."));
+            to.components().skip(shared).for_each(|part| relative.push(part));
+            path_string(relative)
+        }
+        _ => return Err(format!("node:path has no {action}.")),
+    })
+}
+
+// Decode a sound file's bytes at RATE, keeping its channels (ctx.decodeAudioData).
+fn decode_bytes(bytes: &[u8]) -> Result<Channels> {
+    with_temp_dir(|folder| {
+        let sample = file_in(folder, "sample");
+        fs::write(&sample, bytes)?;
+        let count = info(&sample).map_err(|_| anyhow!("Unable to decode audio data: not a sound file joEdit can read."))?.channels.max(1) as usize;
+        let raw = run_bytes("ffmpeg", &strings!["-hide_banner", "-loglevel", "error", "-i", sample, "-vn", "-ac", count, "-ar", RATE, "-f", "f32le", "-"])?;
+        let samples: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        Ok((0..count).map(|c| samples.iter().skip(c).step_by(count).copied().collect()).collect())
+    })
 }
 
 // `__studio`: the functions the prelude's classes call.
 fn studio_object<'js>(js: &Ctx<'js>, studio: &Rc<RefCell<Studio>>) -> rquickjs::Result<Object<'js>> {
     let object = Object::new(js.clone())?;
     object.set("rate", RATE)?;
+    object.set("windows", cfg!(windows))?;
+    object.set("sep", std::path::MAIN_SEPARATOR_STR)?;
     let s = studio.clone();
     object.set(
         "create",
@@ -1090,10 +1424,12 @@ fn studio_object<'js>(js: &Ctx<'js>, studio: &Rc<RefCell<Studio>>) -> rquickjs::
         })?,
     )?;
     let s = studio.clone();
+    object.set("rate_of", Function::new(js.clone(), move |js: Ctx<'_>, id: i32, name: String, value: String| guard(&js, || s.borrow().automation_rate(id, &name, &value)))?)?;
+    let s = studio.clone();
     object.set(
         "curve",
         Function::new(js.clone(), move |js: Ctx<'_>, id: i32, name: String, values: TypedArray<'_, f32>, start: f64, duration: f64| {
-            let values = floats(&values);
+            let values = floats_of(&values);
             guard(&js, || {
                 s.borrow().param(id, &name)?.set_value_curve_at_time(&values, start, duration);
                 Ok(())
@@ -1104,6 +1440,8 @@ fn studio_object<'js>(js: &Ctx<'js>, studio: &Rc<RefCell<Studio>>) -> rquickjs::
     object.set("get", Function::new(js.clone(), move |js: Ctx<'_>, id: i32, key: String| guard(&js, || s.borrow().get(id, &key)))?)?;
     let s = studio.clone();
     object.set("set", Function::new(js.clone(), move |js: Ctx<'_>, id: i32, key: String, value: String| guard(&js, || s.borrow_mut().set(id, &key, &value)))?)?;
+    let s = studio.clone();
+    object.set("analyse", Function::new(js.clone(), move |js: Ctx<'_>, id: i32, kind: String| guard(&js, || s.borrow_mut().analyse(id, &kind)))?)?;
     let s = studio.clone();
     object.set(
         "start",
@@ -1124,12 +1462,15 @@ fn studio_object<'js>(js: &Ctx<'js>, studio: &Rc<RefCell<Studio>>) -> rquickjs::
         Function::new(js.clone(), move |js: Ctx<'_>, from: i32, to: i32, name: String, output: f64| guard(&js, || s.borrow().connect_param(from, to, &name, output as usize)))?,
     )?;
     let s = studio.clone();
-    object.set("disconnect", Function::new(js.clone(), move |js: Ctx<'_>, from: i32, to: i32, name: String| guard(&js, || s.borrow().disconnect(from, to, &name)))?)?;
+    object.set(
+        "disconnect",
+        Function::new(js.clone(), move |js: Ctx<'_>, from: i32, to: i32, name: String, output: i32, input: i32| guard(&js, || s.borrow().disconnect(from, to, &name, output, input)))?,
+    )?;
     let s = studio.clone();
     object.set(
         "buffer",
         Function::new(js.clone(), move |js: Ctx<'_>, id: i32, rate: f64, channels: Rest<TypedArray<'_, f32>>| {
-            let channels = channels.0.iter().map(floats).collect();
+            let channels = channels.0.iter().map(floats_of).collect();
             guard(&js, || s.borrow_mut().set_buffer(id, rate, channels))
         })?,
     )?;
@@ -1137,7 +1478,7 @@ fn studio_object<'js>(js: &Ctx<'js>, studio: &Rc<RefCell<Studio>>) -> rquickjs::
     object.set(
         "shape",
         Function::new(js.clone(), move |js: Ctx<'_>, id: i32, curve: TypedArray<'_, f32>| {
-            let curve = floats(&curve);
+            let curve = floats_of(&curve);
             guard(&js, || match s.borrow_mut().node_mut(id)? {
                 Node::Shaper(n) => {
                     n.set_curve(curve);
@@ -1152,12 +1493,48 @@ fn studio_object<'js>(js: &Ctx<'js>, studio: &Rc<RefCell<Studio>>) -> rquickjs::
         "wave",
         Function::new(js.clone(), move |js: Ctx<'_>, id: i32, real: Vec<f64>, imag: Vec<f64>, disable: bool| guard(&js, || s.borrow_mut().set_wave(id, real, imag, disable)))?,
     )?;
+    // Channels made in Rust, as Float32Arrays.
+    let floats = |js: &Ctx<'js>, channels: Channels| channels.into_iter().map(|channel| TypedArray::new(js.clone(), channel)).collect::<rquickjs::Result<Vec<_>>>();
+    object.set("noise", Function::new(js.clone(), move |js: Ctx<'js>, seconds: f64, color: String| floats(&js, noise_channels(seconds, &color)))?)?;
     object.set(
-        "noise",
-        Function::new(js.clone(), |js: Ctx<'js>, seconds: f64, color: String| -> rquickjs::Result<Vec<TypedArray<'js, f32>>> {
-            noise_channels(seconds, &color).into_iter().map(|channel| TypedArray::new(js.clone(), channel)).collect()
+        "decode",
+        Function::new(js.clone(), move |js: Ctx<'js>, bytes: TypedArray<'js, u8>| {
+            let bytes = bytes_of(&bytes);
+            let channels = guard(&js, || decode_bytes(&bytes).map_err(|error| error.to_string()))?;
+            floats(&js, channels)
         })?,
     )?;
+    // node:fs and node:path.
+    object.set(
+        "readFile",
+        Function::new(js.clone(), move |js: Ctx<'js>, path: String| {
+            let bytes = guard(&js, || fs::read(&path).map_err(|e| file_error(e, "open", &path)))?;
+            TypedArray::<u8>::new(js.clone(), bytes)
+        })?,
+    )?;
+    object.set("readText", Function::new(js.clone(), |js: Ctx<'_>, path: String| guard(&js, || fs::read_to_string(&path).map_err(|e| file_error(e, "open", &path))))?)?;
+    object.set("exists", Function::new(js.clone(), |path: String| Path::new(&path).exists())?)?;
+    object.set(
+        "readdir",
+        Function::new(js.clone(), |js: Ctx<'_>, path: String| {
+            guard(&js, || {
+                let entries = fs::read_dir(&path).map_err(|e| file_error(e, "scandir", &path))?;
+                let mut names: Vec<String> = entries.filter_map(|entry| entry.ok()).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                Ok(names)
+            })
+        })?,
+    )?;
+    object.set("writeText", Function::new(js.clone(), |js: Ctx<'_>, path: String, text: String| guard(&js, || fs::write(&path, text).map_err(|e| file_error(e, "open", &path))))?)?;
+    object.set(
+        "writeBytes",
+        Function::new(js.clone(), |js: Ctx<'_>, path: String, bytes: TypedArray<'_, u8>| {
+            let bytes = bytes_of(&bytes);
+            guard(&js, || fs::write(&path, bytes).map_err(|e| file_error(e, "open", &path)))
+        })?,
+    )?;
+    object.set("mkdir", Function::new(js.clone(), |js: Ctx<'_>, path: String| guard(&js, || fs::create_dir_all(&path).map_err(|e| file_error(e, "mkdir", &path))))?)?;
+    object.set("path", Function::new(js.clone(), |js: Ctx<'_>, action: String, parts: Vec<String>| guard(&js, || node_path(&action, &parts)))?)?;
     // console.log goes to stderr (stdout is joEdit's JSON answer).
     object.set("log", Function::new(js.clone(), |text: String| eprintln!("{text}"))?)?;
     Ok(object)
@@ -1181,24 +1558,67 @@ fn script_error(js: &Ctx<'_>, error: rquickjs::Error) -> Error {
     }
 }
 
-// Lets a design script import its own helper files, as it could in Node: import { kick } from "./drums.js".
+// A file's path as a file: URL (import.meta.url): /a b/c.js → file:///a%20b/c.js, C:\x.js → file:///C:/x.js.
+fn file_url(path: &str) -> String {
+    let mut path = path.replace('\\', "/");
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    let mut url = String::from("file://");
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => url.push(byte as char),
+            _ => url.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    url
+}
+
+// import.meta.url, .filename and .dirname of a script file, as in Node.
+fn set_import_meta(module: &Module<'_>, path: &str) -> rquickjs::Result<()> {
+    let meta = module.meta()?;
+    meta.set("url", file_url(path))?;
+    meta.set("filename", path)?;
+    meta.set("dirname", Path::new(path).parent().map(path_string).unwrap_or_default())?;
+    Ok(())
+}
+
+// Lets a design script import its own helper files, as it could in Node: import { kick } from "./drums.js",
+// and the built-ins node:fs, node:fs/promises, node:path and node:url (also without "node:").
 struct ScriptFiles;
+
+const NODE_BUILTINS: &[&str] = &["fs", "fs/promises", "path", "url"];
 
 impl rquickjs::loader::Resolver for ScriptFiles {
     fn resolve<'js>(&mut self, _js: &Ctx<'js>, base: &str, name: &str, _attributes: Option<rquickjs::loader::ImportAttributes<'js>>) -> rquickjs::Result<String> {
+        let builtin = name.strip_prefix("node:").unwrap_or(name);
+        if NODE_BUILTINS.contains(&builtin) {
+            return Ok(format!("node:{builtin}"));
+        }
         if !name.starts_with('.') && !Path::new(name).is_absolute() {
             return Err(rquickjs::Error::new_resolving(base, name)); // no packages here, only files
         }
-        // Relative to the importing file (components() drops the "." parts).
+        // Relative to the importing file.
         let path = Path::new(base).parent().unwrap_or(Path::new("")).join(name);
-        Ok(path_string(path.components().collect::<std::path::PathBuf>()))
+        Ok(path_string(tidy_path(&path)))
     }
 }
 
 impl rquickjs::loader::Loader for ScriptFiles {
     fn load<'js>(&mut self, js: &Ctx<'js>, path: &str, _attributes: Option<rquickjs::loader::ImportAttributes<'js>>) -> rquickjs::Result<Module<'js>> {
+        if path.starts_with("node:") {
+            // A module that hands out the prelude's object: export default fs; export const { readFileSync, ... } = fs;
+            let names: Vec<String> = js.eval(format!("Object.keys(globalThis.__joeditNode[{path:?}])"))?;
+            let mut source = format!("const m = globalThis.__joeditNode[{path:?}];\nexport default m;\n");
+            if !names.is_empty() {
+                source.push_str(&format!("export const {{ {} }} = m;\n", names.join(", ")));
+            }
+            return Module::declare(js.clone(), path, source);
+        }
         let source = fs::read_to_string(path).map_err(|_| rquickjs::Error::new_loading(path))?;
-        Module::declare(js.clone(), path, source.trim_start_matches('\u{feff}'))
+        let module = Module::declare(js.clone(), path, source.trim_start_matches('\u{feff}'))?;
+        set_import_meta(&module, path)?;
+        Ok(module)
     }
 }
 
@@ -1207,13 +1627,15 @@ fn run_design_script(ctx: &OfflineAudioContext, script: &str, source: &str, dura
     let runtime = rquickjs::Runtime::new()?;
     runtime.set_loader(ScriptFiles, ScriptFiles);
     let context = rquickjs::Context::full(&runtime)?;
-    let studio = Rc::new(RefCell::new(Studio { base: ctx.base().clone(), nodes: vec![Node::Destination(ctx.destination())] }));
-    let name = path_string(std::path::absolute(script)?);
+    let studio = Rc::new(RefCell::new(Studio { base: ctx.base().clone(), nodes: vec![Node::Destination(ctx.destination())], listener: Default::default() }));
+    let name = path_string(tidy_path(&std::path::absolute(script)?));
     context.with(|js| -> Result<()> {
         let fail = |error| script_error(&js, error);
         js.globals().set("__studio", studio_object(&js, &studio).map_err(fail)?).map_err(fail)?;
         js.eval::<(), _>(DESIGN_PRELUDE).map_err(fail)?;
-        let (module, loaded) = Module::declare(js.clone(), name, source).and_then(|module| module.eval()).map_err(fail)?;
+        let module = Module::declare(js.clone(), name.as_str(), source).map_err(fail)?;
+        set_import_meta(&module, &name).map_err(fail)?;
+        let (module, loaded) = module.eval().map_err(fail)?;
         loaded.finish::<()>().map_err(fail)?;
         let make: rquickjs::Value = module.get("default").map_err(fail)?;
         if !make.is_function() {
