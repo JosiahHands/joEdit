@@ -982,6 +982,10 @@ pub fn open_picture(input: &str) -> Result<RgbaImage> {
             "\"{input}\" is a video or sound file, not a picture. Use the video commands (same names), or take a still first: {CLI} video frame <video> still.png --time S"
         );
     }
+    // SVG drawings are drawn at their own size (relative pictures inside them load from the SVG's folder).
+    if has_extension(input, &["svg", "svgz"]) {
+        return svg_picture(&fs::read(input)?, Path::new(input).parent());
+    }
     if !has_extension(input, &["heic", "heif"])
         && let Ok(picture) = decode_picture(input)
     {
@@ -989,6 +993,45 @@ pub fn open_picture(input: &str) -> Result<RgbaImage> {
     }
     let png = run_bytes("ffmpeg", &["-hide_banner", "-loglevel", "error", "-i", input, "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"])?;
     Ok(image::load_from_memory(&png)?.to_rgba8())
+}
+
+/// True if these bytes are an SVG drawing (text starting with <svg or <?xml, or gzipped .svgz).
+pub fn is_svg(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    text.starts_with("<svg") || (text.starts_with("<?xml") && text.contains("<svg")) || bytes.starts_with(&[0x1f, 0x8b])
+}
+
+/// Draw an SVG at its own size (resvg). folder: where relative pictures inside it are. joEdit's fonts are
+/// available to its text, with the system's.
+pub fn svg_picture(bytes: &[u8], folder: Option<&Path>) -> Result<RgbaImage> {
+    use resvg::{tiny_skia, usvg};
+    static FONTS_FOR_SVG: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+        let mut fonts = usvg::fontdb::Database::new();
+        fonts.load_system_fonts();
+        fonts.load_fonts_dir(&*FONTS);
+        fonts.set_sans_serif_family("Inter");
+        Arc::new(fonts)
+    });
+    let options = usvg::Options { resources_dir: folder.map(Path::to_path_buf), font_family: "Inter".into(), fontdb: FONTS_FOR_SVG.clone(), ..Default::default() };
+    let tree = usvg::Tree::from_data(bytes, &options).map_err(|error| anyhow!("Could not read the SVG: {error}"))?;
+    let size = tree.size().to_int_size();
+    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).context("The SVG has no size.")?;
+    resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
+    // tiny-skia keeps premultiplied colors; pictures here are not premultiplied.
+    let pixels = pixmap.pixels().iter().flat_map(|p| {
+        let c = p.demultiply();
+        [c.red(), c.green(), c.blue(), c.alpha()]
+    });
+    RgbaImage::from_raw(size.width(), size.height(), pixels.collect()).context("Could not read the SVG's pixels.")
+}
+
+/// A picture from a file's bytes (PNG, JPEG, WebP, GIF, SVG ...), like `open_picture` for data in memory.
+pub fn picture_from_bytes(bytes: &[u8]) -> Result<RgbaImage> {
+    if is_svg(bytes) {
+        return svg_picture(bytes, None);
+    }
+    Ok(image::load_from_memory(bytes).map_err(|error| anyhow!("Could not read the picture: {error}"))?.to_rgba8())
 }
 
 fn decode_picture(input: &str) -> Result<RgbaImage> {
@@ -1059,47 +1102,65 @@ pub const FONT_FAMILIES: &[(&str, &str)] = &[
 ];
 
 thread_local! {
-    static FONT_COLLECTION: FontCollection = make_font_collection();
+    // joEdit's fonts (and any a drawing registers), and the collection Skia's text looks fonts up in.
+    static FONTS_IN_USE: (TypefaceFontProvider, FontCollection) = make_font_collection();
 }
 
 /// Skia's fonts: joEdit's fonts under their family names, then the system's (for emoji and other scripts).
 pub fn font_collection() -> FontCollection {
-    FONT_COLLECTION.with(Clone::clone)
+    FONTS_IN_USE.with(|fonts| fonts.1.clone())
 }
 
-fn make_font_collection() -> FontCollection {
+// Add a typeface under a family name. Variable fonts (Inter, Montserrat …) hold every weight in one file:
+// they get one instance per weight, so weight 800 draws bold instead of the file's default weight.
+fn register_family(provider: &mut TypefaceFontProvider, typeface: skia_safe::Typeface, family: &str) {
+    let weight = skia_safe::FourByteTag::from_chars('w', 'g', 'h', 't');
+    let axis = typeface.variation_design_parameters().unwrap_or_default().into_iter().find(|a| a.tag == weight);
+    match axis {
+        Some(axis) => {
+            for w in (100..=900).step_by(100) {
+                let value = (w as f32).clamp(axis.min, axis.max);
+                let coordinates = [skia_safe::font_arguments::variation_position::Coordinate { axis: weight, value }];
+                let position = skia_safe::font_arguments::VariationPosition { coordinates: &coordinates };
+                let arguments = skia_safe::FontArguments::new().set_variation_design_position(position);
+                if let Some(instance) = typeface.clone_with_arguments(&arguments) {
+                    provider.register_typeface(instance, Some(family));
+                }
+            }
+        }
+        None => {
+            provider.register_typeface(typeface, Some(family));
+        }
+    }
+}
+
+fn make_font_collection() -> (TypefaceFontProvider, FontCollection) {
     let system = FontMgr::new();
     let mut own = TypefaceFontProvider::new();
     for (file, family) in FONT_FAMILIES {
         if let Ok(bytes) = fs::read(FONTS.join(file))
             && let Some(typeface) = system.new_from_data(skia_safe::Data::new_copy(&bytes), None)
         {
-            // Variable fonts (Inter, Montserrat …) hold every weight in one file: register one instance per weight,
-            // so weight 800 draws bold instead of the file's default weight.
-            let weight = skia_safe::FourByteTag::from_chars('w', 'g', 'h', 't');
-            let axis = typeface.variation_design_parameters().unwrap_or_default().into_iter().find(|a| a.tag == weight);
-            match axis {
-                Some(axis) => {
-                    for w in (100..=900).step_by(100) {
-                        let value = (w as f32).clamp(axis.min, axis.max);
-                        let coordinates = [skia_safe::font_arguments::variation_position::Coordinate { axis: weight, value }];
-                        let position = skia_safe::font_arguments::VariationPosition { coordinates: &coordinates };
-                        let arguments = skia_safe::FontArguments::new().set_variation_design_position(position);
-                        if let Some(instance) = typeface.clone_with_arguments(&arguments) {
-                            own.register_typeface(instance, Some(*family));
-                        }
-                    }
-                }
-                None => {
-                    own.register_typeface(typeface, Some(*family));
-                }
-            }
+            register_family(&mut own, typeface, family);
         }
     }
     let mut collection = FontCollection::new();
-    collection.set_asset_font_manager(Some(own.into()));
+    collection.set_asset_font_manager(Some(own.clone().into()));
     collection.set_default_font_manager(system, None);
-    collection
+    (own, collection)
+}
+
+/// Make a font (the bytes of a .ttf, .otf or .woff2 file) usable by Skia text under a family name
+/// (default: the font's own name). Returns the family name.
+pub fn register_font(bytes: &[u8], family: Option<&str>) -> Result<String> {
+    let typeface = FontMgr::new().new_from_data(skia_safe::Data::new_copy(bytes), None).context("That is not a font file Skia can read.")?;
+    let family = family.filter(|f| !f.is_empty()).map(str::to_string).unwrap_or_else(|| typeface.family_name());
+    FONTS_IN_USE.with(|(provider, collection)| {
+        register_family(&mut provider.clone(), typeface, &family);
+        // The collection remembers what it looked up before: forget it, so the new font is found.
+        collection.clone().clear_caches();
+    });
+    Ok(family)
 }
 
 /// A see-through canvas of this size.

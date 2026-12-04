@@ -132,6 +132,33 @@ fn layers_move_by_keyframes_and_follow_a_tracked_thing() {
 }
 
 #[test]
+fn a_tracked_layer_follows_the_clip_at_the_scenes_speed() {
+    let dir = folder("movie-speed-track", &[]);
+    paint(&at(&dir, "square.png"), 40, 40, |_, _| WHITE);
+    // A 4 second black clip, and a track of a box moving right by 60 px per second of the clip.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", &at(&dir, "clip.mp4")]);
+    let points: Vec<Value> = (0..5).map(|t| json!({ "time": t, "x": 20 + t * 60, "y": 70, "width": 40, "height": 40 })).collect();
+    fs::write(at(&dir, "box-track.json"), json!({ "label": "box", "width": 320, "height": 180, "every": 1, "points": points }).to_string()).unwrap();
+    // At speed 2 the scene lasts 2 s, and 1.5 s into it shows the clip at 3 s.
+    let movie = write(
+        &dir,
+        "speed.json",
+        &json!({
+            "size": "320x180",
+            "scenes": [{ "video": "clip.mp4", "speed": 2, "layers": [{ "image": "square.png", "width": 0.1, "track": "box-track.json", "anchor": "center" }] }],
+        }),
+    );
+    let video_file = at(&dir, "speed.mp4");
+    ok(&["movie", "render", &movie, &video_file]);
+    near(video::info(&video_file).unwrap().duration, 2.0, 0.15);
+    let still = at(&dir, "speed-1.5.png");
+    frame_at(&video_file, 1.5, &still);
+    // The box centre at clip time 3 is x 220 (at clip time 1.5 it would be x 130).
+    assert!(mean(&still, Some("10x10+215+85")) > 0.5, "the layer is not on the box at the clip's time");
+    assert!(mean(&still, Some("10x10+125+85")) < 0.2, "the layer follows scene time, not clip time");
+}
+
+#[test]
 fn scene_fx_with_keyframed_amount_and_a_gpu_transition() {
     if !has_raylib() {
         return skip("no GPU raylib can start (raylib missing, or no display)");

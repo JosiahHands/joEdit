@@ -99,6 +99,23 @@ fn grayscale() {
     // In a gray picture red, green and blue are equal.
     let c = channels(&pixel(&file("gray.png"), 10, 10));
     assert!(c[0] == c[1] && c[1] == c[2], "not gray: {c:?}");
+    // The tone matches sharp: pure red, green and blue become 127, 220 and 76; white, black and gray stay.
+    let colors: [[u8; 4]; 6] = [RED, [0, 255, 0, 255], BLUE, WHITE, BLACK, [128, 128, 128, 255]];
+    paint(&file("gray-in.png"), 6, 1, |x, _| colors[x as usize]);
+    ok(&["picture", "grayscale", &file("gray-in.png"), &file("gray-out.png")]);
+    let tones: Vec<u8> = rgba(&file("gray-out.png"), None).chunks(4).map(|p| p[0]).collect();
+    assert_eq!(tones, vec![127, 220, 76, 255, 0, 128]);
+}
+
+#[test]
+fn svg_pictures_open_like_any_other() {
+    // The shared picture loader (picture commands, compose, movie layers) draws SVG at its own size.
+    fs::write(file("shape.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="30"><rect width="30" height="30" fill="#ff0000"/><rect x="30" width="30" height="30" fill="#0000ff"/></svg>"##).unwrap();
+    ok(&["picture", "flip", &file("shape.svg"), &file("shape-flipped.png"), "--direction", "horizontal"]);
+    let out = file("shape-flipped.png");
+    assert_eq!(joedit::core::shared::probe(&out).unwrap().streams[0].width, 60);
+    assert_eq!(pixel(&out, 10, 15), "srgb(0,0,255)");
+    assert_eq!(pixel(&out, 50, 15), "srgb(255,0,0)");
 }
 
 #[test]

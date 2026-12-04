@@ -158,11 +158,23 @@ pub fn flip(input: &str, output: &str, direction: &str) -> Result<()> {
 
 /// Make the picture black and white (see-through parts stay see-through).
 pub fn grayscale(input: &str, output: &str) -> Result<()> {
+    // Like sharp (libvips): the brightness people see is mixed from light, not from the stored sRGB numbers.
+    // Each color goes to linear light, Rec. 709 mixes them (luminance), and the result goes back to sRGB.
+    // So pure red, green and blue become 127, 220 and 76 (not 54, 182 and 18).
+    let to_light = |c: u8| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let light: Vec<f64> = (0..=255).map(to_light).collect();
+    let to_srgb = |y: f64| {
+        let c = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
+        js_round(c * 255.0).clamp(0.0, 255.0) as u8
+    };
     let mut picture = open_picture(input)?;
     for pixel in picture.pixels_mut() {
         let [r, g, b, a] = pixel.0;
-        // Rec. 709 luma, like libvips.
-        let grey = js_round(0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)).clamp(0.0, 255.0) as u8;
+        let y = 0.2126 * light[r as usize] + 0.7152 * light[g as usize] + 0.0722 * light[b as usize];
+        let grey = to_srgb(y);
         pixel.0 = [grey, grey, grey, a];
     }
     save_picture(&picture, output, 0)
