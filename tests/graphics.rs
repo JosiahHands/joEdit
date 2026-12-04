@@ -206,3 +206,174 @@ fn canvas_says_when_a_module_does_not_export_a_drawing() {
     let run = cli(&["graphics", "canvas", &file("broken.mjs"), &file("broken.png")]);
     assert!(run.stderr.contains("broken.mjs line 3"), "{}", run.stderr);
 }
+
+// A file: URL for a path (for imports written as URLs).
+fn file_url(path: &str) -> String {
+    let path = path.replace('\\', "/").replace(' ', "%20");
+    if path.starts_with('/') { format!("file://{path}") } else { format!("file:///{path}") }
+}
+
+#[test]
+fn every_canvas_frame_starts_fresh_like_save_and_restore_around_it() {
+    // Each frame moves and clips the canvas; the next frame must start with no transform and no clip,
+    // and ctx.reset() must undo a transform made in the same frame.
+    fs::write(
+        file("fresh.mjs"),
+        r#"export default function draw(ctx, t, info) {
+  if (ctx.getTransform().e !== 0) throw new Error("transform leaked from the frame before: " + ctx.getTransform().e);
+  ctx.fillStyle = "red";
+  ctx.fillRect(20, 20, 4, 4);
+  const p = ctx.getImageData(21, 21, 1, 1).data;
+  if (p[0] !== 255 || p[3] !== 255) throw new Error("clip leaked from the frame before: " + Array.from(p));
+  ctx.translate(5, 0);
+  ctx.reset();
+  if (ctx.getTransform().e !== 0) throw new Error("reset left a transform");
+  ctx.translate(10, 0);
+  ctx.beginPath();
+  ctx.rect(0, 0, 5, 5);
+  ctx.clip();
+}"#,
+    )
+    .unwrap();
+    let result = ok_json(&["graphics", "canvas", &file("fresh.mjs"), &file("fresh.mp4"), "--duration", "0.3", "--fps", "10", "--width", "40", "--height", "40"]);
+    assert_eq!(result["frames"], 3);
+}
+
+#[test]
+fn canvas_modules_can_use_napi_canvas_node_built_ins_and_file_imports() {
+    paint(&file("napi-red.png"), 4, 4, |_, _| RED);
+    fs::write(file("napi-blue.mjs"), "export const blue = \"#0000ff\";\n").unwrap();
+    fs::write(file("napi-green.mjs"), "export const green = \"#00ff00\";\n").unwrap();
+    let font = lib().join("libs").join("fonts").join("BebasNeue.ttf").to_string_lossy().into_owned();
+    fs::write(file("napi-font.json"), serde_json::json!({ "font": font }).to_string()).unwrap();
+    let module = r#"import { createCanvas, loadImage, GlobalFonts } from "@napi-rs/canvas";
+import { readFileSync, existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { blue } from "BLUE";
+import { green } from "GREEN";
+const here = path.dirname(fileURLToPath(import.meta.url));
+export default async function draw(ctx, t, info) {
+  if (!existsSync(path.join(here, "napi-red.png"))) throw new Error("import.meta.url, node:path and node:fs do not agree: " + here);
+  // An offscreen canvas, drawn scaled onto the frame.
+  const off = createCanvas(10, 10);
+  const o = off.getContext("2d");
+  o.fillStyle = blue;
+  o.fillRect(0, 0, 10, 10);
+  ctx.drawImage(off, 0, 0, 20, 20);
+  // Pictures from a URL next to the module, and from bytes.
+  ctx.drawImage(await loadImage(new URL("./napi-red.png", import.meta.url)), 20, 0, 20, 20);
+  const again = await loadImage(readFileSync(path.join(here, "napi-red.png")));
+  if (again.width !== 4) throw new Error("a picture from bytes is " + again.width + " wide");
+  ctx.fillStyle = green;
+  ctx.fillRect(40, 0, 20, 20);
+  // A font from a file, under a name of our own.
+  if (!GlobalFonts.registerFromPath(info.data.font, "Brand Font")) throw new Error("the font was not registered");
+  if (!GlobalFonts.has("Brand Font")) throw new Error("the font is not there");
+  ctx.font = "40px 'Brand Font'";
+  const brand = ctx.measureText("ABC").width;
+  ctx.font = "40px 'Bebas Neue'";
+  const bebas = ctx.measureText("ABC").width;
+  ctx.font = "40px Inter";
+  const inter = ctx.measureText("ABC").width;
+  if (Math.abs(brand - bebas) > 0.5 || Math.abs(brand - inter) < 1) throw new Error(`font widths: brand ${brand}, bebas ${bebas}, inter ${inter}`);
+  // toBuffer makes a PNG.
+  if (off.toBuffer("image/png")[1] !== 0x50) throw new Error("toBuffer did not make a PNG");
+}
+"#
+    .replace("BLUE", &file("napi-blue.mjs").replace('\\', "\\\\"))
+    .replace("GREEN", &file_url(&file("napi-green.mjs")));
+    fs::write(file("napi.mjs"), module).unwrap();
+    ok(&["graphics", "canvas", &file("napi.mjs"), &file("napi.png"), "--width", "60", "--height", "20", "--data", &file("napi-font.json")]);
+    let out = file("napi.png");
+    assert_eq!(pixel(&out, 10, 10), "srgb(0,0,255)"); // the offscreen canvas, scaled
+    assert_eq!(pixel(&out, 30, 10), "srgb(255,0,0)"); // the loaded picture
+    assert_eq!(pixel(&out, 50, 10), "srgb(0,255,0)"); // the color from the file: URL import
+    // Packages that are not there say what a module can import.
+    fs::write(file("napi-missing.mjs"), "import sharp from \"sharp\";\nexport default function draw() {}\n").unwrap();
+    let run = cli(&["graphics", "canvas", &file("napi-missing.mjs"), &file("napi-missing.png")]);
+    assert!(run.code == 1 && run.stderr.contains("@napi-rs/canvas"), "{}", run.stderr);
+}
+
+#[test]
+fn canvas_draws_svg_pictures() {
+    fs::write(file("logo.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="20" height="40" fill="#ff0000"/><circle cx="30" cy="20" r="8" fill="#0000ff"/></svg>"##).unwrap();
+    fs::write(
+        file("svg.mjs"),
+        r##"import { loadImage } from "@napi-rs/canvas";
+export default async function draw(ctx, t, info) {
+  const logo = await info.image("logo.svg");
+  if (logo.width !== 40 || logo.height !== 40) throw new Error(`the SVG is ${logo.width}x${logo.height}`);
+  ctx.drawImage(logo, 0, 0);
+  // An SVG in a data: URL, drawn twice as big.
+  const inline = await loadImage('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="%2300ff00"/></svg>');
+  ctx.drawImage(inline, 40, 0, 20, 20);
+}"##,
+    )
+    .unwrap();
+    ok(&["graphics", "canvas", &file("svg.mjs"), &file("svg.png"), "--width", "60", "--height", "40"]);
+    let out = file("svg.png");
+    assert_eq!(pixel(&out, 10, 20), "srgb(255,0,0)");
+    assert_eq!(pixel(&out, 30, 20), "srgb(0,0,255)");
+    assert_eq!(pixel(&out, 50, 10), "srgb(0,255,0)");
+}
+
+#[test]
+fn a_pattern_moves_with_its_set_transform() {
+    paint(&file("pattern-red.png"), 1, 1, |_, _| RED);
+    fs::write(
+        file("pattern.mjs"),
+        r#"export default async function draw(ctx, t, info) {
+  // A 1x1 red picture, not repeated, made 10 times bigger and moved 20 px down.
+  const pattern = ctx.createPattern(await info.image("pattern-red.png"), "no-repeat");
+  pattern.setTransform({ a: 10, b: 0, c: 0, d: 10, e: 0, f: 20 });
+  ctx.fillStyle = pattern;
+  ctx.fillRect(0, 0, 40, 40);
+}"#,
+    )
+    .unwrap();
+    ok(&["graphics", "canvas", &file("pattern.mjs"), &file("pattern.png"), "--width", "40", "--height", "40"]);
+    let out = file("pattern.png");
+    let inside = rgba(&out, Some("1x1+5+25"));
+    assert!(inside[0] == 255 && inside[3] > 200, "inside the moved pattern: {inside:?}");
+    assert_eq!(rgba(&out, Some("1x1+5+5"))[3], 0, "the pattern did not move down");
+    assert_eq!(rgba(&out, Some("1x1+15+25"))[3], 0, "the pattern was not made bigger only 10 times");
+}
+
+#[test]
+fn typography_settings_change_drawing_and_measuring() {
+    fs::write(
+        file("type.mjs"),
+        r#"export default function draw(ctx, t, info) {
+  const check = (ok, what) => { if (!ok) throw new Error(what); };
+  ctx.font = "40px Inter";
+  const base = ctx.measureText("a a").width;
+  ctx.wordSpacing = "20px";
+  check(Math.abs(ctx.measureText("a a").width - base - 20) < 0.5, "wordSpacing: " + (ctx.measureText("a a").width - base));
+  ctx.wordSpacing = "0px";
+  ctx.letterSpacing = "10px";
+  check(Math.abs(ctx.measureText("a a").width - base - 30) < 0.5, "letterSpacing: " + (ctx.measureText("a a").width - base));
+  ctx.letterSpacing = "0px";
+  // Kerning pulls A and V together; without it they are further apart.
+  const kerned = ctx.measureText("AVAVAV").width;
+  ctx.fontKerning = "none";
+  check(ctx.measureText("AVAVAV").width > kerned + 1, "fontKerning none did not widen AVAVAV");
+  ctx.fontKerning = "normal";
+  // Right to left: textAlign "start" is the right edge, so the text is left of x.
+  ctx.direction = "rtl";
+  check(ctx.measureText("MMM").actualBoundingBoxLeft > 20, "direction rtl with start did not put the text left of x");
+  ctx.direction = "ltr";
+  // The drawn text has the word spacing too: with 100 px between words, "I" lands at x 100 and up.
+  ctx.fillStyle = "white";
+  ctx.wordSpacing = "100px";
+  ctx.textBaseline = "top";
+  ctx.fillText("I I", 0, 0);
+}"#,
+    )
+    .unwrap();
+    ok(&["graphics", "canvas", &file("type.mjs"), &file("type.png"), "--width", "160", "--height", "50"]);
+    let out = file("type.png");
+    let ink_between = mean(&out, Some("80x40+20+5"));
+    let ink_after = mean(&out, Some("40x40+110+5"));
+    assert!(ink_between < 0.01 && ink_after > 0.02, "word spacing not drawn: between {ink_between}, after {ink_after}");
+}

@@ -1341,7 +1341,7 @@ fn bytes_of(array: &TypedArray<'_, u8>) -> Vec<u8> {
 }
 
 // A file error the way Node words it: "ENOENT: no such file or directory, open 'kick.wav'".
-fn file_error(error: std::io::Error, action: &str, path: &str) -> String {
+pub(crate) fn file_error(error: std::io::Error, action: &str, path: &str) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound => format!("ENOENT: no such file or directory, {action} '{path}'"),
         _ => format!("{error}, {action} '{path}'"),
@@ -1349,7 +1349,7 @@ fn file_error(error: std::io::Error, action: &str, path: &str) -> String {
 }
 
 // A path tidied without touching the disk: "a/./b/../c" → "a/c" (Node's path.normalize).
-fn tidy_path(path: &Path) -> std::path::PathBuf {
+pub(crate) fn tidy_path(path: &Path) -> std::path::PathBuf {
     use std::path::Component;
     let mut tidy = std::path::PathBuf::new();
     for part in path.components() {
@@ -1363,7 +1363,7 @@ fn tidy_path(path: &Path) -> std::path::PathBuf {
 }
 
 // node:path's functions, done with Rust's paths (so Windows drive letters and backslashes work).
-fn node_path(action: &str, parts: &[String]) -> Answered<String> {
+pub(crate) fn node_path(action: &str, parts: &[String]) -> std::result::Result<String, String> {
     let first = Path::new(parts.first().map(String::as_str).unwrap_or(""));
     Ok(match action {
         // join: every part added (an absolute part does not start over); resolve: like cd into each part.
@@ -1575,7 +1575,7 @@ fn file_url(path: &str) -> String {
 }
 
 // import.meta.url, .filename and .dirname of a script file, as in Node.
-fn set_import_meta(module: &Module<'_>, path: &str) -> rquickjs::Result<()> {
+pub(crate) fn set_import_meta(module: &Module<'_>, path: &str) -> rquickjs::Result<()> {
     let meta = module.meta()?;
     meta.set("url", file_url(path))?;
     meta.set("filename", path)?;

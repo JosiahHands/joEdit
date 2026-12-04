@@ -3,7 +3,7 @@
 //! driven over the DevTools protocol (tungstenite WebSocket) with a virtual clock.
 //! joEdit controls the page's clock, so every frame is exact and repeatable.
 
-use crate::areas::listen;
+use crate::areas::{listen, sound};
 use crate::core::shared::*;
 use rquickjs::loader::ImportAttributes;
 use rquickjs::module::Declared;
@@ -17,12 +17,12 @@ use skia_safe::{
     PaintCap, PaintJoin, PaintStyle, Path as SkPath, PathBuilder, PathEffect, PathFillType, RRect, Rect, SamplingOptions, Shader, Surface,
     TileMode, Vector, color_filters, gradient, image_filters,
 };
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command as Process, Stdio};
 use std::rc::Rc;
 use std::sync::{LazyLock, mpsc};
@@ -551,19 +551,23 @@ impl Gradient {
     }
 }
 
-// A pattern made by createPattern: a picture, repeated or not.
+// A pattern made by createPattern: a picture, repeated or not, moved by its setTransform matrix.
 struct Pattern {
     image: Image,
     tiles: (TileMode, TileMode),
+    matrix: Matrix,
 }
 
-// A font: families (the first one found wins, then Inter), size in pixels, weight and slant.
+// A font: families (the first one found wins, then Inter), size in pixels, weight, slant, width
+// (1 ultra-condensed .. 5 normal .. 9 ultra-expanded) and small capitals (from the font shorthand).
 #[derive(Clone)]
 struct Font {
     families: Vec<String>,
     size: f32,
     weight: i32,
     italic: bool,
+    stretch: i32,
+    small_caps: bool,
 }
 
 impl Font {
@@ -573,12 +577,14 @@ impl Font {
             size: style.size.unwrap_or(48.0) as f32,
             weight: style.weight.as_ref().map(Weight::value).unwrap_or(700),
             italic: style.italic == Some(true),
+            stretch: 5,
+            small_caps: false,
         }
     }
 
     fn skia_style(&self) -> FontStyle {
         let slant = if self.italic { skia_safe::font_style::Slant::Italic } else { skia_safe::font_style::Slant::Upright };
-        FontStyle::new(self.weight.into(), skia_safe::font_style::Width::NORMAL, slant)
+        FontStyle::new(self.weight.into(), skia_safe::font_style::Width::from(self.stretch), slant)
     }
 
     // The families to look in, with Inter (joEdit's default font) last.
@@ -606,22 +612,32 @@ impl Font {
     }
 }
 
-// A CSS font ("bold 48px Inter", "italic 600 32px 'Bebas Neue', serif") as a Font. None if it is not one.
+// CSS font-stretch keywords as Skia widths (1..9).
+fn font_stretch(name: &str) -> Option<i32> {
+    let widths = ["ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "normal", "semi-expanded", "expanded", "extra-expanded", "ultra-expanded"];
+    widths.iter().position(|w| *w == name).map(|i| i as i32 + 1)
+}
+
+// A CSS font ("bold 48px Inter", "italic small-caps 600 condensed 32px 'Bebas Neue', serif") as a Font.
+// None if it is not one.
 fn parse_font(text: &str) -> Option<Font> {
     static FONT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^\s*((?:[a-z0-9-]+\s+)*?)(\d*\.?\d+)(px|pt|pc|in|cm|mm|em|rem|%)\s*(?:/\s*\S+\s+)?(.+?)\s*$").expect("font pattern")
     });
     let found = FONT.captures(text)?;
-    let mut font = Font { families: Vec::new(), size: 10.0, weight: 400, italic: false };
+    let mut font = Font { families: Vec::new(), size: 10.0, weight: 400, italic: false, stretch: 5, small_caps: false };
     for word in found[1].split_whitespace() {
         match word {
             "italic" | "oblique" => font.italic = true,
             "bold" | "bolder" => font.weight = 700,
             "lighter" => font.weight = 300,
-            "normal" | "small-caps" => {}
-            number => {
-                if let Ok(weight) = number.parse::<i32>() {
+            "small-caps" => font.small_caps = true,
+            "normal" => {}
+            other => {
+                if let Ok(weight) = other.parse::<i32>() {
                     font.weight = weight;
+                } else {
+                    font.stretch = font_stretch(other)?; // an unknown word: not a font
                 }
             }
         }
@@ -642,18 +658,64 @@ fn parse_font(text: &str) -> Option<Font> {
     Some(font)
 }
 
+// Everything about how text is set: the font and the canvas's typography properties
+// (letterSpacing, wordSpacing, fontKerning, fontVariantCaps, textRendering, direction).
+#[derive(Clone)]
+struct TextLook {
+    font: Font,
+    letter_spacing: f32,
+    word_spacing: f32,
+    kerning: String,
+    caps: String,
+    rendering: String,
+    right_to_left: bool,
+}
+
+impl TextLook {
+    // OpenType features for the typography properties: kerning off, small capitals ...
+    fn features(&self) -> Vec<(&'static str, i32)> {
+        let mut features = Vec::new();
+        // optimizeSpeed turns kerning and ligatures off, as in browsers.
+        if self.kerning == "none" || self.rendering == "optimizeSpeed" {
+            features.push(("kern", 0));
+        }
+        if self.rendering == "optimizeSpeed" {
+            features.push(("liga", 0));
+        }
+        let caps = if self.caps == "normal" && self.font.small_caps { "small-caps" } else { self.caps.as_str() };
+        match caps {
+            "small-caps" => features.push(("smcp", 1)),
+            "all-small-caps" => features.extend([("smcp", 1), ("c2sc", 1)]),
+            "petite-caps" => features.push(("pcap", 1)),
+            "all-petite-caps" => features.extend([("pcap", 1), ("c2pc", 1)]),
+            "unicase" => features.push(("unic", 1)),
+            "titling-caps" => features.push(("titl", 1)),
+            _ => {}
+        }
+        features
+    }
+}
+
 // One line of text as a Skia paragraph (paint: how to draw it; None to only measure).
-fn paragraph(text: &str, font: &Font, letter_spacing: f32, paint: Option<&Paint>) -> Paragraph {
+fn paragraph(text: &str, look: &TextLook, paint: Option<&Paint>) -> Paragraph {
+    let font = &look.font;
     let mut style = skia_safe::textlayout::TextStyle::new();
     style.set_font_families(&font.family_list());
     style.set_font_size(font.size);
     style.set_font_style(font.skia_style());
-    style.set_letter_spacing(letter_spacing);
+    style.set_letter_spacing(look.letter_spacing);
+    style.set_word_spacing(look.word_spacing);
+    for (feature, value) in look.features() {
+        style.add_font_feature(feature, value);
+    }
     if let Some(paint) = paint {
         style.set_foreground_paint(paint);
     }
     let mut paragraph_style = ParagraphStyle::new();
     paragraph_style.set_text_style(&style);
+    if look.right_to_left {
+        paragraph_style.set_text_direction(skia_safe::textlayout::TextDirection::RTL);
+    }
     let mut builder = ParagraphBuilder::new(&paragraph_style, font_collection());
     builder.push_style(&style);
     builder.add_text(text);
@@ -910,6 +972,68 @@ fn start_if_empty(path: &mut PathBuilder, x: f32, y: f32) {
     }
 }
 
+// A path command (moveTo, lineTo, arc, roundRect ...) on a path: the canvas's own path or a Path2D.
+fn path_command(path: &mut PathBuilder, op: &str, a: &[f64]) -> Result<()> {
+    let a: Vec<f32> = a.iter().map(|v| *v as f32).collect();
+    // The canvas ignores calls with NaN or Infinity in them.
+    if a.iter().any(|v| !v.is_finite()) {
+        return Ok(());
+    }
+    let n = |i: usize| a.get(i).copied().unwrap_or(0.0);
+    match op {
+        "moveTo" => {
+            path.move_to((n(0), n(1)));
+        }
+        "lineTo" => {
+            start_if_empty(path, n(0), n(1));
+            path.line_to((n(0), n(1)));
+        }
+        "quadraticCurveTo" => {
+            start_if_empty(path, n(0), n(1));
+            path.quad_to((n(0), n(1)), (n(2), n(3)));
+        }
+        "bezierCurveTo" => {
+            start_if_empty(path, n(0), n(1));
+            path.cubic_to((n(0), n(1)), (n(2), n(3)), (n(4), n(5)));
+        }
+        "arcTo" => {
+            if n(4) < 0.0 {
+                bail!("The radius provided ({}) is negative.", n(4));
+            }
+            start_if_empty(path, n(0), n(1));
+            path.arc_to_tangent((n(0), n(1)), (n(2), n(3)), n(4));
+        }
+        "arc" => {
+            if n(2) < 0.0 {
+                bail!("The radius provided ({}) is negative.", n(2));
+            }
+            add_ellipse(path, n(0), n(1), n(2), n(2), 0.0, n(3), n(4), n(5) != 0.0);
+        }
+        "ellipse" => {
+            if n(2) < 0.0 || n(3) < 0.0 {
+                bail!("The radii provided ({}, {}) are negative.", n(2), n(3));
+            }
+            add_ellipse(path, n(0), n(1), n(2), n(3), n(4), n(5), n(6), n(7) != 0.0);
+        }
+        "rect" => {
+            let (x, y, w, h) = (n(0), n(1), n(2), n(3));
+            path.move_to((x, y)).line_to((x + w, y)).line_to((x + w, y + h)).line_to((x, y + h)).close().move_to((x, y));
+        }
+        "roundRect" => {
+            // Corners: top-left, top-right, bottom-right, bottom-left (each an x and a y radius).
+            let rect = Rect::from_xywh(n(0), n(1), n(2), n(3)).sorted();
+            let radii = [Vector::new(n(4), n(5)), Vector::new(n(6), n(7)), Vector::new(n(8), n(9)), Vector::new(n(10), n(11))];
+            path.add_rrect(RRect::new_rect_radii(rect, &radii), None, None);
+            path.move_to((n(0), n(1)));
+        }
+        "closePath" => {
+            path.close();
+        }
+        other => bail!("Unknown path command {other}."),
+    }
+    Ok(())
+}
+
 // The canvas matrix (a b c d e f) as a Skia matrix.
 fn canvas_matrix(m: &[f32]) -> Matrix {
     let n = |i: usize| m.get(i).copied().unwrap_or(0.0);
@@ -938,6 +1062,11 @@ struct DrawState {
     text_align: String,
     text_baseline: String,
     letter_spacing: f32,
+    word_spacing: f32,
+    kerning: String,   // fontKerning: auto, normal or none
+    caps: String,      // fontVariantCaps: normal, small-caps ...
+    rendering: String, // textRendering: auto, optimizeSpeed ...
+    right_to_left: bool, // direction "rtl"
     smoothing: bool,
     smoothing_quality: String,
 }
@@ -959,47 +1088,175 @@ impl Default for DrawState {
             shadow_blur: 0.0,
             shadow_offset: (0.0, 0.0),
             filter: None,
-            font: Font { families: vec!["sans-serif".to_string()], size: 10.0, weight: 400, italic: false },
+            font: Font { families: vec!["sans-serif".to_string()], size: 10.0, weight: 400, italic: false, stretch: 5, small_caps: false },
             text_align: "start".to_string(),
             text_baseline: "alphabetic".to_string(),
             letter_spacing: 0.0,
+            word_spacing: 0.0,
+            kerning: "auto".to_string(),
+            caps: "normal".to_string(),
+            rendering: "auto".to_string(),
+            right_to_left: false,
             smoothing: true,
             smoothing_quality: "low".to_string(),
         }
     }
 }
 
+// What the canvases of a drawing share, by id: Path2D objects, gradients and patterns (freed when the script
+// drops them), and pictures (loaded once per file).
+#[derive(Default)]
+struct Library {
+    paths: HashMap<u32, PathBuilder>,
+    gradients: HashMap<u32, Gradient>,
+    patterns: HashMap<u32, Pattern>,
+    next_id: u32,
+    images: Vec<Image>,
+    image_ids: HashMap<String, usize>,
+}
+
+impl Library {
+    fn new_id(&mut self) -> u32 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    // Keep a picture; returns its id, width and height.
+    fn add_image(&mut self, image: Image) -> Vec<f64> {
+        let (width, height) = (f64::from(image.width()), f64::from(image.height()));
+        // Pictures are kept premultiplied, as a browser keeps them: scaled and patterned pictures then blend
+        // their edges with what is around them correctly (not darker).
+        let image = match new_surface(image.width() as u32, image.height() as u32) {
+            Ok(mut surface) => {
+                let mut paint = Paint::default();
+                paint.set_blend_mode(BlendMode::Src);
+                surface.canvas().draw_image(&image, (0, 0), Some(&paint));
+                surface.image_snapshot()
+            }
+            Err(_) => image,
+        };
+        self.images.push(image);
+        vec![(self.images.len() - 1) as f64, width, height]
+    }
+
+    // Load a picture file (once per file, SVG too). Returns its id, width and height.
+    fn load_image(&mut self, file: &str) -> Result<Vec<f64>> {
+        if let Some(index) = self.image_ids.get(file) {
+            let image = &self.images[*index];
+            return Ok(vec![*index as f64, f64::from(image.width()), f64::from(image.height())]);
+        }
+        let loaded = self.add_image(load_image(file)?);
+        self.image_ids.insert(file.to_string(), self.images.len() - 1);
+        Ok(loaded)
+    }
+
+    // A path command on a Path2D.
+    fn path_op(&mut self, id: u32, op: &str, a: &[f64]) -> Result<()> {
+        match self.paths.get_mut(&id) {
+            Some(path) => path_command(path, op, a),
+            None => Ok(()),
+        }
+    }
+
+    // A new Path2D, from SVG path data (or empty). Returns its id.
+    fn new_path(&mut self, svg: &str) -> u32 {
+        let path = if svg.is_empty() { None } else { skia_safe::utils::parse_path::from_svg(svg) };
+        let builder = path.map(|p| PathBuilder::new_path(&p)).unwrap_or_default();
+        let id = self.new_id();
+        self.paths.insert(id, builder);
+        id
+    }
+
+    // A copy of a Path2D (new Path2D(path)).
+    fn copy_path(&mut self, from: u32) -> u32 {
+        let builder = self.paths.get(&from).map(|p| PathBuilder::new_path(&p.snapshot())).unwrap_or_default();
+        let id = self.new_id();
+        self.paths.insert(id, builder);
+        id
+    }
+
+    // path.addPath(other, matrix)
+    fn add_path(&mut self, id: u32, other: u32, m: &[f64]) {
+        let m: Vec<f32> = m.iter().map(|v| *v as f32).collect();
+        if let Some(other) = self.paths.get(&other).map(PathBuilder::snapshot)
+            && let Some(path) = self.paths.get_mut(&id)
+        {
+            path.add_path_with_transform(&other, &canvas_matrix(&m), AddPathMode::Append);
+        }
+    }
+
+    // Forget a Path2D, gradient or pattern the script no longer has.
+    fn free(&mut self, id: u32) {
+        self.paths.remove(&id);
+        self.gradients.remove(&id);
+        self.patterns.remove(&id);
+    }
+
+    // createLinearGradient, createRadialGradient or createConicGradient. Returns its id.
+    fn gradient(&mut self, kind: &str, numbers: &[f64]) -> u32 {
+        let id = self.new_id();
+        self.gradients.insert(id, Gradient { kind: kind.to_string(), numbers: numbers.iter().map(|v| *v as f32).collect(), stops: Vec::new() });
+        id
+    }
+
+    fn add_color_stop(&mut self, id: u32, offset: f64, color: &str) -> Result<()> {
+        if !(0.0..=1.0).contains(&offset) {
+            bail!("The provided value ({offset}) is outside the range (0.0, 1.0).");
+        }
+        let color = parse_color(color).map_err(|_| anyhow!("The value provided ('{color}') could not be parsed as a color."))?;
+        if let Some(gradient) = self.gradients.get_mut(&id) {
+            gradient.stops.push((offset as f32, color));
+        }
+        Ok(())
+    }
+
+    // createPattern(image, "repeat" | "repeat-x" | "repeat-y" | "no-repeat"). Returns its id.
+    fn pattern(&mut self, image: Image, repetition: &str) -> Option<u32> {
+        let tiles = match repetition {
+            "repeat" => (TileMode::Repeat, TileMode::Repeat),
+            "repeat-x" => (TileMode::Repeat, TileMode::Decal),
+            "repeat-y" => (TileMode::Decal, TileMode::Repeat),
+            "no-repeat" => (TileMode::Decal, TileMode::Decal),
+            _ => return None,
+        };
+        let id = self.new_id();
+        self.patterns.insert(id, Pattern { image, tiles, matrix: Matrix::new_identity() });
+        Some(id)
+    }
+
+    // pattern.setTransform(matrix): the pattern is moved, scaled and turned by it.
+    fn pattern_transform(&mut self, id: u32, m: &[f64]) {
+        let m: Vec<f32> = m.iter().map(|v| *v as f32).collect();
+        if m.iter().all(|v| v.is_finite())
+            && let Some(pattern) = self.patterns.get_mut(&id)
+        {
+            pattern.matrix = canvas_matrix(&m);
+        }
+    }
+}
+
 // A Canvas 2D drawing context (the browser's CanvasRenderingContext2D) over a Skia canvas.
+// Skia's canvas always holds one save() under everything a drawing does, so reset() can undo every
+// transform and clip by restoring to it.
 struct Canvas2D {
     surface: Surface,
     state: DrawState,
     stack: Vec<DrawState>,
     // The current path, in the current user space (when the transform changes, it is moved along so it stays put).
     path: PathBuilder,
-    // What scripts make, by id: Path2D objects, gradients and patterns (freed when the script drops them).
-    paths: HashMap<u32, PathBuilder>,
-    gradients: HashMap<u32, Gradient>,
-    patterns: HashMap<u32, Pattern>,
-    next_id: u32,
-    // Pictures loaded with info.image(path), by id (and cached by file).
-    images: Vec<Image>,
-    image_ids: HashMap<String, usize>,
+    library: Rc<RefCell<Library>>,
 }
 
 impl Canvas2D {
     fn new(width: u32, height: u32) -> Result<Canvas2D> {
-        Ok(Canvas2D {
-            surface: new_surface(width, height)?,
-            state: DrawState::default(),
-            stack: Vec::new(),
-            path: PathBuilder::new(),
-            paths: HashMap::new(),
-            gradients: HashMap::new(),
-            patterns: HashMap::new(),
-            next_id: 1,
-            images: Vec::new(),
-            image_ids: HashMap::new(),
-        })
+        Canvas2D::sharing(width, height, Rc::default())
+    }
+
+    // A canvas that shares paths, gradients, patterns and pictures with others.
+    fn sharing(width: u32, height: u32, library: Rc<RefCell<Library>>) -> Result<Canvas2D> {
+        let mut surface = new_surface(width, height)?;
+        surface.canvas().save();
+        Ok(Canvas2D { surface, state: DrawState::default(), stack: Vec::new(), path: PathBuilder::new(), library })
     }
 
     fn width(&self) -> u32 {
@@ -1020,11 +1277,6 @@ impl Canvas2D {
         surface_pixels(&mut self.surface)
     }
 
-    fn new_id(&mut self) -> u32 {
-        self.next_id += 1;
-        self.next_id
-    }
-
     // ----- State -----
 
     fn save(&mut self) {
@@ -1042,9 +1294,11 @@ impl Canvas2D {
     }
 
     // Everything back to the start: clear pixels, no transform or clip, the default state, no path.
+    // Restoring to the canvas's first save undoes every transform and clip; then a new first save.
     fn reset(&mut self) {
         let canvas = self.surface.canvas();
         canvas.restore_to_count(1);
+        canvas.save();
         canvas.clear(Color::TRANSPARENT);
         self.state = DrawState::default();
         self.stack.clear();
@@ -1108,12 +1362,38 @@ impl Canvas2D {
                 Some(spacing) => s.letter_spacing = spacing,
                 None => return false,
             },
+            ("wordSpacing", spacing) => match css_length(spacing, s.font.size) {
+                Some(spacing) => s.word_spacing = spacing,
+                None => return false,
+            },
+            ("fontKerning", "auto" | "normal" | "none") => s.kerning = value.to_string(),
+            ("fontStretch", stretch) => match font_stretch(stretch) {
+                Some(stretch) => s.font.stretch = stretch,
+                None => return false,
+            },
+            ("fontVariantCaps", "normal" | "small-caps" | "all-small-caps" | "petite-caps" | "all-petite-caps" | "unicase" | "titling-caps") => {
+                s.caps = value.to_string()
+            }
+            ("textRendering", "auto" | "optimizeSpeed" | "optimizeLegibility" | "geometricPrecision") => s.rendering = value.to_string(),
+            ("direction", "ltr" | "rtl" | "inherit") => s.right_to_left = value == "rtl",
             ("imageSmoothingQuality", "low" | "medium" | "high") => s.smoothing_quality = value.to_string(),
-            // Kept by the script's context only (joEdit draws left to right with the font's own spacing).
-            ("direction" | "wordSpacing" | "fontKerning" | "fontStretch" | "fontVariantCaps" | "textRendering", _) => {}
             _ => return false,
         }
         true
+    }
+
+    // How text is set now: the font and the typography properties.
+    fn text_look(&self) -> TextLook {
+        let s = &self.state;
+        TextLook {
+            font: s.font.clone(),
+            letter_spacing: s.letter_spacing,
+            word_spacing: s.word_spacing,
+            kerning: s.kerning.clone(),
+            caps: s.caps.clone(),
+            rendering: s.rendering.clone(),
+            right_to_left: s.right_to_left,
+        }
     }
 
     // fillStyle or strokeStyle as a CSS color. True if it is a color.
@@ -1125,13 +1405,15 @@ impl Canvas2D {
 
     // fillStyle or strokeStyle as a gradient or pattern the script made.
     fn set_ink(&mut self, stroke: bool, id: u32) -> bool {
-        let ink = if self.gradients.contains_key(&id) {
+        let library = self.library.borrow();
+        let ink = if library.gradients.contains_key(&id) {
             Ink::Gradient(id)
-        } else if self.patterns.contains_key(&id) {
+        } else if library.patterns.contains_key(&id) {
             Ink::Pattern(id)
         } else {
             return false;
         };
+        drop(library);
         *self.ink_mut(stroke) = ink;
         true
     }
@@ -1218,111 +1500,21 @@ impl Canvas2D {
 
     // ----- Paths -----
 
-    // A path command on the current path (id 0) or a Path2D (its id).
-    fn path_op(&mut self, id: u32, op: &str, a: &[f64]) -> Result<()> {
-        let a: Vec<f32> = a.iter().map(|v| *v as f32).collect();
-        // The canvas ignores calls with NaN or Infinity in them.
-        if a.iter().any(|v| !v.is_finite()) {
-            return Ok(());
-        }
+    // A path command on the current path (beginPath, moveTo, lineTo, arc ...).
+    fn path_op(&mut self, op: &str, a: &[f64]) -> Result<()> {
         if op == "beginPath" {
             self.path = PathBuilder::new();
             return Ok(());
         }
-        let path = if id == 0 { Some(&mut self.path) } else { self.paths.get_mut(&id) };
-        let Some(path) = path else { return Ok(()) };
-        let n = |i: usize| a.get(i).copied().unwrap_or(0.0);
-        match op {
-            "moveTo" => {
-                path.move_to((n(0), n(1)));
-            }
-            "lineTo" => {
-                start_if_empty(path, n(0), n(1));
-                path.line_to((n(0), n(1)));
-            }
-            "quadraticCurveTo" => {
-                start_if_empty(path, n(0), n(1));
-                path.quad_to((n(0), n(1)), (n(2), n(3)));
-            }
-            "bezierCurveTo" => {
-                start_if_empty(path, n(0), n(1));
-                path.cubic_to((n(0), n(1)), (n(2), n(3)), (n(4), n(5)));
-            }
-            "arcTo" => {
-                if n(4) < 0.0 {
-                    bail!("The radius provided ({}) is negative.", n(4));
-                }
-                start_if_empty(path, n(0), n(1));
-                path.arc_to_tangent((n(0), n(1)), (n(2), n(3)), n(4));
-            }
-            "arc" => {
-                if n(2) < 0.0 {
-                    bail!("The radius provided ({}) is negative.", n(2));
-                }
-                add_ellipse(path, n(0), n(1), n(2), n(2), 0.0, n(3), n(4), n(5) != 0.0);
-            }
-            "ellipse" => {
-                if n(2) < 0.0 || n(3) < 0.0 {
-                    bail!("The radii provided ({}, {}) are negative.", n(2), n(3));
-                }
-                add_ellipse(path, n(0), n(1), n(2), n(3), n(4), n(5), n(6), n(7) != 0.0);
-            }
-            "rect" => {
-                let (x, y, w, h) = (n(0), n(1), n(2), n(3));
-                path.move_to((x, y)).line_to((x + w, y)).line_to((x + w, y + h)).line_to((x, y + h)).close().move_to((x, y));
-            }
-            "roundRect" => {
-                // Corners: top-left, top-right, bottom-right, bottom-left (each an x and a y radius).
-                let rect = Rect::from_xywh(n(0), n(1), n(2), n(3)).sorted();
-                let radii = [Vector::new(n(4), n(5)), Vector::new(n(6), n(7)), Vector::new(n(8), n(9)), Vector::new(n(10), n(11))];
-                path.add_rrect(RRect::new_rect_radii(rect, &radii), None, None);
-                path.move_to((n(0), n(1)));
-            }
-            "closePath" => {
-                path.close();
-            }
-            other => bail!("Unknown path command {other}."),
-        }
-        Ok(())
+        path_command(&mut self.path, op, a)
     }
 
-    // A new Path2D, from SVG path data (or empty). Returns its id.
-    fn new_path(&mut self, svg: &str) -> u32 {
-        let path = if svg.is_empty() { None } else { skia_safe::utils::parse_path::from_svg(svg) };
-        let builder = path.map(|p| PathBuilder::new_path(&p)).unwrap_or_default();
-        let id = self.new_id();
-        self.paths.insert(id, builder);
-        id
-    }
-
-    // A copy of a path (new Path2D(path)).
-    fn copy_path(&mut self, from: u32) -> u32 {
-        let builder = self.path_snapshot(from).map(|p| PathBuilder::new_path(&p)).unwrap_or_default();
-        let id = self.new_id();
-        self.paths.insert(id, builder);
-        id
-    }
-
-    // path.addPath(other, matrix)
-    fn add_path(&mut self, id: u32, other: u32, m: &[f64]) {
-        let m: Vec<f32> = m.iter().map(|v| *v as f32).collect();
-        if let Some(other) = self.path_snapshot(other)
-            && let Some(path) = self.paths.get_mut(&id)
-        {
-            path.add_path_with_transform(&other, &canvas_matrix(&m), AddPathMode::Append);
-        }
-    }
-
-    // Forget a Path2D, gradient or pattern the script no longer has.
-    fn free(&mut self, id: u32) {
-        self.paths.remove(&id);
-        self.gradients.remove(&id);
-        self.patterns.remove(&id);
-    }
-
+    // The current path (id 0) or a Path2D (its id).
     fn path_snapshot(&self, id: u32) -> Option<SkPath> {
-        let builder = if id == 0 { &self.path } else { self.paths.get(&id)? };
-        Some(builder.snapshot())
+        if id == 0 {
+            return Some(self.path.snapshot());
+        }
+        self.library.borrow().paths.get(&id).map(PathBuilder::snapshot)
     }
 
     // A path ready to fill or clip, with its fill rule ("nonzero" or "evenodd").
@@ -1399,8 +1591,8 @@ impl Canvas2D {
                 paint.set_color(color);
                 None
             }
-            Ink::Gradient(id) => self.gradients.get(&id).and_then(Gradient::shader),
-            Ink::Pattern(id) => self.patterns.get(&id).and_then(|p| p.image.to_shader(p.tiles, self.sampling(), None)),
+            Ink::Gradient(id) => self.library.borrow().gradients.get(&id).and_then(Gradient::shader),
+            Ink::Pattern(id) => self.library.borrow().patterns.get(&id).and_then(|p| p.image.to_shader(p.tiles, self.sampling(), Some(&p.matrix))),
         };
         if !matches!(ink, Ink::Color(_)) {
             match shader {
@@ -1514,17 +1706,23 @@ impl Canvas2D {
 
     // A rounded rectangle with the same radius at every corner.
     fn round_rect(&mut self, x: f64, y: f64, width: f64, height: f64, radius: f64) -> Result<()> {
-        self.path_op(0, "roundRect", &[x, y, width, height, radius, radius, radius, radius, radius, radius, radius, radius])
+        self.path_op("roundRect", &[x, y, width, height, radius, radius, radius, radius, radius, radius, radius, radius])
     }
 
     // ----- Text -----
 
-    // The left edge and baseline of text drawn at (0, 0) with the current textAlign and textBaseline.
+    // The left edge and baseline of text drawn at (0, 0) with the current textAlign, direction and textBaseline.
     fn text_offset(&self, width: f32) -> (f32, f32) {
         let (ascent, descent) = self.state.font.ascent_descent();
-        let dx = match self.state.text_align.as_str() {
+        // start and end follow the direction: right to left, start is the right edge.
+        let align = match (self.state.text_align.as_str(), self.state.right_to_left) {
+            ("start", true) | ("end", false) => "right",
+            ("start", false) | ("end", true) => "left",
+            (align, _) => align,
+        };
+        let dx = match align {
             "center" => -width / 2.0,
-            "right" | "end" => -width,
+            "right" => -width,
             _ => 0.0,
         };
         let dy = match self.state.text_baseline.as_str() {
@@ -1537,9 +1735,9 @@ impl Canvas2D {
         (dx, dy)
     }
 
-    // How wide one line of text is in the current font.
+    // How wide one line of text is in the current font and typography.
     fn text_width(&self, text: &str) -> f64 {
-        f64::from(paragraph(text, &self.state.font, self.state.letter_spacing, None).max_intrinsic_width())
+        f64::from(paragraph(text, &self.text_look(), None).max_intrinsic_width())
     }
 
     // fillText or strokeText. max_width: squeeze the text to fit (infinite: no limit).
@@ -1548,13 +1746,13 @@ impl Canvas2D {
             return;
         }
         let text = text.replace(['\n', '\r', '\t', '\u{c}'], " ");
-        let (font, spacing) = (self.state.font.clone(), self.state.letter_spacing);
-        let width = paragraph(&text, &font, spacing, None).max_intrinsic_width();
+        let look = self.text_look();
+        let width = paragraph(&text, &look, None).max_intrinsic_width();
         let (dx, dy) = self.text_offset(width);
         let squeeze = if f64::from(width) > max_width { (max_width / f64::from(width)) as f32 } else { 1.0 };
         let paint = if stroke { self.stroke_paint() } else { self.fill_paint() };
         self.draw_shape(Some(paint), |canvas, paint| {
-            let paragraph = paragraph(&text, &font, spacing, Some(paint));
+            let paragraph = paragraph(&text, &look, Some(paint));
             canvas.save();
             canvas.translate((x as f32, y as f32));
             canvas.scale((squeeze, 1.0));
@@ -1565,18 +1763,21 @@ impl Canvas2D {
 
     // measureText: width, actualBoundingBox left/right/ascent/descent, fontBoundingBox ascent/descent,
     // emHeight ascent/descent, and the alphabetic, hanging and ideographic baselines (from the textBaseline).
+    // The width has the letter and word spacing in it, like the drawn text.
     fn measure_text(&self, text: &str) -> Vec<f64> {
-        let font = &self.state.font;
-        let width = paragraph(text, font, self.state.letter_spacing, None).max_intrinsic_width();
+        let look = self.text_look();
+        let font = &look.font;
+        let width = paragraph(text, &look, None).max_intrinsic_width();
         let (ascent, descent) = font.ascent_descent();
         let (dx, dy) = self.text_offset(width);
-        let ink = font.skia_font().map(|f| f.measure_str(text, None).1).unwrap_or_else(|| Rect::from_xywh(0.0, -ascent, width, ascent + descent));
+        // The ink of the glyphs (from the font), stretched to the spaced width on the right.
+        let (advance, ink) = font.skia_font().map(|f| f.measure_str(text, None)).unwrap_or((width, Rect::from_xywh(0.0, -ascent, width, ascent + descent)));
         let em = ascent + descent;
         let (em_ascent, em_descent) = if em > 0.0 { (font.size * ascent / em, font.size * descent / em) } else { (font.size, 0.0) };
         let values = [
             width,
             -(dx + ink.left),
-            dx + ink.right,
+            dx + ink.right + (width - advance),
             -ink.top - dy,
             ink.bottom + dy,
             ascent - dy,
@@ -1598,64 +1799,15 @@ impl Canvas2D {
         drawn
     }
 
-    // ----- Gradients, patterns and pictures -----
+    // ----- Pictures -----
 
-    // createLinearGradient, createRadialGradient or createConicGradient. Returns its id.
-    fn gradient(&mut self, kind: &str, numbers: &[f64]) -> u32 {
-        let id = self.new_id();
-        self.gradients.insert(id, Gradient { kind: kind.to_string(), numbers: numbers.iter().map(|v| *v as f32).collect(), stops: Vec::new() });
-        id
-    }
-
-    fn add_color_stop(&mut self, id: u32, offset: f64, color: &str) -> Result<()> {
-        if !(0.0..=1.0).contains(&offset) {
-            bail!("The provided value ({offset}) is outside the range (0.0, 1.0).");
-        }
-        let color = parse_color(color).map_err(|_| anyhow!("The value provided ('{color}') could not be parsed as a color."))?;
-        if let Some(gradient) = self.gradients.get_mut(&id) {
-            gradient.stops.push((offset as f32, color));
-        }
-        Ok(())
-    }
-
-    // A picture by id: one loaded with info.image, or (-1) a copy of this canvas.
-    fn image(&mut self, id: i32) -> Option<Image> {
-        if id < 0 { Some(self.surface.image_snapshot()) } else { self.images.get(id as usize).cloned() }
-    }
-
-    // createPattern(image, "repeat" | "repeat-x" | "repeat-y" | "no-repeat"). Returns its id.
-    fn pattern(&mut self, image: i32, repetition: &str) -> Option<u32> {
-        let tiles = match repetition {
-            "repeat" => (TileMode::Repeat, TileMode::Repeat),
-            "repeat-x" => (TileMode::Repeat, TileMode::Decal),
-            "repeat-y" => (TileMode::Decal, TileMode::Repeat),
-            "no-repeat" => (TileMode::Decal, TileMode::Decal),
-            _ => return None,
-        };
-        let image = self.image(image)?;
-        let id = self.new_id();
-        self.patterns.insert(id, Pattern { image, tiles });
-        Some(id)
-    }
-
-    // Load a picture file (once per file). Returns its id, width and height.
-    fn load_image(&mut self, file: &str) -> Result<Vec<f64>> {
-        let index = match self.image_ids.get(file) {
-            Some(index) => *index,
-            None => {
-                let image = load_image(file)?;
-                self.images.push(image);
-                self.image_ids.insert(file.to_string(), self.images.len() - 1);
-                self.images.len() - 1
-            }
-        };
-        let image = &self.images[index];
-        Ok(vec![index as f64, f64::from(image.width()), f64::from(image.height())])
+    // The canvas as a picture (to draw it on another canvas, or on itself).
+    fn snapshot(&mut self) -> Image {
+        self.surface.image_snapshot()
     }
 
     // drawImage(image, dx, dy) / (image, dx, dy, dw, dh) / (image, sx, sy, sw, sh, dx, dy, dw, dh).
-    fn draw_image(&mut self, id: i32, a: &[f64]) -> Result<()> {
-        let Some(image) = self.image(id) else { bail!("drawImage needs a picture from info.image(path).") };
+    fn draw_image(&mut self, image: &Image, a: &[f64]) -> Result<()> {
         if a.iter().any(|v| !v.is_finite()) {
             return Ok(());
         }
@@ -1676,7 +1828,7 @@ impl Canvas2D {
         paint.set_anti_alias(true);
         paint.set_alpha_f(self.state.alpha);
         self.draw_shape(Some(paint), |canvas, paint| {
-            canvas.draw_image_rect_with_sampling_options(&image, Some((&source, SrcRectConstraint::Fast)), target, sampling, paint);
+            canvas.draw_image_rect_with_sampling_options(image, Some((&source, SrcRectConstraint::Fast)), target, sampling, paint);
         });
         Ok(())
     }
@@ -1758,25 +1910,26 @@ fn frame_canvas(size: &FrameSize) -> Result<Canvas2D> {
 
 // Draw every frame of a video on `ctx`, or one picture (at still_time) when the output is .png/.jpg/.webp.
 // draw(time) draws one frame on a clear canvas in the starting state.
-fn paint_frames(output: &str, size: &FrameSize, ctx: &RefCell<Canvas2D>, draw: &mut dyn FnMut(f64) -> Result<()>, still_time: f64) -> Result<Drawn> {
+// canvas(): the canvas that becomes the picture or video.
+fn paint_frames<'a>(output: &str, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'a, Canvas2D>, draw: &mut dyn FnMut(f64) -> Result<()>, still_time: f64) -> Result<Drawn> {
     let mut paint = |time: f64| -> Result<()> {
-        ctx.borrow_mut().begin_frame();
+        canvas().begin_frame();
         draw(time)
     };
     if has_extension(output, &["png", "jpg", "jpeg", "webp"]) {
         paint(still_time)?;
-        save_canvas(&mut ctx.borrow_mut().surface, output, 0)?;
+        save_canvas(&mut canvas().surface, output, 0)?;
         return Ok(Drawn { frames: 1 });
     }
     let (width, height) = {
-        let canvas = ctx.borrow();
+        let canvas = canvas();
         (canvas.width(), canvas.height())
     };
     let mut writer = write_video(output, &VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), transparent: size.transparent, draft: false })?;
     let frames = js_round(size.duration * size.fps).max(1.0) as u32;
     for n in 0..frames {
         paint(f64::from(n) / size.fps)?;
-        let pixels = ctx.borrow_mut().pixels();
+        let pixels = canvas().pixels();
         writer.write(&pixels)?;
     }
     writer.finish()?;
@@ -1787,7 +1940,7 @@ fn paint_frames(output: &str, size: &FrameSize, ctx: &RefCell<Canvas2D>, draw: &
 /// `draw(canvas, time)` draws one frame on a cleared canvas.
 pub fn draw_frames(output: &str, size: &FrameSize, draw: &mut dyn FnMut(&skia_safe::Canvas, f64) -> Result<()>, still_time: f64) -> Result<Drawn> {
     let ctx = RefCell::new(frame_canvas(size)?);
-    paint_frames(output, size, &ctx, &mut |time| draw(ctx.borrow_mut().surface.canvas(), time), still_time)
+    paint_frames(output, size, &|| ctx.borrow_mut(), &mut |time| draw(ctx.borrow_mut().surface.canvas(), time), still_time)
 }
 
 // ---------- Built-in templates ----------
@@ -1839,7 +1992,7 @@ fn template_size(o: &Template) -> FrameSize {
 fn draw_template(output: &str, o: &Template, still_time: f64, draw: impl Fn(&mut Canvas2D, f64) -> Result<()>) -> Result<Drawn> {
     let size = template_size(o);
     let ctx = RefCell::new(frame_canvas(&size)?);
-    paint_frames(output, &size, &ctx, &mut |t| draw(&mut ctx.borrow_mut(), t), still_time)
+    paint_frames(output, &size, &|| ctx.borrow_mut(), &mut |t| draw(&mut ctx.borrow_mut(), t), still_time)
 }
 
 // 1% of the width of a 16:9 frame: sizes scale with the frame.
@@ -1958,7 +2111,7 @@ fn draw_lower_third(ctx: &mut Canvas2D, t: f64, o: &Template) -> Result<()> {
     }
     ctx.save();
     ctx.begin_path();
-    ctx.path_op(0, "rect", &[x + accent, top, box_width * reveal, box_height])?;
+    ctx.path_op("rect", &[x + accent, top, box_width * reveal, box_height])?;
     ctx.clip(0, "nonzero");
     ctx.set_color(false, "rgba(10,10,15,0.72)");
     ctx.fill_rect(x + accent, top, box_width, box_height);
@@ -2068,17 +2221,139 @@ pub struct CanvasOptions {
     pub brand: Option<Brand>,
 }
 
-// The browser classes for draw modules (CanvasRenderingContext2D, Path2D, ImageData ...), written in JavaScript
-// over the native functions in `__joedit` (Rust, below). The context keeps its properties so reading one gives back
-// what was set.
+// The browser classes for draw modules (CanvasRenderingContext2D, Path2D, ImageData ...) and the
+// `@napi-rs/canvas` module (createCanvas, loadImage, GlobalFonts ...), written in JavaScript over the native
+// functions in `__joedit` (Rust, below). Plus the bits of Node a module may use: node:fs, node:path, node:url and URL.
+// Contexts keep their properties, so reading one gives back what was set.
 const CANVAS_JS: &str = r##"(() => {
   const N = globalThis.__joedit;
   delete globalThis.__joedit;
-  // Paths, gradients and patterns live in Rust; they are freed when the script drops them.
+  // Paths, gradients, patterns and offscreen canvases live in Rust; they are freed when the script drops them.
   const freed = new FinalizationRegistry((id) => N.free(id));
   const keep = (object, id) => { freed.register(object, id); return id; };
+  const canvasFreed = new FinalizationRegistry((id) => N.freeCanvas(id));
   const num = (list) => Array.prototype.map.call(list, Number);
   const matrix = (m = {}) => [m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0].map(Number);
+  // Bytes from Rust as a Uint8Array (Node's Buffer is one too).
+  const bytesOf = (buffer) => new Uint8Array(buffer);
+  const bufferOf = (view) => (view instanceof ArrayBuffer ? view : view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength));
+
+  // ---------- Node built-ins: URL, node:url, node:path, node:fs ----------
+
+  // Enough of URL for files: new URL("./logo.png", import.meta.url).
+  class URL {
+    constructor(url, base) {
+      url = String(url);
+      if (/^[a-z][a-z\d+.-]+:/i.test(url)) this.href = url; // a scheme has 2+ letters, so "C:\" is not one
+      else if (base === undefined) throw new TypeError(`Invalid URL: ${url}`);
+      else {
+        const root = String(base instanceof URL ? base.href : base);
+        const origin = root.match(/^[a-z][a-z\d+.-]*:\/\/[^/]*/i)?.[0] ?? "";
+        const folder = url.startsWith("/") ? "" : root.slice(origin.length).replace(/[?#].*$/, "").replace(/[^/]*$/, "");
+        const parts = [];
+        for (const part of (folder + url).split("/")) {
+          if (part === "..") parts.length > 1 && parts.pop();
+          else if (part !== ".") parts.push(part);
+        }
+        this.href = origin + parts.join("/");
+      }
+    }
+    get protocol() { return this.href.slice(0, this.href.indexOf(":") + 1); }
+    get pathname() { return this.href.replace(/^[a-z][a-z\d+.-]*:(\/\/[^/]*)?/i, "").replace(/[?#].*$/, ""); }
+    toString() { return this.href; }
+    toJSON() { return this.href; }
+  }
+
+  const path = {
+    sep: N.sep,
+    delimiter: N.windows ? ";" : ":",
+    join: (...parts) => N.nodePath("join", parts.map(String)),
+    resolve: (...parts) => N.nodePath("resolve", parts.map(String)),
+    normalize: (p) => N.nodePath("normalize", [String(p)]),
+    dirname: (p) => N.nodePath("dirname", [String(p)]),
+    basename: (p, ext) => {
+      const base = N.nodePath("basename", [String(p)]);
+      return ext && base.endsWith(ext) && base !== ext ? base.slice(0, -ext.length) : base;
+    },
+    extname: (p) => N.nodePath("extname", [String(p)]),
+    isAbsolute: (p) => N.nodePath("isAbsolute", [String(p)]) === "true",
+    relative: (from, to) => N.nodePath("relative", [String(from), String(to)]),
+  };
+
+  const fileURLToPath = (url) => {
+    const href = url instanceof URL ? url.href : String(url);
+    if (!href.startsWith("file:")) throw new TypeError(`The URL must be of scheme file: ${href}`);
+    const file = decodeURIComponent(new URL(href).pathname);
+    return N.windows ? file.replace(/^\/([A-Za-z]:)/, "$1").replaceAll("/", "\\") : file;
+  };
+  const pathToFileURL = (file) => {
+    let absolute = path.resolve(String(file)).replaceAll("\\", "/");
+    if (!absolute.startsWith("/")) absolute = `/${absolute}`;
+    return new URL(`file://${encodeURI(absolute).replaceAll("?", "%3F").replaceAll("#", "%23")}`);
+  };
+  const toPath = (file) => (file instanceof URL ? fileURLToPath(file) : /^file:/i.test(String(file)) ? fileURLToPath(String(file)) : String(file));
+
+  const fs = {
+    readFileSync(file, options) {
+      const name = toPath(file);
+      const encoding = typeof options === "string" ? options : options?.encoding;
+      if (encoding) return N.readText(name);
+      const bytes = bytesOf(N.readFile(name));
+      bytes.toString = () => N.readText(name); // like a Buffer: JSON.parse(readFileSync(file)) works
+      return bytes;
+    },
+    existsSync: (file) => N.exists(toPath(file)),
+    readdirSync: (folder) => N.readdir(toPath(folder)),
+    writeFileSync(file, data) {
+      if (typeof data === "string") N.writeText(toPath(file), data);
+      else N.writeBytes(toPath(file), bufferOf(data));
+    },
+    mkdirSync: (folder) => N.mkdir(toPath(folder)),
+  };
+  const promises = {
+    readFile: async (file, options) => fs.readFileSync(file, options),
+    writeFile: async (file, data) => fs.writeFileSync(file, data),
+    readdir: async (folder) => fs.readdirSync(folder),
+    mkdir: async (folder) => fs.mkdirSync(folder),
+  };
+  fs.promises = promises;
+
+  // ---------- Pictures ----------
+
+  // A picture: from info.image(path), loadImage(src), or new Image() with src.
+  class Image {
+    constructor() {
+      this._id = undefined;
+      this.width = this.height = this.naturalWidth = this.naturalHeight = 0;
+      this.complete = false;
+      this.onload = this.onerror = null;
+      this._src = "";
+    }
+    _take([id, width, height]) {
+      this._id = id;
+      this.width = this.naturalWidth = width;
+      this.height = this.naturalHeight = height;
+      this.complete = true;
+      return this;
+    }
+    get src() { return this._src; }
+    set src(value) {
+      this._src = value;
+      try { this._take(loadSource(value)); }
+      catch (error) { Promise.resolve().then(() => this.onerror?.(error)); return; }
+      Promise.resolve().then(() => this.onload?.());
+    }
+    decode() { return this.complete ? Promise.resolve() : Promise.reject(new Error("The picture has not loaded.")); }
+  }
+  const imageOf = (loaded) => new Image()._take(loaded);
+  // A picture's [id, width, height] from what loadImage takes: a path, a file: URL, a data: URL or bytes.
+  const loadSource = (src) => {
+    if (src instanceof Image) return [src._id, src.width, src.height];
+    if (src instanceof ArrayBuffer || ArrayBuffer.isView(src)) return N.imageBytes(bufferOf(src));
+    const text = src instanceof URL ? src.href : String(src);
+    return N.imageFile(/^file:/i.test(text) ? fileURLToPath(text) : text);
+  };
+  const loadImage = async (src) => imageOf(loadSource(src));
 
   class CanvasGradient {
     constructor(id) { this._id = keep(this, id); }
@@ -2086,7 +2361,7 @@ const CANVAS_JS: &str = r##"(() => {
   }
   class CanvasPattern {
     constructor(id) { this._id = keep(this, id); }
-    setTransform() {}
+    setTransform(m) { N.patternTransform(this._id, ...matrix(m)); }
   }
   class ImageData {
     constructor(a, b, c) {
@@ -2095,12 +2370,11 @@ const CANVAS_JS: &str = r##"(() => {
       this.colorSpace = "srgb";
     }
   }
-  // A picture from info.image(path).
-  class Image {
-    constructor([id, width, height]) { this._id = id; this.width = this.naturalWidth = width; this.height = this.naturalHeight = height; this.complete = true; }
-  }
   class DOMMatrix {
     constructor([a, b, c, d, e, f] = [1, 0, 0, 1, 0, 0]) { Object.assign(this, { a, b, c, d, e, f, m11: a, m12: b, m21: c, m22: d, m41: e, m42: f, is2D: true }); }
+  }
+  class DOMPoint {
+    constructor(x = 0, y = 0, z = 0, w = 1) { Object.assign(this, { x, y, z, w }); }
   }
   // [x, y] of each corner (top-left, top-right, bottom-right, bottom-left) from roundRect's radii (CSS order).
   const corners = (r) => {
@@ -2109,31 +2383,69 @@ const CANVAS_JS: &str = r##"(() => {
     const [a, b = a, c = a, d = b] = list;
     return [...a, ...b, ...c, ...d];
   };
-  const pictureId = (image, ctx) => {
-    if (image && image._id !== undefined && image instanceof Image) return image._id;
-    if (image === ctx.canvas) return -1;
-    throw new TypeError("drawImage needs a picture: await info.image(\"file.png\")");
+  // What drawImage and createPattern take: a picture (its id) or a canvas (-1 - its id).
+  const sourceId = (image) => {
+    if (image instanceof Image && image.complete) return image._id;
+    if (image instanceof Canvas) return -1 - image._id;
+    if (image instanceof CanvasRenderingContext2D) return -1 - image._c;
+    throw new TypeError("drawImage needs a picture (await info.image(\"file.png\") or loadImage) or a canvas.");
   };
 
-  // Path commands, for the context's own path and for Path2D.
+  // ---------- Paths ----------
+
+  // Path commands, for a context's own path and for Path2D (each has its _op).
   const pathMethods = {
-    moveTo(...a) { N.path(this._path, "moveTo", ...num(a)); },
-    lineTo(...a) { N.path(this._path, "lineTo", ...num(a)); },
-    quadraticCurveTo(...a) { N.path(this._path, "quadraticCurveTo", ...num(a)); },
-    bezierCurveTo(...a) { N.path(this._path, "bezierCurveTo", ...num(a)); },
-    arcTo(...a) { N.path(this._path, "arcTo", ...num(a)); },
-    arc(x, y, r, start, end, ccw) { N.path(this._path, "arc", ...num([x, y, r, start, end]), ccw ? 1 : 0); },
-    ellipse(x, y, rx, ry, rotation, start, end, ccw) { N.path(this._path, "ellipse", ...num([x, y, rx, ry, rotation, start, end]), ccw ? 1 : 0); },
-    rect(...a) { N.path(this._path, "rect", ...num(a)); },
-    roundRect(x, y, w, h, r) { N.path(this._path, "roundRect", ...num([x, y, w, h]), ...corners(r)); },
-    closePath() { N.path(this._path, "closePath"); },
+    moveTo(...a) { this._op("moveTo", ...num(a)); },
+    lineTo(...a) { this._op("lineTo", ...num(a)); },
+    quadraticCurveTo(...a) { this._op("quadraticCurveTo", ...num(a)); },
+    bezierCurveTo(...a) { this._op("bezierCurveTo", ...num(a)); },
+    arcTo(...a) { this._op("arcTo", ...num(a)); },
+    arc(x, y, r, start, end, ccw) { this._op("arc", ...num([x, y, r, start, end]), ccw ? 1 : 0); },
+    ellipse(x, y, rx, ry, rotation, start, end, ccw) { this._op("ellipse", ...num([x, y, rx, ry, rotation, start, end]), ccw ? 1 : 0); },
+    rect(...a) { this._op("rect", ...num(a)); },
+    roundRect(x, y, w, h, r) { this._op("roundRect", ...num([x, y, w, h]), ...corners(r)); },
+    closePath() { this._op("closePath"); },
   };
 
   class Path2D {
     constructor(from) { this._path = keep(this, from instanceof Path2D ? N.copyPath(from._path) : N.newPath(from === undefined ? "" : String(from))); }
+    _op(op, ...a) { N.pathOp(this._path, op, ...a); }
     addPath(path, m) { N.addPath(this._path, path._path, ...matrix(m)); }
   }
   Object.assign(Path2D.prototype, pathMethods);
+
+  // ---------- Canvases ----------
+
+  // A canvas: the one the drawing makes (number 0), or one made with createCanvas / new Canvas.
+  class Canvas {
+    constructor(width = 300, height = 150, id) {
+      const size = (v) => Math.max(0, Math.floor(Number(v)) || 0);
+      this._width = size(width);
+      this._height = size(height);
+      if (id === undefined) {
+        this._id = N.newCanvas(this._width, this._height);
+        canvasFreed.register(this, this._id);
+      } else this._id = id;
+      this._context = null;
+    }
+    get width() { return this._width; }
+    set width(value) { this._resize(value, this._height); }
+    get height() { return this._height; }
+    set height(value) { this._resize(this._width, value); }
+    // A new size clears the canvas and its context's state (the drawing's own canvas keeps its size).
+    _resize(width, height) {
+      if (this._id === 0) return;
+      this._width = Math.max(0, Math.floor(Number(width)) || 0);
+      this._height = Math.max(0, Math.floor(Number(height)) || 0);
+      N.resizeCanvas(this._id, this._width, this._height);
+      this._context?._reset();
+    }
+    getContext(type) { return type === "2d" ? (this._context ??= new CanvasRenderingContext2D(this)) : null; }
+    toBuffer(mime = "image/png", quality) { return bytesOf(N.encode(this._id, String(mime), Number(quality ?? -1))); }
+    encode(format = "png", quality) { return Promise.resolve(this.toBuffer(`image/${format}`, quality)); }
+    toDataURL(mime = "image/png", quality) { return N.dataUrl(this._id, String(mime), Number(quality ?? -1)); }
+  }
+  const createCanvas = (width, height) => new Canvas(width, height);
 
   const DEFAULTS = {
     fillStyle: "#000000", strokeStyle: "#000000", lineWidth: 1, lineCap: "butt", lineJoin: "miter", miterLimit: 10, lineDashOffset: 0, lineDash: [],
@@ -2146,61 +2458,62 @@ const CANVAS_JS: &str = r##"(() => {
     "wordSpacing", "direction", "fontKerning", "fontStretch", "fontVariantCaps", "textRendering", "imageSmoothingQuality"];
 
   class CanvasRenderingContext2D {
-    constructor(width, height) {
-      this._path = 0;
-      this.canvas = { width, height, getContext: () => this };
+    constructor(canvas) {
+      this.canvas = canvas;
+      this._c = canvas._id;
       this._reset();
     }
+    _op(op, ...a) { N.path(this._c, op, ...a); }
     _reset() { this._state = { ...DEFAULTS }; this._saved = []; }
-    save() { this._saved.push({ ...this._state }); N.save(); }
-    restore() { if (this._saved.length) { this._state = this._saved.pop(); N.restore(); } }
-    reset() { this._reset(); N.reset(); }
+    save() { this._saved.push({ ...this._state }); N.save(this._c); }
+    restore() { if (this._saved.length) { this._state = this._saved.pop(); N.restore(this._c); } }
+    reset() { this._reset(); N.reset(this._c); }
     isContextLost() { return false; }
     getContextAttributes() { return { alpha: true, colorSpace: "srgb", desynchronized: false, willReadFrequently: false }; }
 
-    translate(...a) { N.transform("translate", ...num(a)); }
-    scale(...a) { N.transform("scale", ...num(a)); }
-    rotate(...a) { N.transform("rotate", ...num(a)); }
-    transform(...a) { N.transform("transform", ...num(a)); }
-    setTransform(...a) { N.transform("setTransform", ...(a.length === 0 ? [1, 0, 0, 1, 0, 0] : typeof a[0] === "object" ? matrix(a[0]) : num(a))); }
-    resetTransform() { N.transform("setTransform", 1, 0, 0, 1, 0, 0); }
-    getTransform() { return new DOMMatrix(N.getTransform()); }
+    translate(...a) { N.transform(this._c, "translate", ...num(a)); }
+    scale(...a) { N.transform(this._c, "scale", ...num(a)); }
+    rotate(...a) { N.transform(this._c, "rotate", ...num(a)); }
+    transform(...a) { N.transform(this._c, "transform", ...num(a)); }
+    setTransform(...a) { N.transform(this._c, "setTransform", ...(a.length === 0 ? [1, 0, 0, 1, 0, 0] : typeof a[0] === "object" ? matrix(a[0]) : num(a))); }
+    resetTransform() { N.transform(this._c, "setTransform", 1, 0, 0, 1, 0, 0); }
+    getTransform() { return new DOMMatrix(N.getTransform(this._c)); }
 
-    beginPath() { N.path(0, "beginPath"); }
-    fill(a, b) { const [path, rule] = a instanceof Path2D ? [a._path, b] : [0, a]; N.fill(path, String(rule ?? "nonzero")); }
-    stroke(path) { N.stroke(path instanceof Path2D ? path._path : 0); }
-    clip(a, b) { const [path, rule] = a instanceof Path2D ? [a._path, b] : [0, a]; N.clip(path, String(rule ?? "nonzero")); }
-    isPointInPath(...a) { const path = a[0] instanceof Path2D ? a.shift()._path : 0; return N.isPointInPath(path, Number(a[0]), Number(a[1]), String(a[2] ?? "nonzero")); }
-    isPointInStroke(...a) { const path = a[0] instanceof Path2D ? a.shift()._path : 0; return N.isPointInStroke(path, Number(a[0]), Number(a[1])); }
+    beginPath() { this._op("beginPath"); }
+    fill(a, b) { const [path, rule] = a instanceof Path2D ? [a._path, b] : [0, a]; N.fill(this._c, path, String(rule ?? "nonzero")); }
+    stroke(path) { N.stroke(this._c, path instanceof Path2D ? path._path : 0); }
+    clip(a, b) { const [path, rule] = a instanceof Path2D ? [a._path, b] : [0, a]; N.clip(this._c, path, String(rule ?? "nonzero")); }
+    isPointInPath(...a) { const path = a[0] instanceof Path2D ? a.shift()._path : 0; return N.isPointInPath(this._c, path, Number(a[0]), Number(a[1]), String(a[2] ?? "nonzero")); }
+    isPointInStroke(...a) { const path = a[0] instanceof Path2D ? a.shift()._path : 0; return N.isPointInStroke(this._c, path, Number(a[0]), Number(a[1])); }
 
-    fillRect(...a) { N.rect("fillRect", ...num(a)); }
-    strokeRect(...a) { N.rect("strokeRect", ...num(a)); }
-    clearRect(...a) { N.rect("clearRect", ...num(a)); }
+    fillRect(...a) { N.rect(this._c, "fillRect", ...num(a)); }
+    strokeRect(...a) { N.rect(this._c, "strokeRect", ...num(a)); }
+    clearRect(...a) { N.rect(this._c, "clearRect", ...num(a)); }
 
-    fillText(text, x, y, maxWidth) { N.text(false, String(text), Number(x), Number(y), maxWidth === undefined ? Infinity : Number(maxWidth)); }
-    strokeText(text, x, y, maxWidth) { N.text(true, String(text), Number(x), Number(y), maxWidth === undefined ? Infinity : Number(maxWidth)); }
+    fillText(text, x, y, maxWidth) { N.text(this._c, false, String(text), Number(x), Number(y), maxWidth === undefined ? Infinity : Number(maxWidth)); }
+    strokeText(text, x, y, maxWidth) { N.text(this._c, true, String(text), Number(x), Number(y), maxWidth === undefined ? Infinity : Number(maxWidth)); }
     measureText(text) {
-      const m = N.measureText(String(text));
+      const m = N.measureText(this._c, String(text));
       return { width: m[0], actualBoundingBoxLeft: m[1], actualBoundingBoxRight: m[2], actualBoundingBoxAscent: m[3], actualBoundingBoxDescent: m[4],
         fontBoundingBoxAscent: m[5], fontBoundingBoxDescent: m[6], emHeightAscent: m[7], emHeightDescent: m[8],
         alphabeticBaseline: m[9], hangingBaseline: m[10], ideographicBaseline: m[11] };
     }
 
-    setLineDash(list) { const dash = Array.from(list, Number); if (N.setLineDash(dash)) this._state.lineDash = dash; }
+    setLineDash(list) { const dash = Array.from(list, Number); if (N.setLineDash(this._c, dash)) this._state.lineDash = dash; }
     getLineDash() { const d = this._state.lineDash; return d.length % 2 ? [...d, ...d] : [...d]; }
 
     createLinearGradient(...a) { return new CanvasGradient(N.gradient("linear", ...num(a))); }
     createRadialGradient(...a) { return new CanvasGradient(N.gradient("radial", ...num(a))); }
     createConicGradient(...a) { return new CanvasGradient(N.gradient("conic", ...num(a))); }
     createPattern(image, repetition) {
-      const id = N.pattern(pictureId(image, this), repetition == null || repetition === "" ? "repeat" : String(repetition));
+      const id = N.pattern(sourceId(image), repetition == null || repetition === "" ? "repeat" : String(repetition));
       return id === null || id === undefined ? null : new CanvasPattern(id);
     }
 
-    drawImage(image, ...a) { N.drawImage(pictureId(image, this), ...num(a)); }
+    drawImage(image, ...a) { N.drawImage(this._c, sourceId(image), ...num(a)); }
     createImageData(a, b) { return a instanceof ImageData ? new ImageData(a.width, a.height) : new ImageData(Math.abs(Number(a)), Math.abs(Number(b))); }
-    getImageData(x, y, w, h) { return new ImageData(new Uint8ClampedArray(N.getImageData(...num([x, y, w, h]))), Math.abs(Number(w)), Math.abs(Number(h))); }
-    putImageData(image, dx, dy, ...dirty) { const d = image.data; N.putImageData(d.buffer, d.byteOffset, image.width, image.height, ...num([dx, dy, ...dirty])); }
+    getImageData(x, y, w, h) { return new ImageData(new Uint8ClampedArray(N.getImageData(this._c, ...num([x, y, w, h]))), Math.abs(Number(w)), Math.abs(Number(h))); }
+    putImageData(image, dx, dy, ...dirty) { const d = image.data; N.putImageData(this._c, d.buffer, d.byteOffset, image.width, image.height, ...num([dx, dy, ...dirty])); }
   }
   Object.assign(CanvasRenderingContext2D.prototype, pathMethods);
 
@@ -2208,18 +2521,37 @@ const CANVAS_JS: &str = r##"(() => {
   const proto = CanvasRenderingContext2D.prototype;
   const property = (name, set) => Object.defineProperty(proto, name, {
     get() { return this._state[name]; },
-    set(value) { const taken = set(value); if (taken !== undefined) this._state[name] = taken; },
+    set(value) { const taken = set(this, value); if (taken !== undefined) this._state[name] = taken; },
     configurable: true,
   });
-  for (const name of NUMBERS) property(name, (v) => (N.setNumber(name, Number(v)) ? Number(v) : undefined));
-  for (const name of TEXTS) property(name, (v) => (N.setText(name, String(v)) ? String(v) : undefined));
-  property("imageSmoothingEnabled", (v) => (N.setNumber("imageSmoothingEnabled", v ? 1 : 0), Boolean(v)));
+  for (const name of NUMBERS) property(name, (ctx, v) => (N.setNumber(ctx._c, name, Number(v)) ? Number(v) : undefined));
+  for (const name of TEXTS) property(name, (ctx, v) => (N.setText(ctx._c, name, String(v)) ? String(v) : undefined));
+  property("imageSmoothingEnabled", (ctx, v) => (N.setNumber(ctx._c, "imageSmoothingEnabled", v ? 1 : 0), Boolean(v)));
   for (const [name, stroke] of [["fillStyle", false], ["strokeStyle", true]]) {
-    property(name, (v) => {
-      if (v instanceof CanvasGradient || v instanceof CanvasPattern) return N.setInk(stroke, v._id) ? v : undefined;
-      return N.setColor(stroke, String(v)) ? String(v) : undefined;
+    property(name, (ctx, v) => {
+      if (v instanceof CanvasGradient || v instanceof CanvasPattern) return N.setInk(ctx._c, stroke, v._id) ? v : undefined;
+      return N.setColor(ctx._c, stroke, String(v)) ? String(v) : undefined;
     });
   }
+
+  // Fonts from files, like @napi-rs/canvas: GlobalFonts.registerFromPath("Brand.ttf", "Brand").
+  const families = new Set();
+  const GlobalFonts = {
+    registerFromPath(file, alias) {
+      try { families.add(N.registerFont(bufferOf(fs.readFileSync(file)), alias === undefined ? "" : String(alias))); return true; } catch { return false; }
+    },
+    register(bytes, alias) {
+      try { const family = N.registerFont(bufferOf(bytes), alias === undefined ? "" : String(alias)); families.add(family); return { family }; } catch { return null; }
+    },
+    loadFontsFromDir(folder) {
+      let count = 0;
+      for (const name of fs.readdirSync(folder)) if (/\.(ttf|otf|ttc|woff2?)$/i.test(name) && GlobalFonts.registerFromPath(path.join(toPath(folder), name))) count++;
+      return count;
+    },
+    has: (name) => N.hasFont(String(name)),
+    get families() { return [...families].map((family) => ({ family, styles: [] })); },
+    setAlias() { return true; },
+  };
 
   // console prints to stderr (stdout is joEdit's answer). Timers run right away: time here is the frame's t.
   const show = (v) => { if (typeof v === "string") return v; try { return JSON.stringify(v) ?? String(v); } catch { return String(v); } };
@@ -2227,20 +2559,32 @@ const CANVAS_JS: &str = r##"(() => {
   globalThis.console = { log: print, info: print, warn: print, error: print, debug: print };
   globalThis.setTimeout = (fn, ms, ...args) => { Promise.resolve().then(() => fn(...args)); return 0; };
   globalThis.clearTimeout = () => {};
-  Object.assign(globalThis, { CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Image, Path2D, DOMMatrix });
+  const classes = { CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Image, Path2D, DOMMatrix, DOMPoint, URL };
+  Object.assign(globalThis, classes);
+
+  // What `import ... from "@napi-rs/canvas"` (or "canvas") and the Node built-ins give a module.
+  const canvasModule = { ...classes, Canvas, SKRSContext2D: CanvasRenderingContext2D, createCanvas, loadImage, GlobalFonts };
+  globalThis.__joeditModules = {
+    canvas: canvasModule,
+    "node:fs": fs,
+    "node:fs/promises": promises,
+    "node:path": path,
+    "node:url": { URL, fileURLToPath, pathToFileURL },
+  };
 
   // The frame caller: info plus its helpers, and a fresh context state for every frame.
   globalThis.__joeditSetup = (json, width, height, draw) => {
     const info = JSON.parse(json);
     const clamp = (x) => Math.min(1, Math.max(0, x));
+    const canvas = new Canvas(width, height, 0);
+    const ctx = canvas.getContext("2d");
     Object.assign(info, {
-      text: (ctx, text, x, y, style) => { const [w, h] = N.textBlock(String(text), Number(x), Number(y), JSON.stringify(style ?? {})); return { width: w, height: h }; },
-      measure: (ctx, text, style) => JSON.parse(N.measureBlock(String(text), JSON.stringify(style ?? {}))),
+      text: (_ctx, text, x, y, style) => { const [w, h] = N.textBlock((_ctx ?? ctx)._c, String(text), Number(x), Number(y), JSON.stringify(style ?? {})); return { width: w, height: h }; },
+      measure: (_ctx, text, style) => JSON.parse(N.measureBlock(String(text), JSON.stringify(style ?? {}))),
       ease: (x) => 1 - Math.pow(1 - clamp(x), 4),
       clamp,
-      image: async (path) => new Image(N.image(String(path))),
+      image: async (file) => imageOf(N.image(String(file))),
     });
-    const ctx = new CanvasRenderingContext2D(width, height);
     return (t, frame, level) => { ctx._reset(); return draw(ctx, t, { ...info, frame, level }); };
   };
   // Runs after the jobs waiting now (finalizers, promises nobody awaited).
@@ -2252,98 +2596,256 @@ fn thrown(js: &Ctx<'_>, error: anyhow::Error) -> rquickjs::Error {
     rquickjs::Exception::throw_message(js, &error.to_string())
 }
 
-// The native side of the canvas classes: functions on `__joedit` that draw on the Canvas2D.
-fn add_natives<'js>(js: &Ctx<'js>, canvas: &Rc<RefCell<Canvas2D>>, folder: &Path) -> rquickjs::Result<()> {
-    let native = Object::new(js.clone())?;
-    // native!("name", |c, args...| body): a function that gets the Canvas2D as `c`.
-    macro_rules! native {
-        ($name:literal, |$c:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
-            let canvas = canvas.clone();
-            #[allow(unused_mut)]
-            let function = Function::new(js.clone(), move |$($arg: $ty),*| {
-                let mut $c = canvas.borrow_mut();
-                $body
-            })?;
-            native.set($name, function)?;
-        }};
+// Bytes for JavaScript, as an ArrayBuffer.
+struct Bytes(Vec<u8>);
+
+impl<'js> rquickjs::IntoJs<'js> for Bytes {
+    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<JsValue<'js>> {
+        ArrayBuffer::new(ctx.clone(), self.0).map(ArrayBuffer::into_value)
     }
-    native!("setNumber", |c, name: String, value: f64| c.set_number(&name, value));
-    native!("setText", |c, name: String, value: String| c.set_text(&name, &value));
-    native!("setColor", |c, stroke: bool, color: String| c.set_color(stroke, &color));
-    native!("setInk", |c, stroke: bool, id: u32| c.set_ink(stroke, id));
-    native!("setLineDash", |c, values: Vec<f64>| c.set_line_dash(&values));
-    native!("save", |c| c.save());
-    native!("restore", |c| c.restore());
-    native!("reset", |c| c.reset());
-    native!("transform", |c, op: String, a: Rest<f64>| c.transform(&op, &a.0));
-    native!("getTransform", |c| c.get_transform());
-    native!("path", |c, ctx: Ctx<'js>, id: u32, op: String, a: Rest<f64>| c.path_op(id, &op, &a.0).map_err(|e| thrown(&ctx, e)));
-    native!("newPath", |c, svg: String| c.new_path(&svg));
-    native!("copyPath", |c, id: u32| c.copy_path(id));
-    native!("addPath", |c, id: u32, other: u32, m: Rest<f64>| c.add_path(id, other, &m.0));
-    native!("free", |c, id: u32| c.free(id));
-    native!("fill", |c, id: u32, rule: String| c.fill(id, &rule));
-    native!("stroke", |c, id: u32| c.stroke(id));
-    native!("clip", |c, id: u32, rule: String| c.clip(id, &rule));
-    native!("isPointInPath", |c, id: u32, x: f64, y: f64, rule: String| c.is_point_in_path(id, x, y, &rule));
-    native!("isPointInStroke", |c, id: u32, x: f64, y: f64| c.is_point_in_stroke(id, x, y));
-    native!("rect", |c, op: String, a: Rest<f64>| c.rect(&op, &a.0));
-    native!("text", |c, stroke: bool, text: String, x: f64, y: f64, max_width: f64| c.fill_text(&text, x, y, max_width, stroke));
-    native!("measureText", |c, text: String| c.measure_text(&text));
-    native!("gradient", |c, kind: String, a: Rest<f64>| c.gradient(&kind, &a.0));
-    native!("addColorStop", |c, ctx: Ctx<'js>, id: u32, offset: f64, color: String| c.add_color_stop(id, offset, &color).map_err(|e| thrown(&ctx, e)));
-    native!("pattern", |c, image: i32, repetition: String| c.pattern(image, &repetition));
-    native!("drawImage", |c, ctx: Ctx<'js>, id: i32, a: Rest<f64>| c.draw_image(id, &a.0).map_err(|e| thrown(&ctx, e)));
-    native!("getImageData", |c, ctx: Ctx<'js>, a: Rest<f64>| {
-        let pixels = c.get_image_data(&a.0).map_err(|e| thrown(&ctx, e))?;
-        ArrayBuffer::new(ctx.clone(), pixels)
-    });
-    native!("putImageData", |c, buffer: ArrayBuffer<'js>, a: Rest<f64>| {
-        // SAFETY: the bytes are copied at once, before any JavaScript runs again.
-        let data = unsafe { buffer.as_bytes() }.map(<[u8]>::to_vec).unwrap_or_default();
-        c.put_image_data(&data, &a.0)
-    });
-    native!("textBlock", |c, ctx: Ctx<'js>, text: String, x: f64, y: f64, style: String| {
-        let style: TextStyle = serde_json::from_str(&style).map_err(|e| thrown(&ctx, anyhow!("Text style: {e}")))?;
-        let size = c.text_block(&text, x, y, &style).map_err(|e| thrown(&ctx, e))?;
-        rquickjs::Result::Ok(vec![size.width, size.height])
-    });
-    native!("measureBlock", |_c, ctx: Ctx<'js>, text: String, style: String| {
-        let style: TextStyle = serde_json::from_str(&style).map_err(|e| thrown(&ctx, anyhow!("Text style: {e}")))?;
-        rquickjs::Result::Ok(json_text(&measure_text(&text, &style)))
-    });
-    // Pictures load from the draw module's folder.
-    let folder = folder.to_path_buf();
-    native!("image", |c, ctx: Ctx<'js>, path: String| c.load_image(&path_string(folder.join(&path))).map_err(|e| thrown(&ctx, e)));
-    native!("log", |_c, text: String| eprintln!("{text}"));
-    js.globals().set("__joedit", native)?;
-    Ok(())
 }
 
-// A path with "." and ".." worked out (without needing the file to exist).
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other),
+// The bytes of an ArrayBuffer from JavaScript.
+fn bytes_of(buffer: &ArrayBuffer<'_>) -> Vec<u8> {
+    // SAFETY: the bytes are copied at once, before any JavaScript runs again.
+    unsafe { buffer.as_bytes() }.map(<[u8]>::to_vec).unwrap_or_default()
+}
+
+// The canvases of a drawing: number 0 becomes the picture or video; a module can make more (createCanvas) and draw
+// them on each other. They share paths, gradients, patterns and pictures.
+struct Canvases {
+    list: Vec<Option<Canvas2D>>,
+    library: Rc<RefCell<Library>>,
+}
+
+impl Canvases {
+    fn main(&mut self) -> &mut Canvas2D {
+        self.list[0].as_mut().expect("the drawing's canvas")
+    }
+
+    fn get(&mut self, id: u32) -> Result<&mut Canvas2D> {
+        self.list.get_mut(id as usize).and_then(Option::as_mut).context("That canvas is gone.")
+    }
+
+    // A new canvas (0 x 0 is made 1 x 1: Skia has no empty canvases). Returns its number.
+    fn add(&mut self, width: u32, height: u32) -> Result<u32> {
+        let canvas = Canvas2D::sharing(width.max(1), height.max(1), self.library.clone())?;
+        self.list.push(Some(canvas));
+        Ok(self.list.len() as u32 - 1)
+    }
+
+    // What drawImage and createPattern draw: a loaded picture (id 0 and up) or a canvas (-1 - its number).
+    fn source(&mut self, id: i32) -> Result<Image> {
+        if id >= 0 {
+            return self.library.borrow().images.get(id as usize).cloned().context("That picture is gone.");
         }
+        Ok(self.get((-1 - id) as u32)?.snapshot())
+    }
+
+    // A canvas's pixels as a picture file's bytes: mime "image/png", "image/jpeg", "image/webp" ...
+    // quality: 0..1 (or 0..100); below 0 for the default.
+    fn encode(&mut self, id: u32, mime: &str, quality: f64) -> Result<Vec<u8>> {
+        let kind = mime.trim_start_matches("image/").replace("jpeg", "jpg");
+        let quality = if quality < 0.0 { 0 } else if quality <= 1.0 { js_round(quality * 100.0) as u32 } else { quality as u32 };
+        let canvas = self.get(id)?;
+        with_temp_dir(|folder| {
+            let file = file_in(folder, &format!("canvas.{kind}"));
+            save_canvas(&mut canvas.surface, &file, quality)?;
+            Ok(fs::read(&file)?)
+        })
+    }
+}
+
+// A picture from loadImage's string: a file path, or a data: URL. Web addresses are not loaded (joEdit works offline).
+fn image_from_text(library: &mut Library, text: &str) -> Result<Vec<f64>> {
+    use base64::Engine;
+    if let Some(data) = text.strip_prefix("data:") {
+        let (kind, content) = data.split_once(',').context("A data: URL needs a comma before its data.")?;
+        let bytes = if kind.ends_with(";base64") {
+            base64::engine::general_purpose::STANDARD.decode(content.trim())?
+        } else {
+            percent_decode(content)
+        };
+        return Ok(library.add_image(skia_image(&picture_from_bytes(&bytes)?)?));
+    }
+    if text.starts_with("http://") || text.starts_with("https://") {
+        bail!("joEdit works offline: download {text} first and load the file.");
+    }
+    library.load_image(text)
+}
+
+// "%3Csvg%20..." → the bytes it stands for.
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(byte) = text.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
     out
 }
 
-// Draw modules can import other module files next to them: import { bars } from "./bars.mjs".
+// The native side of the canvas classes and Node built-ins: functions on `__joedit`.
+// Each body runs in a closure so it can use `?`; bodies like `Ok(canvas.save())` hand back nothing.
+#[allow(clippy::unit_arg, clippy::redundant_closure_call)]
+fn add_natives<'js>(js: &Ctx<'js>, canvases: &Rc<RefCell<Canvases>>, folder: &Path) -> rquickjs::Result<()> {
+    let native = Object::new(js.clone())?;
+    // native!("name", |cs, args...| body): a function whose body gets the canvases as `cs` and returns a Result.
+    macro_rules! native {
+        ($name:literal, |$cs:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
+            let canvases = canvases.clone();
+            #[allow(unused_mut, unused_variables)]
+            let function = Function::new(js.clone(), move |js: Ctx<'js>, $($arg: $ty),*| {
+                let mut $cs = canvases.borrow_mut();
+                let result = (|| -> Result<_> { $body })();
+                result.map_err(|error| thrown(&js, error))
+            })?;
+            native.set($name, function)?;
+        }};
+    }
+    // A canvas's settings and state.
+    native!("setNumber", |cs, c: u32, name: String, value: f64| Ok(cs.get(c)?.set_number(&name, value)));
+    native!("setText", |cs, c: u32, name: String, value: String| Ok(cs.get(c)?.set_text(&name, &value)));
+    native!("setColor", |cs, c: u32, stroke: bool, color: String| Ok(cs.get(c)?.set_color(stroke, &color)));
+    native!("setInk", |cs, c: u32, stroke: bool, id: u32| Ok(cs.get(c)?.set_ink(stroke, id)));
+    native!("setLineDash", |cs, c: u32, values: Vec<f64>| Ok(cs.get(c)?.set_line_dash(&values)));
+    native!("save", |cs, c: u32| Ok(cs.get(c)?.save()));
+    native!("restore", |cs, c: u32| Ok(cs.get(c)?.restore()));
+    native!("reset", |cs, c: u32| Ok(cs.get(c)?.reset()));
+    native!("transform", |cs, c: u32, op: String, a: Rest<f64>| Ok(cs.get(c)?.transform(&op, &a.0)));
+    native!("getTransform", |cs, c: u32| Ok(cs.get(c)?.get_transform()));
+    // Drawing.
+    native!("path", |cs, c: u32, op: String, a: Rest<f64>| cs.get(c)?.path_op(&op, &a.0));
+    native!("fill", |cs, c: u32, id: u32, rule: String| Ok(cs.get(c)?.fill(id, &rule)));
+    native!("stroke", |cs, c: u32, id: u32| Ok(cs.get(c)?.stroke(id)));
+    native!("clip", |cs, c: u32, id: u32, rule: String| Ok(cs.get(c)?.clip(id, &rule)));
+    native!("isPointInPath", |cs, c: u32, id: u32, x: f64, y: f64, rule: String| Ok(cs.get(c)?.is_point_in_path(id, x, y, &rule)));
+    native!("isPointInStroke", |cs, c: u32, id: u32, x: f64, y: f64| Ok(cs.get(c)?.is_point_in_stroke(id, x, y)));
+    native!("rect", |cs, c: u32, op: String, a: Rest<f64>| Ok(cs.get(c)?.rect(&op, &a.0)));
+    native!("text", |cs, c: u32, stroke: bool, text: String, x: f64, y: f64, max_width: f64| Ok(cs.get(c)?.fill_text(&text, x, y, max_width, stroke)));
+    native!("measureText", |cs, c: u32, text: String| Ok(cs.get(c)?.measure_text(&text)));
+    native!("drawImage", |cs, c: u32, source: i32, a: Rest<f64>| {
+        let image = cs.source(source)?;
+        cs.get(c)?.draw_image(&image, &a.0)
+    });
+    native!("getImageData", |cs, c: u32, a: Rest<f64>| Ok(Bytes(cs.get(c)?.get_image_data(&a.0)?)));
+    native!("putImageData", |cs, c: u32, buffer: ArrayBuffer<'js>, a: Rest<f64>| Ok(cs.get(c)?.put_image_data(&bytes_of(&buffer), &a.0)));
+    native!("textBlock", |cs, c: u32, text: String, x: f64, y: f64, style: String| {
+        let style: TextStyle = serde_json::from_str(&style).context("Text style")?;
+        let size = cs.get(c)?.text_block(&text, x, y, &style)?;
+        Ok(vec![size.width, size.height])
+    });
+    native!("measureBlock", |cs, text: String, style: String| {
+        let style: TextStyle = serde_json::from_str(&style).context("Text style")?;
+        Ok(json_text(&measure_text(&text, &style)))
+    });
+    // Canvases.
+    native!("newCanvas", |cs, width: u32, height: u32| cs.add(width, height));
+    native!("freeCanvas", |cs, c: u32| {
+        if c > 0 && (c as usize) < cs.list.len() {
+            cs.list[c as usize] = None;
+        }
+        Ok(())
+    });
+    native!("resizeCanvas", |cs, c: u32, width: u32, height: u32| {
+        let library = cs.library.clone();
+        *cs.get(c)? = Canvas2D::sharing(width.max(1), height.max(1), library)?;
+        Ok(())
+    });
+    native!("encode", |cs, c: u32, mime: String, quality: f64| Ok(Bytes(cs.encode(c, &mime, quality)?)));
+    native!("dataUrl", |cs, c: u32, mime: String, quality: f64| {
+        use base64::Engine;
+        let mime = if ["image/png", "image/jpeg", "image/webp"].contains(&mime.as_str()) { mime } else { "image/png".to_string() };
+        let bytes = cs.encode(c, &mime, quality)?;
+        Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+    });
+    // Paths, gradients and patterns.
+    native!("pathOp", |cs, id: u32, op: String, a: Rest<f64>| cs.library.borrow_mut().path_op(id, &op, &a.0));
+    native!("newPath", |cs, svg: String| Ok(cs.library.borrow_mut().new_path(&svg)));
+    native!("copyPath", |cs, id: u32| Ok(cs.library.borrow_mut().copy_path(id)));
+    native!("addPath", |cs, id: u32, other: u32, m: Rest<f64>| Ok(cs.library.borrow_mut().add_path(id, other, &m.0)));
+    native!("free", |cs, id: u32| Ok(cs.library.borrow_mut().free(id)));
+    native!("gradient", |cs, kind: String, a: Rest<f64>| Ok(cs.library.borrow_mut().gradient(&kind, &a.0)));
+    native!("addColorStop", |cs, id: u32, offset: f64, color: String| cs.library.borrow_mut().add_color_stop(id, offset, &color));
+    native!("pattern", |cs, source: i32, repetition: String| {
+        let image = cs.source(source)?;
+        Ok(cs.library.borrow_mut().pattern(image, &repetition))
+    });
+    native!("patternTransform", |cs, id: u32, m: Rest<f64>| Ok(cs.library.borrow_mut().pattern_transform(id, &m.0)));
+    // Pictures: info.image (from the module's folder), loadImage (a path from where joEdit runs, a data: URL, or bytes).
+    let module_folder = folder.to_path_buf();
+    native!("image", |cs, file: String| cs.library.borrow_mut().load_image(&path_string(module_folder.join(&file))));
+    native!("imageFile", |cs, text: String| image_from_text(&mut cs.library.borrow_mut(), &text));
+    native!("imageBytes", |cs, buffer: ArrayBuffer<'js>| {
+        let image = skia_image(&picture_from_bytes(&bytes_of(&buffer))?)?;
+        Ok(cs.library.borrow_mut().add_image(image))
+    });
+    // Fonts.
+    native!("registerFont", |cs, bytes: ArrayBuffer<'js>, family: String| register_font(&bytes_of(&bytes), Some(&family)));
+    native!("hasFont", |cs, family: String| Ok(!font_collection().find_typefaces(&[family.as_str()], FontStyle::normal()).is_empty()));
+    // node:fs and node:path.
+    native!("readFile", |cs, file: String| Ok(Bytes(fs::read(&file).map_err(|e| anyhow!(sound::file_error(e, "open", &file)))?)));
+    native!("readText", |cs, file: String| fs::read_to_string(&file).map_err(|e| anyhow!(sound::file_error(e, "open", &file))));
+    native!("exists", |cs, file: String| Ok(Path::new(&file).exists()));
+    native!("readdir", |cs, folder: String| {
+        let entries = fs::read_dir(&folder).map_err(|e| anyhow!(sound::file_error(e, "scandir", &folder)))?;
+        let mut names: Vec<String> = entries.filter_map(std::result::Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        Ok(names)
+    });
+    native!("writeText", |cs, file: String, text: String| fs::write(&file, text).map_err(|e| anyhow!(sound::file_error(e, "open", &file))));
+    native!("writeBytes", |cs, file: String, bytes: ArrayBuffer<'js>| fs::write(&file, bytes_of(&bytes)).map_err(|e| anyhow!(sound::file_error(e, "open", &file))));
+    native!("mkdir", |cs, folder: String| fs::create_dir_all(&folder).map_err(|e| anyhow!(sound::file_error(e, "mkdir", &folder))));
+    native!("nodePath", |cs, action: String, parts: Vec<String>| sound::node_path(&action, &parts).map_err(|e| anyhow!(e)));
+    native!("log", |cs, text: String| {
+        eprintln!("{text}");
+        Ok(())
+    });
+    native.set("sep", std::path::MAIN_SEPARATOR_STR)?;
+    native.set("windows", cfg!(windows))?;
+    js.globals().set("__joedit", native)?;
+    Ok(())
+}
+
+// Draw modules can import, as in Node: their own files ("./bars.mjs", absolute paths, file: URLs),
+// "@napi-rs/canvas" (or "canvas": joEdit's own Skia canvas), and node:fs, node:fs/promises, node:path and node:url.
 struct ModuleFiles;
+
+const NODE_BUILTINS: &[&str] = &["fs", "fs/promises", "path", "url"];
+
+// A file: URL as a path: file:///a%20b/c.mjs → /a b/c.mjs (Windows: file:///C:/x.mjs → C:\x.mjs).
+fn url_path(url: &str) -> String {
+    let path = String::from_utf8_lossy(&percent_decode(url.trim_start_matches("file://"))).into_owned();
+    let path = path.split(['?', '#']).next().unwrap_or("").to_string();
+    if cfg!(windows) { path.trim_start_matches('/').replace('/', "\\") } else { path }
+}
 
 impl rquickjs::loader::Resolver for ModuleFiles {
     fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str, _attributes: Option<ImportAttributes<'js>>) -> rquickjs::Result<String> {
-        if !name.starts_with("./") && !name.starts_with("../") {
-            return Err(rquickjs::Error::new_resolving_message(base, name, "a draw module can import only its own files (\"./other.mjs\"): it runs in joEdit, not Node"));
+        if name == "@napi-rs/canvas" || name == "canvas" {
+            return Ok("canvas".to_string());
         }
-        let file = normalize(&Path::new(base).parent().unwrap_or(Path::new(".")).join(name));
+        let builtin = name.strip_prefix("node:").unwrap_or(name);
+        if NODE_BUILTINS.contains(&builtin) {
+            return Ok(format!("node:{builtin}"));
+        }
+        let file = if name.starts_with("file:") {
+            std::path::PathBuf::from(url_path(name))
+        } else if name.starts_with('.') || Path::new(name).is_absolute() {
+            Path::new(base).parent().unwrap_or(Path::new(".")).join(name)
+        } else {
+            let message = "a draw module can import its own files, @napi-rs/canvas and node:fs, node:path and node:url (other packages are not installed)";
+            return Err(rquickjs::Error::new_resolving_message(base, name, message));
+        };
+        let file = sound::tidy_path(&file);
         if !file.is_file() {
             return Err(rquickjs::Error::new_resolving_message(base, name, "file not found"));
         }
@@ -2353,8 +2855,19 @@ impl rquickjs::loader::Resolver for ModuleFiles {
 
 impl rquickjs::loader::Loader for ModuleFiles {
     fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _attributes: Option<ImportAttributes<'js>>) -> rquickjs::Result<rquickjs::Module<'js, Declared>> {
-        let source = fs::read(name).map_err(|_| rquickjs::Error::new_loading(name))?;
-        rquickjs::Module::declare(ctx.clone(), name, source)
+        if name == "canvas" || name.starts_with("node:") {
+            // A module that hands out the prelude's object: export default m; export const { createCanvas, ... } = m;
+            let names: Vec<String> = ctx.eval(format!("Object.keys(globalThis.__joeditModules[{name:?}])"))?;
+            let mut source = format!("const m = globalThis.__joeditModules[{name:?}];\nexport default m;\n");
+            if !names.is_empty() {
+                source.push_str(&format!("export const {{ {} }} = m;\n", names.join(", ")));
+            }
+            return rquickjs::Module::declare(ctx.clone(), name, source);
+        }
+        let source = fs::read_to_string(name).map_err(|_| rquickjs::Error::new_loading(name))?;
+        let module = rquickjs::Module::declare(ctx.clone(), name, source.trim_start_matches('\u{feff}'))?;
+        sound::set_import_meta(&module, name)?;
+        Ok(module)
     }
 }
 
@@ -2422,8 +2935,12 @@ pub fn canvas(script: &str, output: &str, options: &CanvasOptions) -> Result<Dra
     let folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
     let audio = options.audio.as_deref().map(|sound| sound_info(sound, options.fps)).transpose()?;
     let size = FrameSize { width: options.width, height: options.height, fps: options.fps, duration: options.duration, transparent: options.transparent, audio: options.audio.clone() };
-    let canvas = Rc::new(RefCell::new(frame_canvas(&size)?));
-    let (canvas_width, canvas_height) = (canvas.borrow().width(), canvas.borrow().height());
+    // The drawing's canvas is number 0; createCanvas adds more, sharing pictures, paths and gradients.
+    let library: Rc<RefCell<Library>> = Rc::default();
+    let main = Canvas2D::sharing(even(f64::from(size.width)), even(f64::from(size.height)), library.clone())?;
+    let (canvas_width, canvas_height) = (main.width(), main.height());
+    let canvases = Rc::new(RefCell::new(Canvases { list: vec![Some(main)], library }));
+    let module_name = path_string(sound::tidy_path(&file));
 
     // info: what the drawing knows (data and audio only when given, like JavaScript's undefined).
     let mut info = json!({ "width": options.width, "height": options.height, "fps": options.fps, "duration": options.duration, "brand": options.brand.clone().unwrap_or_else(default_brand) });
@@ -2438,10 +2955,11 @@ pub fn canvas(script: &str, output: &str, options: &CanvasOptions) -> Result<Dra
     runtime.set_loader(ModuleFiles, ModuleFiles);
     let context = rquickjs::Context::full(&runtime)?;
     context.with(|js| -> Result<Drawn> {
-        add_natives(&js, &canvas, &folder).map_err(|e| script_error(&js, e, "joEdit canvas", "", None))?;
+        add_natives(&js, &canvases, &folder).map_err(|e| script_error(&js, e, "joEdit canvas", "", None))?;
         js.eval::<(), _>(CANVAS_JS).map_err(|e| script_error(&js, e, "joEdit canvas", "", None))?;
         // Load the module (and what it imports), then find its drawing.
-        let module = rquickjs::Module::declare(js.clone(), path_string(&file), source.clone())
+        let module = rquickjs::Module::declare(js.clone(), module_name.as_str(), source.trim_start_matches('\u{feff}'))
+            .and_then(|module| sound::set_import_meta(&module, &module_name).map(|_| module))
             .and_then(|module| module.eval())
             .and_then(|(module, done)| done.finish::<()>().map(|_| module))
             .map_err(|e| script_error(&js, e, &name, &source, None))?;
@@ -2457,7 +2975,7 @@ pub fn canvas(script: &str, output: &str, options: &CanvasOptions) -> Result<Dra
         paint_frames(
             output,
             &size,
-            &canvas,
+            &|| RefMut::map(canvases.borrow_mut(), Canvases::main),
             &mut |t| {
                 let frame = js_round(t * options.fps);
                 let level = audio.as_ref().and_then(|a| a.levels.get(frame as usize).copied()).unwrap_or(0.0);

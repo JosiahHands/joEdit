@@ -1286,7 +1286,7 @@ fn render_scene(scene: &Scene, n: usize, duration: f64, ctx: &Ctx) -> Result<(St
     let layers = scene.layers.clone().unwrap_or_default();
     if !layers.is_empty() || scene.fx.is_some() {
         let drawn = ctx.temp_file(&format!("drawn-{n}.mkv"));
-        let clip = scene.video.as_ref().map(|_| ClipPlace { from: scene.from.unwrap_or(0.0), fit: scene.fit.clone() });
+        let clip = scene.video.as_ref().map(|_| ClipPlace { from: scene.from.unwrap_or(0.0), speed: scene.speed.unwrap_or(1.0), fit: scene.fit.clone() });
         frame_pass(&partial, &drawn, duration, ctx, &layers, fx_of(&scene.fx).as_ref(), clip.as_ref(), None, None)?;
         move_file(&drawn, &output)?;
     } else {
@@ -1297,9 +1297,10 @@ fn render_scene(scene: &Scene, n: usize, duration: f64, ctx: &Ctx) -> Result<(St
 
 // ---------- Layers and GPU effects ----------
 
-// Where a scene's clip starts and how it fits the frame, so tracked layers line up with it.
+// Where a scene's clip starts, how fast it plays and how it fits the frame, so tracked layers line up with it.
 struct ClipPlace {
     from: f64,
+    speed: f64, // the scene's speed: a second of the scene shows `speed` seconds of the clip
     fit: Option<String>,
 }
 
@@ -1423,7 +1424,7 @@ impl Drawer {
         let mut x = value_at(keys, "x", t, layer.x.unwrap_or(centre)) * big_w;
         let mut y = value_at(keys, "y", t, layer.y.unwrap_or(centre)) * big_h;
         if let Some(track) = &self.track {
-            let found = tracked_box(track, clip.map_or(0.0, |c| c.from) + scene_time, ctx, clip.and_then(|c| c.fit.as_deref()));
+            let found = tracked_box(track, clip.map_or(scene_time, |c| c.from + scene_time * c.speed), ctx, clip.and_then(|c| c.fit.as_deref()));
             x += found.x + found.width / 2.0;
             y += match layer.anchor.as_deref().unwrap_or("top") {
                 "top" => found.y - height / 2.0 - big_h * 0.02,
