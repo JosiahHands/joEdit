@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 description = "A media studio for AI agents: edit and create video, pictures, sound, music and 3D from the command line."
 publish = false
+build = "build.rs"
 
 [workspace]
 
@@ -17,8 +18,11 @@ name = "joedit"
 path = "lib.rs"
 
 [dependencies]
+anyhow = "1.0.105"
+ctrlc = { version = "3.5.3", features = ["termination"] }
 hex = "0.4.3"
 image = "0.25.10"
+indexmap = { version = "2.14.2", features = ["serde"] }
 libloading = "0.9.1"
 ndarray = "0.17.2"
 ort = "2.0.0-rc.15"
@@ -29,7 +33,16 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.3"
 skia-safe = { version = "0.158.0", features = ["textlayout"] }
+sysinfo = "0.39.6"
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tungstenite = "0.30.0"
 ureq = "3.5.2"
 web-audio-api = { version = "1.8.0", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# build.rs fetches the pinned FFmpeg 8 (ffmpeg + ffprobe) into libs/ffmpeg/.
+[build-dependencies]
+hex = "0.4.3"
+sha2 = "0.11.3"
+ureq = "3.5.2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
