@@ -1,0 +1,5 @@
+# The Rust version joEdit is built and checked with (CI and releases use the same one).
+[toolchain]
+channel = "1.97.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

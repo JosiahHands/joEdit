@@ -474,6 +474,7 @@ fn a_brand_can_bring_its_own_font_file() {
 
 #[test]
 fn a_missing_font_is_reported_not_silently_replaced() {
+    setup();
     assert!(has_font("Inter") && has_font("Bebas Neue") && !has_font("Comic Sansz Nowhere"));
     let result = ok_json(&["picture", "text", &file("in.png"), &file("font-warn.png"), "--text", "Hi", "--font", "Comic Sansz Nowhere"]);
     assert!(result["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("Comic Sansz Nowhere"))), "{result}");

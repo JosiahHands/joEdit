@@ -27,7 +27,10 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1 # the same as rust-toolchain.toml
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
