@@ -2850,8 +2850,14 @@ pub fn kill_tree(pid: u32) -> bool {
             if force { process.kill() } else { process.kill_with(sysinfo::Signal::Term).unwrap_or_else(|| process.kill()) };
         }
     };
-    // The deepest first, so a parent does not start something new in the meantime.
-    for p in doomed.iter().rev() {
+    // The deepest first, so a parent does not start something new in the meantime. Windows has no polite stop (every
+    // program is ended at once): there the program itself goes first, or it noted its ended ffmpeg as a failure
+    // before `jobs cancel` could note the job as cancelled. Ended, it starts nothing new either.
+    let mut order: Vec<&sysinfo::Pid> = doomed.iter().rev().collect();
+    if cfg!(windows) {
+        order.sort_by_key(|p| **p != root);
+    }
+    for p in order {
         signal(p, false);
     }
     // A background job leads its own process group: whatever it started that left the tree is still in it.
