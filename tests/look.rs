@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use joedit::areas::{picture, video};
+use joedit::areas::{look, picture, video};
 use joedit::core::shared::{TextStyle, draw_text, picture_canvas, save_canvas};
 use std::fs;
 use std::path::Path;
@@ -51,6 +51,90 @@ fn strip_makes_one_row_of_frames() {
     assert_eq!(result["times"], serde_json::json!([1, 1.25, 1.5, 1.75, 2]));
     let (width, height) = size(&file("strip.png"));
     assert!(width >= 500 && width > height * 3, "{width}x{height}");
+}
+
+#[test]
+fn sheet_and_strip_work_when_the_sound_outlasts_the_picture() {
+    setup();
+    // 2 s of picture and 4 s of sound (common after adding music or a voice-over).
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("long-sound.mp4"),
+    ]);
+    let result = ok_json(&["look", "sheet", &file("long-sound.mp4"), &file("long-sound-sheet.png"), "--count", "6", "--width", "120"]);
+    let times: Vec<f64> = result["times"].as_array().unwrap().iter().map(|t| t.as_f64().unwrap()).collect();
+    assert!(times.iter().all(|t| *t < 2.0), "frames past the picture's end: {times:?}");
+    let strip = ok_json(&["look", "strip", &file("long-sound.mp4"), &file("long-sound-strip.png"), "--start", "1", "--end", "4", "--count", "4", "--width", "100"]);
+    assert!(strip["times"][3].as_f64().unwrap() < 2.0, "{strip}");
+    // Many frames from a short clip: every one is found (a missing one would repeat the frame before it).
+    ok(&["look", "sheet", &file("silent.mp4"), &file("dense-sheet.png"), "--count", "70", "--width", "40"]);
+    ok(&["look", "colors", &file("long-sound.mp4")]);
+}
+
+#[test]
+fn colors_leave_out_see_through_pixels() {
+    setup();
+    // A red dot on a see-through picture: the colors are red only (not black for the empty part).
+    paint(&file("dot-colors.png"), 100, 100, |x, y| if in_circle(x, y, 50.0, 50.0, 20.0) { RED } else { CLEAR });
+    let result = ok_json(&["look", "colors", &file("dot-colors.png"), "--count", "3"]);
+    let colors = result["colors"].as_array().unwrap();
+    assert_eq!(colors.len(), 1, "{colors:?}");
+    assert_eq!(colors[0]["hex"], "#FF0000");
+    assert_eq!(cli(&["look", "colors", &file("dot-colors.png"), "--count", "0"]).code, 1);
+}
+
+#[test]
+fn same_picture_ignores_noise_but_not_a_changed_word() {
+    let (width, height) = (320u32, 180u32);
+    let frame = |digit_on: bool, noise: u8| -> Vec<u8> {
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                // A dark frame with a white "digit" (a 10x14 block) that a changed frame does not have.
+                let lit = digit_on && (150..160).contains(&x) && (80..94).contains(&y);
+                let v = if lit { 255 } else { 40 + ((x * 7 + y * 13) % 3) as u8 * noise };
+                pixels.extend([v, v, v, 255]);
+            }
+        }
+        pixels
+    };
+    assert!(look::same_picture(&frame(true, 0), &frame(true, 2), width, height), "noise counted as a change");
+    assert!(!look::same_picture(&frame(true, 0), &frame(false, 0), width, height), "a changed digit was missed");
+}
+
+#[test]
+fn read_reads_a_still_video_once_and_keeps_its_text_for_every_check() {
+    if !has_model("read") {
+        return skip("read model not installed");
+    }
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x223344:s=1280x720", "-frames:v", "1", &file("slide.png")]);
+    write_text(&file("slide.png"), &file("slide.png"), "QUARTERLY RESULTS", 120.0, 280.0, 90.0);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-loop", "1", "-t", "6", "-i", &file("slide.png"), "-r", "25", "-pix_fmt", "yuv420p", &file("slide.mp4")]);
+    let started = std::time::Instant::now();
+    let result = ok_json(&["look", "read", &file("slide.mp4")]);
+    let seconds = started.elapsed().as_secs_f64();
+    assert_eq!(result["checked"], 6);
+    assert_eq!(result["texts"][0]["text"], "QUARTERLY RESULTS", "{result}");
+    assert_eq!((result["texts"][0]["start"].as_f64(), result["texts"][0]["end"].as_f64()), (Some(0.0), Some(6.0)), "{result}");
+    eprintln!("read 6 checks of a still slide in {seconds:.1} s");
+}
+
+#[test]
+fn find_in_a_folder_skips_a_broken_file() {
+    if !has_model("vision") {
+        return skip("vision model not installed");
+    }
+    let folder = file("find-folder");
+    fs::create_dir_all(&folder).unwrap();
+    paint(&format!("{folder}/ball.png"), 160, 120, |x, y| if in_circle(x, y, 80.0, 60.0, 40.0) { RED } else { WHITE });
+    paint(&format!("{folder}/sky.png"), 160, 120, |_, _| [59, 130, 246, 255]);
+    fs::write(format!("{folder}/broken.mp4"), b"12345").unwrap();
+    fs::write(format!("{folder}/broken.png"), b"12345").unwrap();
+    let result = ok_json(&["look", "find", &folder, "--query", "a red ball", "--top", "1"]);
+    assert_eq!(result["searched"], 2, "{result}");
+    assert!(result["matches"][0]["file"].as_str().unwrap().ends_with("ball.png"), "{result}");
+    let skipped: Vec<&str> = result["skipped"].as_array().unwrap().iter().map(|s| s["file"].as_str().unwrap()).collect();
+    assert_eq!(skipped, vec!["broken.mp4", "broken.png"]);
 }
 
 #[test]
@@ -220,6 +304,15 @@ fn index_without_the_listening_parts_logs_a_folder_and_reuses_unchanged_files() 
     assert_eq!(log["clip.mp4"]["kind"], "video");
     assert!((log["clip.mp4"]["duration"].as_f64().unwrap() - 2.0).abs() < 0.1 && log["clip.mp4"]["lufs"].as_f64().unwrap() < 0.0);
     assert_eq!(log["clip.mp4"]["parts"], parts);
+    // Pictures and videos log things and faces in the same shape: [{label, most, ...}] and {most, ...}.
+    for name in ["card.png", "clip.mp4"] {
+        if has_model("objects") {
+            assert!(log[name]["things"].is_array(), "{name}: {}", log[name]["things"]);
+        }
+        if has_model("faces") {
+            assert!(log[name]["faces"]["most"].is_u64(), "{name}: {}", log[name]["faces"]);
+        }
+    }
     let again = ok_json(&["look", "index", &folder, "--only", parts]);
     assert_eq!([&again["looked"], &again["reused"]], [0, 2]);
     let cuts_file = format!("{folder}/cuts.json");

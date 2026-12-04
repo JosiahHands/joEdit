@@ -64,9 +64,9 @@ def load():
 
 def make(models, args, progress):
     seed = args.seed if args.seed >= 0 else random.randint(0, 2**31 - 1)
-    # The model works in blocks of 16 pixels.
-    width = max(256, round(args.width / 16) * 16)
-    height = max(256, round(args.height / 16) * 16)
+    # The model works in blocks of 16 pixels: the next size up that fits (joEdit crops it to the exact size asked for).
+    width = max(256, -(-args.width // 16) * 16)
+    height = max(256, -(-args.height // 16) * 16)
     if models["engine"] == "mflux":
         from mflux.models.z_image.cli.z_image_turbo_generate import ZImageTurboCommand
 

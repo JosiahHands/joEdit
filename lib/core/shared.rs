@@ -1070,6 +1070,7 @@ pub fn save_picture(picture: &RgbaImage, output: &str, quality: u32) -> Result<(
         }
         "tif" | "tiff" => picture.save_with_format(output, image::ImageFormat::Tiff)?,
         "gif" => picture.save_with_format(output, image::ImageFormat::Gif)?,
+        "webp" => write_webp(picture, output, quality)?,
         _ => with_temp_dir(|folder| {
             let png = file_in(folder, "picture.png");
             picture.save_with_format(&png, image::ImageFormat::Png)?;
@@ -1086,6 +1087,20 @@ pub fn save_picture(picture: &RgbaImage, output: &str, quality: u32) -> Result<(
         })?,
     }
     Ok(())
+}
+
+/// Save a picture as a lossy .webp with libwebp (the encoder and settings of `cwebp -q 90`, with its SIMD code,
+/// about 20x faster than the bundled ffmpeg's). quality: 1..100 (0 = 90). See-through pictures keep their alpha.
+pub fn write_webp(picture: &RgbaImage, output: &str, quality: u32) -> Result<()> {
+    let (width, height) = picture.dimensions();
+    let quality = if quality == 0 { 90 } else { quality.min(100) } as f32;
+    let encoded = if picture.pixels().any(|p| p.0[3] < 255) {
+        webp::Encoder::from_rgba(picture.as_raw(), width, height).encode(quality)
+    } else {
+        let rgb: Vec<u8> = picture.as_raw().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        webp::Encoder::from_rgb(&rgb, width, height).encode(quality)
+    };
+    fs::write(output, &*encoded).with_context(|| format!("Could not write {output}."))
 }
 
 // ---------- Drawing (Skia) ----------

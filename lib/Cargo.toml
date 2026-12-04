@@ -50,6 +50,8 @@ tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-
 tungstenite = "0.30.0"
 ureq = "3.5.2"
 web-audio-api = { version = "1.8.0", default-features = false }
+# .webp pictures: libwebp, built from source with its SIMD code (far faster than the bundled ffmpeg's).
+webp = { version = "0.3.1", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # build.rs fetches the pinned FFmpeg 8 (ffmpeg + ffprobe) into libs/ffmpeg/.

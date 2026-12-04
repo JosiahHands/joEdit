@@ -472,3 +472,155 @@ fn errors_missing_file_and_help() {
     assert_eq!(cli(&["sound", "mix", &file("sound.mp3"), &file("x-mix.mp3")]).code, 1);
     assert_eq!(cli(&["sound", "help"]).code, 0);
 }
+
+// ---------- v3 audit fixes ----------
+
+// Quiet tone (-30 dBFS) with one loud low bang near 0 dBFS: the bang sets the measured loudness.
+static PEAKY: LazyLock<String> = LazyLock::new(|| {
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi",
+        "-i", "aevalsrc='0.06*sin(2*PI*700*t)*(0.6+0.4*sin(2*PI*3*t))+0.95*sin(2*PI*60*t)*between(t,4,4.15)':s=48000:d=10",
+        &file("peaky.wav"),
+    ]);
+    file("peaky.wav")
+});
+
+// Integrated loudness and true peak, measured by joEdit.
+fn lufs_and_peak(path: &str) -> (f64, f64) {
+    let result = ok_json(&["listen", "loudness", path]);
+    (result["lufs"].as_f64().unwrap(), result["peak"].as_f64().unwrap())
+}
+
+#[test]
+fn normalize_reaches_the_target_even_with_a_loud_bang_and_reports_what_it_made() {
+    let result = ok_json(&["sound", "normalize", &PEAKY, &file("peaky-norm.wav")]);
+    let (lufs, peak) = lufs_and_peak(&file("peaky-norm.wav"));
+    assert!((lufs + 14.0).abs() <= 1.0, "made {lufs} LUFS: {result}");
+    assert!(peak <= -1.5, "peak {peak}");
+    assert_eq!(result["reached"], true, "{result}");
+    assert!((result["after"].as_f64().unwrap() - lufs).abs() < 0.2, "{result}");
+    assert!(result["before"].as_f64().unwrap() < -16.0, "{result}");
+}
+
+#[test]
+fn normalize_takes_a_target_and_keeps_peaks_under_it_after_aac() {
+    ok(&["sound", "normalize", &PEAKY, &file("peaky-16.m4a"), "--lufs", "-16", "--peak", "-1"]);
+    let (lufs, peak) = lufs_and_peak(&file("peaky-16.m4a"));
+    assert!((lufs + 16.0).abs() <= 1.0, "{lufs}");
+    assert!(peak <= -1.0, "peak after AAC {peak}");
+    assert_eq!(cli(&["sound", "normalize", &PEAKY, &file("x.wav"), "--lufs", "-60"]).code, 1);
+}
+
+#[test]
+fn volume_never_clips_and_says_the_peak() {
+    let result = ok_json(&["sound", "volume", &PEAKY, &file("peaky-loud.wav"), "--factor", "10"]);
+    let made = peak(&file("peaky-loud.wav"));
+    assert!(made <= -0.2, "clipped: peak {made}");
+    assert!((result["peak"].as_f64().unwrap() - made).abs() < 0.2, "{result}");
+}
+
+#[test]
+fn sound_edits_on_a_video_copy_the_picture_and_webm_works() {
+    setup();
+    let picture_md5 = |path: &str| {
+        let output = Command::new(FFMPEG.as_str()).args(["-loglevel", "error", "-i", path, "-map", "0:v", "-c", "copy", "-f", "md5", "-"]).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    for (command, extra) in [("volume", vec!["--factor", "0.5"]), ("normalize", vec![]), ("fade", vec!["--in", "1"]), ("eq", vec!["--bass", "3"])] {
+        let output = file(&format!("video-{command}.mp4"));
+        let input = file("in.mp4");
+        let mut args = vec!["sound", command, input.as_str(), output.as_str()];
+        args.extend(extra);
+        ok(&args);
+        assert_eq!(picture_md5(&output), picture_md5(&file("in.mp4")), "{command} re-encoded the picture");
+    }
+    // .webm needs VP9 and Opus: they are made, not copied into a container that cannot hold H.264/AAC.
+    ok(&["sound", "denoise", &file("in.mp4"), &file("video-denoise.webm")]);
+    let streams = probe(&file("video-denoise.webm")).unwrap().streams;
+    let codecs: Vec<&str> = streams.iter().map(|s| s.codec_name.as_str()).collect();
+    assert_eq!(codecs, ["vp9", "opus"]);
+}
+
+#[test]
+fn denoise_follows_the_amount_and_removes_hum() {
+    // A tone with pauses, white hiss and 60 Hz hum all the way through.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*600*t)*lt(mod(t,2),1)':s=48000:d=6",
+        "-f", "lavfi", "-i", "anoisesrc=d=6:c=white:a=0.01:r=48000", "-f", "lavfi", "-i", "sine=f=60:d=6:sample_rate=48000",
+        "-filter_complex", "[2]volume=0.2[h];[0][1][h]amix=inputs=3:normalize=0", &file("noisy-voice.wav"),
+    ]);
+    let pause_hiss = |path: &str| level(path, 1.2, 0.6, "highpass=f=2000");
+    let hum = |path: &str| level(path, 0.0, 6.0, "bandpass=f=60:width_type=q:w=8");
+    let gentle = ok_json(&["sound", "denoise", &file("noisy-voice.wav"), &file("denoised-5.wav"), "--amount", "5"]);
+    ok(&["sound", "denoise", &file("noisy-voice.wav"), &file("denoised-30.wav"), "--amount", "30"]);
+    let (before, light, strong) = (pause_hiss(&file("noisy-voice.wav")), pause_hiss(&file("denoised-5.wav")), pause_hiss(&file("denoised-30.wav")));
+    assert!(before - strong > 15.0 && light - strong > 8.0, "hiss {before} -> {light} (5) / {strong} (30)");
+    assert_eq!(gentle["hum"], 60, "{gentle}");
+    assert!(hum(&file("noisy-voice.wav")) - hum(&file("denoised-30.wav")) > 8.0, "hum not removed");
+    // The tone keeps its level.
+    assert!((level(&file("noisy-voice.wav"), 0.2, 0.6, "bandpass=f=600") - level(&file("denoised-30.wav"), 0.2, 0.6, "bandpass=f=600")).abs() < 2.0);
+    assert_eq!(cli(&["sound", "denoise", &file("noisy-voice.wav"), &file("x.wav"), "--amount", "99"]).code, 1);
+}
+
+#[test]
+fn duck_hears_a_quiet_voice_too() {
+    let (music, _) = &*DUCK_FILES;
+    // The voice at about -50 dBFS (a lavalier with low gain): still heard as speech, so the music still dips.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=1000:duration=2", "-af", "volume=-30dB,adelay=2000|2000,apad=whole_dur=6", &file("quiet-voice.wav")]);
+    let result = ok_json(&["sound", "duck", music, &file("quiet-voice.wav"), &file("ducked-quiet.wav")]);
+    let speech = result["speech"].as_array().unwrap();
+    assert_eq!(speech.len(), 1, "{result}");
+    near(speech[0][0].as_f64().unwrap(), 2.0, 0.1);
+    let music_at = |from: f64| level(&file("ducked-quiet.wav"), from, 1.0, "lowpass=f=400");
+    assert!(music_at(0.5) - music_at(2.5) > 8.0, "the music did not dip");
+}
+
+#[test]
+fn timeline_checks_its_clips_and_starts_a_negative_at_inside_the_file() {
+    let (music, _) = &*DUCK_FILES;
+    let write = |name: &str, clips: serde_json::Value| {
+        fs::write(file(name), clips.to_string()).unwrap();
+        file(name)
+    };
+    // "at": -2 plays the music from 2 s into the file, from the start of the mix (it used to crash).
+    let early = write("early.json", serde_json::json!([{ "file": music, "role": "music", "at": -2 }]));
+    ok(&["sound", "timeline", &early, &file("early.wav")]);
+    near(duration(&file("early.wav")), 4.0, 0.05);
+    for (n, (clips, says)) in [
+        (serde_json::json!([{ "file": music, "duck": true }]), "unknown field"),
+        (serde_json::json!([{ "file": music, "role": "Music" }]), "lowercase"),
+        (serde_json::json!([{ "file": music, "from": 3, "to": 1 }]), "must be after"),
+        (serde_json::json!([{ "file": music, "pan": 5 }]), "pan"),
+        (serde_json::json!([{ "file": music, "volume": -1 }]), "volume"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = cli(&["sound", "timeline", &write(&format!("bad{n}.json"), clips), &file("x.wav")]);
+        assert_eq!(run.code, 1);
+        assert!(run.stderr.contains(says), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn trim_and_tone_refuse_impossible_requests() {
+    let short = cli(&["sound", "trim", &TONE, &file("x.wav"), "--start", "5", "--end", "6"]);
+    assert!(short.code == 1 && short.stderr.contains("after the end"), "{}", short.stderr);
+    assert_eq!(cli(&["sound", "trim", &TONE, &file("x.wav"), "--start", "-1", "--end", "1"]).code, 1);
+    ok(&["sound", "trim", &TONE, &file("tone-part.wav"), "--start", "0.5", "--end", "1.5"]);
+    near(duration(&file("tone-part.wav")), 1.0, 0.02);
+    assert_eq!(cli(&["sound", "tone", &file("x.wav"), "--frequency", "30000"]).code, 1);
+}
+
+#[test]
+fn design_stops_a_script_that_never_ends() {
+    fs::write(file("forever.js"), "export default ({ ctx }) => { while (true) {} };\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_joedit"))
+        .args(["sound", "design", &file("forever.js"), &file("x.wav")])
+        .env("JOEDIT_HOME", lib())
+        .env("JOEDIT_DESIGN_SECONDS", "2")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("endless loop"), "{}", String::from_utf8_lossy(&output.stderr));
+}

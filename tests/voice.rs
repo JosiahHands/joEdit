@@ -179,3 +179,93 @@ fn a_movie_voice_over_is_spoken_mixed_and_captioned() {
     assert!(region_diff(&file("vo-start.png"), &file("vo.png"), "320x60+0+110") > 0.03, "no captions at 1.5s");
     assert!(loudness(&file("vo.mp4"), 0.0) > -40.0);
 }
+
+#[test]
+fn speak_refuses_unknown_engines_and_speeds_out_of_range() {
+    let refused = |args: &[&str], words: &str| {
+        let run = cli(args);
+        assert_eq!(run.code, 1, "{args:?} should fail");
+        assert!(run.stderr.contains(words), "{args:?}: {}", run.stderr);
+    };
+    refused(&["voice", "speak", &file("x.wav"), "--text", "hi", "--engine", "nope"], "Unknown engine");
+    refused(&["voice", "speak", &file("x.wav"), "--text", "hi", "--speed", "0"], "--speed");
+    refused(&["voice", "speak", &file("x.wav"), "--text", "hi", "--speed", "10"], "--speed");
+    refused(&["voice", "speak", &file("x.wav"), "--text", "🎉🎉🎉"], "nothing to say");
+    let consent = "Test voice made by the developer for a test";
+    refused(&["voice", "clone", &file("x.wav"), "--sample", &SAMPLE, "--text", "Hi.", "--consent", consent, "--emotion", "5"], "--emotion");
+    // A sample that is too short is refused before any work, and so is a file with no sound for stems.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=0.5", &file("blip.wav")]);
+    refused(&["voice", "clone", &file("x.wav"), "--sample", &file("blip.wav"), "--text", "Hi.", "--consent", consent], "seconds");
+    setup();
+    refused(&["voice", "stems", &file("silent.mp4"), &file("no-stems")], "no sound");
+}
+
+#[test]
+fn script_words_line_up_with_the_words_heard() {
+    use joedit::areas::listen::Word;
+    let heard = |words: &[(&str, f64, f64)]| -> Vec<Word> { words.iter().map(|&(word, start, end)| Word { word: word.into(), start, end, speaker: None }).collect() };
+    // "joEdit" was heard as two words, and "3.0.0" as five: the script's words get their times.
+    let script = ["This", "is", "joEdit,", "version", "3.0.0."];
+    let said = heard(&[
+        ("This", 0.0, 0.2), ("is", 0.2, 0.4), ("Joe", 0.4, 0.6), ("Edit,", 0.6, 0.9), ("version", 1.0, 1.4),
+        ("three", 1.5, 1.7), ("point", 1.7, 1.9), ("oh", 1.9, 2.0), ("point", 2.0, 2.2), ("oh.", 2.2, 2.4),
+    ]);
+    let times = joedit::areas::voice::line_up(&script, &said);
+    assert_eq!(times, vec![(0.0, 0.2), (0.2, 0.4), (0.4, 0.9), (1.0, 1.4), (1.5, 2.4)]);
+    // A word that was not heard at all shares the gap it was said in.
+    let times = joedit::areas::voice::line_up(&["one", "two", "three"], &heard(&[("one", 0.0, 0.3), ("three", 1.0, 1.3)]));
+    assert_eq!(times[1], (0.3, 1.0));
+}
+
+#[test]
+fn speak_says_every_word_of_a_long_sentence_and_no_emoji() {
+    if !has_model("kokoro") || !has_whisper() {
+        return skip("kokoro or whisper model not installed");
+    }
+    // 160 words with no full stop: too many sounds to say at once, so it is split at a comma or a space.
+    let colors = ["red", "green", "blue", "gold", "white"];
+    let words: Vec<String> = (0..20).map(|n| format!("the {} lantern glowed over the quiet harbor", colors[n % 5])).collect();
+    let text = format!("{} and finally the tired sailors walked home", words.join(" "));
+    ok(&["voice", "speak", &file("long.wav"), "--text", &text]);
+    ok(&["listen", "transcribe", &file("long.wav"), &file("long.json"), "--model", "base"]);
+    let heard: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file("long.json")).unwrap()).unwrap();
+    let heard = heard["text"].as_str().unwrap().to_lowercase();
+    assert!(heard.contains("walked home") && heard.matches("harbor").count() >= 18, "{heard}");
+    // Emoji are left out (not read as "party popper"), with a warning.
+    let result = ok_json(&["voice", "speak", &file("emoji.wav"), "--text", "Hello 🎉 world 😀"]);
+    assert!(result["warnings"][0].as_str().unwrap().contains("Emoji"), "{result}");
+    let said = ok_json(&["listen", "transcribe", &file("emoji.wav"), &file("emoji.json"), "--model", "base"])["text"].as_str().unwrap().to_lowercase();
+    assert!(!said.contains("party") && !said.contains("grin"), "{said}");
+    // Text mostly in a script the Kokoro voices cannot read is refused with what to use instead.
+    let japanese = cli(&["voice", "speak", &file("x.wav"), "--text", "これは日本語の文章です"]);
+    assert!(japanese.code == 1 && japanese.stderr.contains("Japanese") && japanese.stderr.contains("say"), "{}", japanese.stderr);
+}
+
+#[test]
+fn speak_words_keep_the_scripts_spelling() {
+    if !has_model("kokoro") || !has_whisper() {
+        return skip("kokoro or whisper model not installed");
+    }
+    let script = "This is joEdit speaking, version 3.0.0, made for agents.";
+    let result = ok_json(&["voice", "speak", &file("brand.wav"), "--text", script, "--words", &file("brand.json")]);
+    assert_eq!(result["words"], 9);
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file("brand.json")).unwrap()).unwrap();
+    let words: Vec<&str> = saved["words"].as_array().unwrap().iter().map(|w| w["word"].as_str().unwrap()).collect();
+    assert_eq!(words, script.split_whitespace().collect::<Vec<_>>());
+    let starts: Vec<f64> = saved["words"].as_array().unwrap().iter().map(|w| w["start"].as_f64().unwrap()).collect();
+    assert!(starts.windows(2).all(|p| p[0] <= p[1]), "{starts:?}");
+    // A subtitle file works too.
+    ok(&["voice", "speak", &file("brand2.wav"), "--text", script, "--words", &file("brand.srt")]);
+    assert!(std::fs::read_to_string(file("brand.srt")).unwrap().contains("joEdit"));
+}
+
+#[test]
+fn speak_with_say_writes_word_times_too() {
+    if !has_program("say") || !has_whisper() {
+        return skip("say is macOS only (and needs the whisper model)");
+    }
+    let result = ok_json(&["voice", "speak", &file("say-words.wav"), "--text", SENTENCE, "--engine", "say", "--words", &file("say-words.json")]);
+    assert_eq!(result["words"], 9);
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file("say-words.json")).unwrap()).unwrap();
+    assert_eq!(saved["words"][8]["word"], "dog.");
+}
