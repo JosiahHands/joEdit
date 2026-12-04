@@ -88,31 +88,79 @@ fn language(voice: &str) -> &'static str {
 
 // The version of the espeak-ng crate (lib/Cargo.toml): its data folder is named after it.
 const ESPEAK_VERSION: &str = "0.3.0";
-const ESPEAK_FILES: &[&str] = &["phontab", "phondata", "phonindex", "intonations", "en_dict", "es_dict", "fr_dict", "it_dict", "pt_dict"];
+// The list of every data file and its size, written into the data folder once all of them are there.
+const ESPEAK_LIST: &str = "joedit-files.txt";
 
-// espeak-ng reads its data from files, so the data built into joEdit is written to a folder once
-// (in the system's temporary folder; written again if anything in it went missing).
+// espeak-ng reads its data from files (the sounds, the dictionaries and the language files such as lang/roa/pt-BR),
+// so the data built into joEdit is written to a folder in the system's temporary folder. The folder is used when every
+// file on its list is there with its size; otherwise (the system cleaned some old files away, or a write was cut short)
+// the missing or wrong files are written again. Each file is put in place in one step (written aside, then renamed),
+// so another joEdit reading the folder at the same time, or repairing it too, never sees half a file.
 fn espeak_data() -> Result<std::path::PathBuf> {
     let folder = std::env::temp_dir().join(format!("joedit-espeak-ng-data-{ESPEAK_VERSION}"));
-    let complete = |folder: &std::path::Path| ESPEAK_FILES.iter().all(|name| folder.join(name).exists());
-    if complete(&folder) {
+    if espeak_data_complete(&folder) {
         return Ok(folder);
     }
     let fresh = make_temp_dir("joedit-espeak-")?;
-    for language in ["en", "es", "fr", "it", "pt"] {
-        espeak_ng::install_bundled_language(&fresh, language)?;
-    }
-    // Put it in place in one step, so another joEdit running at the same time never sees half of it.
-    if !complete(&folder) {
-        remove_folder(&folder);
-    }
-    if std::fs::rename(&fresh, &folder).is_err() {
-        remove_folder(&fresh); // another joEdit put it there first
-    }
-    if !complete(&folder) {
+    let repaired = espeak_data_repair(&fresh, &folder);
+    remove_folder(&fresh);
+    repaired?;
+    if !espeak_data_complete(&folder) {
         bail!("Could not write the espeak-ng data to {}.", folder.display());
     }
     Ok(folder)
+}
+
+// Every file on the folder's list is there with its size.
+fn espeak_data_complete(folder: &std::path::Path) -> bool {
+    let Ok(list) = std::fs::read_to_string(folder.join(ESPEAK_LIST)) else { return false };
+    let mut files = 0;
+    for line in list.lines() {
+        let Some((size, name)) = line.split_once('\t') else { return false };
+        if std::fs::metadata(folder.join(name)).map(|m| m.len().to_string()).ok().as_deref() != Some(size) {
+            return false;
+        }
+        files += 1;
+    }
+    files > 0
+}
+
+// Write all the data into `fresh`, then move each file that is missing or wrong in `folder` there, and the list last.
+fn espeak_data_repair(fresh: &std::path::Path, folder: &std::path::Path) -> Result<()> {
+    espeak_ng::install_bundled_languages(fresh, &["en", "es", "fr", "it", "pt"])?;
+    let mut list = String::new();
+    let mut pending = vec![fresh.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            // The name inside the folder, with / on every system.
+            let parts: Vec<String> = path.strip_prefix(fresh)?.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            let name = parts.join("/");
+            let size = std::fs::metadata(&path)?.len();
+            list.push_str(&format!("{size}\t{name}\n"));
+            let target = folder.join(&name);
+            let in_place = |target: &std::path::Path| std::fs::metadata(target).is_ok_and(|m| m.is_file() && m.len() == size);
+            if in_place(&target) {
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // A failed rename is fine when another joEdit has just put the same file there.
+            if std::fs::rename(&path, &target).is_err() && !in_place(&target) {
+                bail!("Could not write the espeak-ng data file {}.", target.display());
+            }
+        }
+    }
+    let list_file = fresh.join(ESPEAK_LIST);
+    std::fs::write(&list_file, list)?;
+    // If this fails, another joEdit is putting the same list there (espeak_data checks the folder after).
+    std::fs::rename(&list_file, folder.join(ESPEAK_LIST)).ok();
+    Ok(())
 }
 
 // The sounds (IPA phonemes) of some text in a language (an espeak-ng voice: en-us, en, es, fr-fr, it, pt-br).

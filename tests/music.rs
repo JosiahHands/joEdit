@@ -325,6 +325,155 @@ fn sounds_a_score_can_play_with_musescore_general_or_any_soundfont_file() {
     assert!((a - b).abs() < 0.1, "{a} vs {b}");
 }
 
+// ---------- Small SoundFonts made by the tests ----------
+
+// One sample of a test SoundFont: its bytes in the sample data, whether they are Ogg Vorbis, how many 16-bit numbers
+// a PCM sample has, its loop (from the sample's start, or none) and the keys it plays.
+struct TestSample {
+    data: Vec<u8>,
+    vorbis: bool,
+    frames: u32,
+    looped: Option<(u32, u32)>,
+    keys: (u8, u8),
+}
+
+// A RIFF chunk: id, size, data (padded to an even size).
+fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = id.to_vec();
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(data);
+    if data.len() % 2 == 1 {
+        out.push(0);
+    }
+    out
+}
+
+fn list(kind: &[u8; 4], chunks: &[Vec<u8>]) -> Vec<u8> {
+    let mut data = kind.to_vec();
+    data.extend(chunks.concat());
+    chunk(b"LIST", &data)
+}
+
+// A 20-byte SoundFont name.
+fn name20(name: &str) -> Vec<u8> {
+    let mut out = name.as_bytes().to_vec();
+    out.resize(20, 0);
+    out
+}
+
+// A SoundFont (.sf2, or .sf3 when a sample is Vorbis) with one preset (piano, program 0) whose one instrument plays
+// each sample on its keys. Like MuseScore's .sf3 files, a Vorbis sample's start and end count bytes and its loop counts
+// from its start; a PCM sample counts 16-bit numbers from the data's start, its loop too.
+fn test_soundfont(samples: &[TestSample]) -> Vec<u8> {
+    let sf3 = samples.iter().any(|s| s.vorbis);
+    let (mut smpl, mut shdr, mut igen, mut ibag) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let u16s = |values: &[u16]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    for (n, sample) in samples.iter().enumerate() {
+        let at = smpl.len() as u32;
+        smpl.extend(&sample.data);
+        if !sample.vorbis {
+            smpl.extend([0u8; 92]); // 46 silent samples after each PCM sample, as the format asks
+        }
+        let (start, end, loop_from) = if sample.vorbis { (at, at + sample.data.len() as u32, 0) } else { (at / 2, at / 2 + sample.frames, at / 2) };
+        let (loop_start, loop_end) = sample.looped.map_or((loop_from, loop_from), |(a, b)| (loop_from + a, loop_from + b));
+        shdr.extend(name20(&format!("sample{n}")));
+        for value in [start, end, loop_start, loop_end, 22050] {
+            shdr.extend(value.to_le_bytes());
+        }
+        shdr.extend([69u8, 0]); // A4, no correction
+        shdr.extend(u16s(&[0, if sample.vorbis { 0x11 } else { 1 }])); // no link; mono (and compressed)
+        ibag.extend(u16s(&[(igen.len() / 4) as u16, 0]));
+        igen.extend(u16s(&[43, u16::from(sample.keys.0) | u16::from(sample.keys.1) << 8])); // key range
+        if sample.looped.is_some() {
+            igen.extend(u16s(&[54, 1])); // loop while held
+        }
+        igen.extend(u16s(&[53, n as u16])); // the sample
+    }
+    shdr.extend(name20("EOS"));
+    shdr.extend([0u8; 26]);
+    ibag.extend(u16s(&[(igen.len() / 4) as u16, 0]));
+    igen.extend([0u8; 4]);
+    let mut phdr = name20("Piano");
+    phdr.extend(u16s(&[0, 0, 0]));
+    phdr.extend([0u8; 12]);
+    phdr.extend(name20("EOP"));
+    phdr.extend(u16s(&[0, 0, 1]));
+    phdr.extend([0u8; 12]);
+    let mut inst = name20("Tone");
+    inst.extend(u16s(&[0]));
+    inst.extend(name20("EOI"));
+    inst.extend(u16s(&[samples.len() as u16]));
+    let info = list(b"INFO", &[chunk(b"ifil", &u16s(&[if sf3 { 3 } else { 2 }, 1])), chunk(b"isng", b"EMU8000\0"), chunk(b"INAM", b"Test\0\0")]);
+    let pdta = list(
+        b"pdta",
+        &[
+            chunk(b"phdr", &phdr),
+            chunk(b"pbag", &u16s(&[0, 0, 1, 0])),
+            chunk(b"pmod", &[0u8; 10]),
+            chunk(b"pgen", &u16s(&[41, 0, 0, 0])), // the instrument
+            chunk(b"inst", &inst),
+            chunk(b"ibag", &ibag),
+            chunk(b"imod", &[0u8; 10]),
+            chunk(b"igen", &igen),
+            chunk(b"shdr", &shdr),
+        ],
+    );
+    let mut body = b"sfbk".to_vec();
+    body.extend(info);
+    body.extend(list(b"sdta", &[chunk(b"smpl", &smpl)]));
+    body.extend(pdta);
+    chunk(b"RIFF", &body)
+}
+
+// A 441 Hz sine as 16-bit PCM at 22050 per second (exactly 50 numbers a wave, so any 50-long loop is seamless).
+fn sine_pcm(frames: u32) -> Vec<u8> {
+    (0..frames).map(|i| ((f64::from(i) * 441.0 * std::f64::consts::TAU / 22050.0).sin() * 12000.0).round() as i16).flat_map(i16::to_le_bytes).collect()
+}
+
+// The average loudness (dB) of a stretch of a sound file.
+fn loudness_between(path: &str, from: f64, to: f64, name: &str) -> f64 {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-ss", &from.to_string(), "-t", &(to - from).to_string(), "-i", path, &file(name)]);
+    loudness(&file(name), 0.0)
+}
+
+#[test]
+fn an_sf3_with_both_pcm_and_vorbis_samples_plays_both() {
+    // Low keys play a PCM sample, high keys a Vorbis one (some .sf3 files keep a few samples uncompressed).
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=441:sample_rate=22050:duration=1", "-ac", "1", "-c:a", "libvorbis", &file("tone.ogg")]);
+    let ogg = fs::read(file("tone.ogg")).unwrap();
+    let samples = [
+        TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 63) },
+        TestSample { data: ogg, vorbis: true, frames: 0, looped: None, keys: (64, 127) },
+    ];
+    fs::create_dir_all(&*DIR).unwrap();
+    fs::write(file("mixed.sf3"), test_soundfont(&samples)).unwrap();
+    let tune = json!({ "tempo": 120, "feel": "exact", "sounds": file("mixed.sf3"), "tracks": [{ "instrument": "piano", "notes": [["C3", 0, 1], ["C6", 4, 1]] }] });
+    write_json("mixed.json", &tune);
+    ok(&["music", "compose", &file("mixed.json"), &file("mixed.wav")]);
+    let low = loudness_between(&file("mixed.wav"), 0.05, 0.45, "mixed-low.wav");
+    let high = loudness_between(&file("mixed.wav"), 2.05, 2.45, "mixed-high.wav");
+    assert!(low > -40.0 && high > -40.0, "PCM {low} dB, Vorbis {high} dB");
+}
+
+#[test]
+fn many_notes_at_once_never_cut_a_sounding_note() {
+    // One note held from the start; then 300 more at once (rustysynth alone stops the oldest note after 256).
+    fs::create_dir_all(&*DIR).unwrap();
+    let samples = [TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 127) }];
+    fs::write(file("tone.sf2"), test_soundfont(&samples)).unwrap();
+    let mut tracks = vec![json!({ "instrument": "piano", "notes": [[60, 0, 12]] })];
+    for track in 0..4 {
+        let notes: Vec<Value> = (0..75).map(|k| json!([20 + k, 4, 2, 10 + track])).collect();
+        tracks.push(json!({ "instrument": "piano", "notes": notes }));
+    }
+    write_json("dense.json", &json!({ "tempo": 120, "feel": "exact", "sounds": file("tone.sf2"), "tracks": tracks }));
+    ok(&["music", "compose", &file("dense.json"), &file("dense.wav")]);
+    // After the 300 notes end (beat 6 = 3 s), the first note still sounds until beat 12 (6 s).
+    let before = loudness_between(&file("dense.wav"), 0.5, 1.5, "dense-before.wav");
+    let after = loudness_between(&file("dense.wav"), 4.0, 5.5, "dense-after.wav");
+    assert!(after > before - 6.0, "the held note: {before} dB before the crowd, {after} dB after");
+}
+
 #[test]
 fn unknown_sounds_are_explained() {
     write_json("sounds-nope.json", &json!({ "tempo": 120, "tracks": [{ "instrument": "piano", "melody": "C5 E5 G5 C6" }], "sounds": "nope" }));
