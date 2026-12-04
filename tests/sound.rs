@@ -328,6 +328,117 @@ export default async ({ ctx, duration }) => {
     assert!(cli(&["sound", "design", &file("no-default.js"), &file("x-nodefault.wav")]).stderr.contains("must export a function"));
 }
 
+// Render a design script written to the test folder; returns what joEdit printed.
+fn design(name: &str, script: &str, seconds: &str) -> Run {
+    fs::write(file(&format!("{name}.js")), script).unwrap();
+    cli(&["sound", "design", &file(&format!("{name}.js")), &file(&format!("{name}.wav")), "--duration", seconds])
+}
+
+// Mean level of the left (c0) or right (c1) channel of a design's sound.
+fn side(name: &str, channel: &str) -> f64 {
+    level(&file(&format!("{name}.wav")), 0.0, 60.0, &format!("pan=mono|c0={channel}"))
+}
+
+#[test]
+fn design_disconnect_removes_only_the_named_output_or_connection() {
+    // Stereo noise split into left and right and merged back. Unplugging output 0 keeps the right side.
+    let split = |unplug: &str| {
+        format!(
+            "export default ({{ ctx, noise }}) => {{
+  const source = ctx.createBufferSource(); source.buffer = noise(1);
+  const splitter = ctx.createChannelSplitter(2); const merger = ctx.createChannelMerger(2);
+  source.connect(splitter); splitter.connect(merger, 0, 0); splitter.connect(merger, 1, 1); merger.connect(ctx.destination);
+  {unplug}
+  source.start(0);
+}};"
+        )
+    };
+    assert_eq!(design("unplug-output", &split("splitter.disconnect(0);"), "1").code, 0);
+    assert!(side("unplug-output", "c0") < -80.0 && side("unplug-output", "c1") > -40.0, "left {} right {}", side("unplug-output", "c0"), side("unplug-output", "c1"));
+    // disconnect(node, output, input): only right → right goes; left stays.
+    assert_eq!(design("unplug-one", &split("splitter.disconnect(merger, 1, 1);"), "1").code, 0);
+    assert!(side("unplug-one", "c0") > -40.0 && side("unplug-one", "c1") < -80.0, "left {} right {}", side("unplug-one", "c0"), side("unplug-one", "c1"));
+    // Unplugging something that is not connected is an error, as in Node.
+    assert_eq!(design("unplug-none", &split("splitter.disconnect(ctx.destination);"), "1").code, 1);
+}
+
+#[test]
+fn design_buffers_are_live_and_a_source_takes_one_buffer() {
+    // Silenced after it was given to the source and started: the render hears silence.
+    let silenced = "export default ({ ctx, noise }) => {
+  const b = noise(1); const source = ctx.createBufferSource(); source.buffer = b; source.connect(ctx.destination); source.start(0);
+  b.getChannelData(0).fill(0); b.getChannelData(1).fill(0);
+};";
+    assert!(design("silenced", silenced, "1").stderr.contains("made silence"));
+    // Filled after it was given and started: the render hears it.
+    let filled = "export default ({ ctx }) => {
+  const b = ctx.createBuffer(2, ctx.sampleRate, ctx.sampleRate); const source = ctx.createBufferSource(); source.buffer = b;
+  source.connect(ctx.destination); source.start(0);
+  for (let c = 0; c < 2; c++) { const d = b.getChannelData(c); for (let i = 0; i < d.length; i++) d[i] = Math.sin(i / 20); }
+};";
+    assert_eq!(design("filled", filled, "1").code, 0);
+    assert!(level(&file("filled.wav"), 0.0, 1.0, "anull") > -20.0);
+    // A second buffer for the same source is refused.
+    let twice = "export default ({ ctx, noise }) => { const s = ctx.createBufferSource(); s.buffer = noise(1); s.buffer = null; s.buffer = noise(1); };";
+    let run = design("buffer-twice", twice, "1");
+    assert!(run.stderr.contains("InvalidStateError - cannot assign buffer twice"), "{}", run.stderr);
+}
+
+#[test]
+fn design_has_3d_panning_a_listener_and_analysers() {
+    let script = "export default ({ ctx, noise }) => {
+  const source = ctx.createBufferSource(); source.buffer = noise(1);
+  const panner = ctx.createPanner(); panner.panningModel = 'equalpower'; panner.distanceModel = 'linear'; panner.maxDistance = 100;
+  panner.positionX.value = -5; panner.setPosition(-5, 0, -1);
+  ctx.listener.setPosition(0, 0, 0); ctx.listener.forwardZ.value = -1;
+  const hrtf = new PannerNode(ctx, { panningModel: 'HRTF', positionX: 3 });
+  const analyser = ctx.createAnalyser(); analyser.fftSize = 512;
+  if (analyser.frequencyBinCount !== 256 || panner.maxDistance !== 100 || hrtf.panningModel !== 'HRTF') throw new Error('settings not kept');
+  const bins = new Float32Array(analyser.frequencyBinCount); analyser.getFloatFrequencyData(bins);
+  const wave = new Uint8Array(analyser.fftSize); analyser.getByteTimeDomainData(wave);
+  if (wave[0] !== 128) throw new Error('an analyser sees silence before rendering, got ' + wave[0]);
+  source.connect(panner).connect(analyser).connect(ctx.destination);
+  source.start(0);
+  if (typeof ctx.createScriptProcessor !== 'function') throw new Error('missing');
+};";
+    let run = design("panned", script, "1");
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(side("panned", "c0") - side("panned", "c1") > 10.0, "left {} right {}", side("panned", "c0"), side("panned", "c1"));
+    let processor = design("processor", "export default ({ ctx }) => { ctx.createScriptProcessor(256, 1, 1); };", "1");
+    assert!(processor.stderr.contains("createScriptProcessor is not available"), "{}", processor.stderr);
+}
+
+#[test]
+fn design_loads_samples_with_node_fs_path_url_and_decode_audio_data() {
+    // A 0.5 s mono sample at 44.1 kHz next to the script, played from 0.25 s.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=0.5:sample_rate=44100", "-ac", "1", &file("kick.wav")]);
+    let script = "import { readFileSync, existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'url';
+export default async ({ ctx }) => {
+  const file = path.join(import.meta.dirname, 'kick.wav');
+  if (!existsSync(file)) throw new Error('no ' + file);
+  if (fileURLToPath(new URL('./kick.wav', import.meta.url)) !== file) throw new Error('URL gave ' + fileURLToPath(new URL('./kick.wav', import.meta.url)));
+  if (path.basename(file, '.wav') !== 'kick' || path.extname(file) !== '.wav' || path.dirname(file) !== import.meta.dirname) throw new Error('path');
+  const data = readFileSync(file);
+  const sample = await ctx.decodeAudioData(data.buffer);
+  if (sample.numberOfChannels !== 1 || sample.sampleRate !== ctx.sampleRate || Math.abs(sample.duration - 0.5) > 0.01) {
+    throw new Error(`decoded ${sample.numberOfChannels} channels at ${sample.sampleRate}, ${sample.duration} s`);
+  }
+  let failed = false;
+  await ctx.decodeAudioData(new Uint8Array([1, 2, 3]).buffer).catch(() => { failed = true; });
+  if (!failed) throw new Error('garbage decoded');
+  const source = ctx.createBufferSource(); source.buffer = sample; source.connect(ctx.destination); source.start(0.25);
+};";
+    let run = design("sampler", script, "1");
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(level(&file("sampler.wav"), 0.0, 0.2, "anull") < -80.0, "sound before the sample starts");
+    assert!(level(&file("sampler.wav"), 0.3, 0.4, "anull") > -20.0, "the sample did not play");
+    // A missing file is Node's error.
+    let missing = design("missing", "import fs from 'fs';\nexport default () => { fs.readFileSync('no-such.wav'); };", "1");
+    assert!(missing.stderr.contains("ENOENT: no such file or directory, open 'no-such.wav'"), "{}", missing.stderr);
+}
+
 #[test]
 fn denoise_removes_hiss_and_keeps_the_tone() {
     ok(&["sound", "denoise", &HISS, &file("no-hiss.wav")]);
