@@ -740,7 +740,7 @@ pub fn effects_graph(chosen: &Effects, from: &str, to: &str) -> Result<String> {
         add(format!("unsharp=5:5:{}", sharpen * 2.0));
     }
     if let Some(vignette) = given(chosen.vignette) {
-        add(format!("vignette=angle={}", 0.2 + vignette * 0.8));
+        add(format!("vignette=angle={}", vignette.clamp(0.0, 1.0))); // 0 = none, 1 = the strongest (1 radian)
     }
     if let Some(grain) = given(chosen.grain) {
         add(format!("noise=alls={}:allf=t+u", js_round(grain * 40.0)));
