@@ -341,6 +341,7 @@ impl Messages {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("joedit-messages-{}-{n}-{}.log", std::process::id(), random_id(4)));
         let file = fs::File::create(&path)?;
+        MESSAGE_FILES.lock().unwrap_or_else(|e| e.into_inner()).push(path.clone());
         Ok((Messages { path }, Stdio::from(file)))
     }
 
@@ -353,8 +354,12 @@ impl Messages {
 impl Drop for Messages {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        MESSAGE_FILES.lock().unwrap_or_else(|e| e.into_inner()).retain(|kept| *kept != self.path);
     }
 }
+
+// Messages files not deleted yet: deleted on Ctrl+C or `jobs cancel` too (see stop_now).
+static MESSAGE_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn program_path(program: &str) -> String {
     match program {
@@ -476,12 +481,10 @@ pub fn is_hdr_file(path: &str) -> bool {
 }
 
 // Put HDR_TO_SDR in front of the picture of every HDR input of an ffmpeg command (see bt709). Inputs read with a
-// format of their own (-f lavfi, concat lists, raw pipes) are joEdit's own and never HDR. A command that converts
-// colors itself (zscale, tonemap) is left alone.
+// format of their own (-f lavfi, concat lists, raw pipes) are joEdit's own and never HDR. An input whose picture the
+// command converts itself (its filters start with zscale or tonemap) is left alone, each input on its own: an
+// overlay of two HDR clips that converts only the first still gets the second converted.
 fn tone_map_hdr(args: &mut Vec<String>) {
-    if args.iter().any(|a| a.contains("tonemap") || a.contains("zscale")) {
-        return;
-    }
     let mut inputs: Vec<(usize, bool)> = Vec::new(); // (input number, HDR?) for each -i
     let mut number = 0;
     for at in 0..args.len() {
@@ -497,7 +500,12 @@ fn tone_map_hdr(args: &mut Vec<String>) {
     }
     let graph_at = args.iter().position(|a| a == "-filter_complex" || a == "-lavfi").map(|at| at + 1);
     if let Some(at) = graph_at.filter(|at| *at < args.len()) {
-        args[at] = tone_map_graph(&args[at], &hdr);
+        let unconverted: Vec<usize> = hdr.into_iter().filter(|n| !converts_input(&args[at], *n)).collect();
+        args[at] = tone_map_graph(&args[at], &unconverted);
+        return;
+    }
+    let converts = |a: &String| a.contains("tonemap") || a.contains("zscale");
+    if args.windows(2).any(|pair| (pair[0] == "-vf" || pair[0] == "-filter:v") && converts(&pair[1])) {
         return;
     }
     // A plain picture: tone-map it if the picture comes from an HDR input (-map N:v, or else the first input).
@@ -553,6 +561,18 @@ pub fn tone_map_graph(graph: &str, hdr_inputs: &[usize]) -> String {
         return graph;
     }
     format!("{};{graph}", front.join(";"))
+}
+
+// True if a filter graph converts input n's colors itself: the filters right after its picture ([n:v], [n:v:0] or [n])
+// include zscale or tonemap before the chain ends.
+fn converts_input(graph: &str, n: usize) -> bool {
+    [format!("[{n}:v]"), format!("[{n}:v:0]"), format!("[{n}]")].iter().any(|label| {
+        graph.match_indices(label.as_str()).any(|(at, _)| {
+            let chain = &graph[at + label.len()..];
+            let chain = &chain[..chain.find([';', '[']).unwrap_or(chain.len())];
+            chain.contains("zscale") || chain.contains("tonemap")
+        })
+    })
 }
 
 // True if the filter after a run of [labels] is a sound filter (atrim, amix, volume ...).
@@ -629,13 +649,30 @@ pub fn read_json_as<T: DeserializeOwned>(path: &str) -> Result<T> {
     serde_json::from_value(read_json(path)?).map_err(|error| anyhow!("{path}: {error}"))
 }
 
-/// Write a JSON file in one step (a reader never sees half of it).
+/// Write a JSON file in one step (a reader never sees half of it). Every write has a temporary file of its own, so
+/// threads and programs writing the same file at once never mix their text.
 pub fn write_json_file(path: impl AsRef<Path>, data: &impl Serialize) -> Result<()> {
     let path = path.as_ref();
-    let temporary = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
-    fs::write(&temporary, json_text(data))?;
-    fs::rename(&temporary, path)?;
-    Ok(())
+    let temporary = PathBuf::from(format!("{}.{}-{}.tmp", path.display(), std::process::id(), random_id(8)));
+    if let Err(error) = fs::write(&temporary, json_text(data)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(anyhow!("Could not write {}: {error}", path.display()));
+    }
+    // Windows refuses to replace a file another program is reading at that moment: try again for a second.
+    let mut tries = 0;
+    loop {
+        match fs::rename(&temporary, path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && tries < 50 => {
+                tries += 1;
+                sleep_ms(20);
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(anyhow!("Could not write {}: {error}", path.display()));
+            }
+        }
+    }
 }
 
 fn read_json_quietly(path: impl AsRef<Path>) -> Option<Value> {
@@ -1212,15 +1249,10 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
         "-f", "rawvideo", "-pix_fmt", "rgba", "-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"
     ];
     let mut rest = Vec::new();
-    if let Some(audio) = &options.audio {
+    if let Some(audio) = options.audio.as_ref().filter(|_| takes_audio(output)) {
         // Only the first sound track (iPhones add a second, spatial one that other tools can't play).
         rest.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
-        // Working copies (.mkv) keep the sound uncompressed, so it is only compressed once, in the finished file.
-        if output.ends_with(".mkv") {
-            rest.extend(strings!["-c:a", "pcm_s16le"]);
-        } else {
-            rest.extend(strings!["-c:a", "aac", "-b:a", "192k"]);
-        }
+        rest.extend(audio_encoder(output));
         rest.push("-shortest".to_string());
     }
     rest.extend(video_encoder(output, options.transparent, options.draft));
@@ -1338,6 +1370,22 @@ impl Drop for VideoWriter {
     }
 }
 
+/// True if an output file can hold sound next to its picture: video files can; .gif and still pictures cannot (an
+/// ffmpeg command that maps sound into them fails), so leave the sound out for those (no -map of it, or -an).
+pub fn takes_audio(output: &str) -> bool {
+    has_extension(output, VIDEO_FILES)
+}
+
+/// The sound encoder for a video file: Opus for .webm (the only kind WebM takes besides Vorbis), uncompressed for
+/// working copies (.mkv: the sound is compressed once, in the finished file), AAC for .mp4/.mov and the rest.
+pub fn audio_encoder(output: &str) -> Vec<String> {
+    match extension(output).as_str() {
+        "webm" => strings!["-c:a", "libopus", "-b:a", "160k"],
+        "mkv" => strings!["-c:a", "pcm_s16le"],
+        _ => strings!["-c:a", "aac", "-b:a", "192k"],
+    }
+}
+
 /// Encoder settings for an output file. Transparent .mov is ProRes 4444, transparent .webm is VP9 with alpha;
 /// .gif makes its own palette; everything else is H.264 (draft: fast and small; else high quality).
 /// .mkv is a working copy for more editing (movie render's scenes): near-lossless and about 6x faster to write.
@@ -1401,6 +1449,13 @@ pub fn is_svg(bytes: &[u8]) -> bool {
 /// Draw an SVG at its own size (resvg). folder: where relative pictures inside it are. joEdit's fonts are
 /// available to its text, with the system's.
 pub fn svg_picture(bytes: &[u8], folder: Option<&Path>) -> Result<RgbaImage> {
+    svg_picture_sized(bytes, folder, None)
+}
+
+/// Draw an SVG at a size of its own choosing, `Some((width, height))` in pixels: a vector stays sharp however big it
+/// is drawn (scaling the picture of its own size up blurs it). The drawing is stretched to fill that size, so pass
+/// a size with the SVG's own shape to keep it (`svg_size` gives it). None = its own size.
+pub fn svg_picture_sized(bytes: &[u8], folder: Option<&Path>, size: Option<(u32, u32)>) -> Result<RgbaImage> {
     use resvg::{tiny_skia, usvg};
     static FONTS_FOR_SVG: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
         let mut fonts = usvg::fontdb::Database::new();
@@ -1411,15 +1466,24 @@ pub fn svg_picture(bytes: &[u8], folder: Option<&Path>) -> Result<RgbaImage> {
     });
     let options = usvg::Options { resources_dir: folder.map(Path::to_path_buf), font_family: "Inter".into(), fontdb: FONTS_FOR_SVG.clone(), ..Default::default() };
     let tree = usvg::Tree::from_data(bytes, &options).map_err(|error| anyhow!("Could not read the SVG: {error}"))?;
-    let size = tree.size().to_int_size();
-    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).context("The SVG has no size.")?;
-    resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
+    let own = tree.size();
+    let (width, height) = size.unwrap_or((own.to_int_size().width(), own.to_int_size().height()));
+    let mut pixmap = tiny_skia::Pixmap::new(width, height).context("The SVG has no size.")?;
+    let scale = tiny_skia::Transform::from_scale(width as f32 / own.width(), height as f32 / own.height());
+    resvg::render(&tree, scale, &mut pixmap.as_mut());
     // tiny-skia keeps premultiplied colors; pictures here are not premultiplied.
     let pixels = pixmap.pixels().iter().flat_map(|p| {
         let c = p.demultiply();
         [c.red(), c.green(), c.blue(), c.alpha()]
     });
-    RgbaImage::from_raw(size.width(), size.height(), pixels.collect()).context("Could not read the SVG's pixels.")
+    RgbaImage::from_raw(width, height, pixels.collect()).context("Could not read the SVG's pixels.")
+}
+
+/// An SVG's own size in pixels (rounded), without drawing it.
+pub fn svg_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).map_err(|error| anyhow!("Could not read the SVG: {error}"))?;
+    let size = tree.size().to_int_size();
+    Ok((size.width(), size.height()))
 }
 
 /// A picture from a file's bytes (PNG, JPEG, WebP, GIF, SVG ...), like `open_picture` for data in memory.
@@ -2150,8 +2214,11 @@ pub fn closest(word: &str, names: &[&str]) -> Option<String> {
 
 // ---------- The CLI ----------
 
-const MADE_FILES: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "gif", "avi", "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp"];
-const STILL_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp"];
+const MADE_FILES: &[&str] = &[
+    "mp4", "mov", "m4v", "mkv", "webm", "gif", "avi", "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff", "png", "jpg", "jpeg", "webp", "avif", "tif",
+    "tiff", "bmp",
+];
+const STILL_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp"];
 
 /// Facts about a media file that was just made, so the result shows what came out without another command:
 /// { duration, width, height, hasAudio, size: "12 KB" }.
@@ -2238,11 +2305,9 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
             };
             bail!("Unknown flag --{flag}.{guess}{all}");
         }
-        // Formats joEdit can read but not write: say so now, not after the work is done.
-        if let Some(output) = &output
-            && has_extension(output, READ_ONLY_FORMATS)
-        {
-            bail!("joEdit cannot write .{} files. Write .jpg, .png, .webp or .avif pictures, .mp4, .mov or .webm video.", extension(output));
+        // An output format joEdit cannot write: say so now, not after the work is done.
+        if let Some(output) = &output {
+            check_output_format(output, &command.usage)?;
         }
         if background {
             // The same command line again (area included, e.g. "music song ..."), without the job's --background.
@@ -2255,43 +2320,50 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
             println!("{}", json_text(&answer));
             return Ok(());
         }
-        if let Some(output) = &output {
-            if let Some(folder) = std::path::absolute(output)?.parent() {
-                fs::create_dir_all(folder)?;
-            }
-            // A media file is written under a temporary name next to it and only gets its real name when the command
-            // worked: a failed command never leaves a broken file, and an in-place edit (the output is one of the
-            // inputs, by any name or hard link) never reads a half-written input.
+        // Where the output really goes: a symbolic link is followed, so the edit lands in the file it points at and
+        // the link stays a link.
+        let target = output.as_deref().map(link_target);
+        if let (Some(output), Some(target)) = (&output, &target) {
+            let folder = std::path::absolute(target)?.parent().map(Path::to_path_buf).unwrap_or_default();
+            fs::create_dir_all(&folder).with_context(|| format!("Could not make the folder {}", path_string(&folder)))?;
+            // A single output file is written under a temporary name next to it and only gets its real name when the
+            // command worked: a failed command never leaves a broken file and keeps the old one, and an in-place edit
+            // (the output is one of the inputs, by any name or link) never reads a half-written input.
             let inputs = &args.positional[..args.positional.len() - 1];
             let in_place = inputs.iter().any(|input| same_file(input, output));
-            if in_place || writes_media_file(output) {
-                let path = temporary_sibling(output);
+            if in_place || writes_one_file(output) {
+                let path = temporary_sibling(target);
+                // A folder joEdit may not write in fails now, naming the folder (not after the work).
+                fs::File::create(&path).with_context(|| format!("Cannot write in the folder {}", path_string(&folder)))?;
+                let _ = fs::remove_file(&path);
                 if let Some(last) = args.positional.last_mut() {
                     *last = path.clone();
                 }
-                *TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+                *TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), output.clone()));
                 remember_temporary(Path::new(&path));
                 temporary = Some(path);
             }
         }
         let mut result = run_command(command, &args)?;
-        if let (Some(temporary), Some(output)) = (&temporary, &output) {
+        if let (Some(temporary), Some(output), Some(target)) = (&temporary, &output, &target) {
             if Path::new(temporary).exists() {
-                fs::rename(temporary, output)?;
+                fs::rename(temporary, target).with_context(|| format!("Could not write {output}"))?;
             }
-            // Files named after the output (e.g. "voice.wav.consent.txt") get the real name too.
+            // Files named after the output get the real name too: "voice.wav.consent.txt", "voice.words.json".
             let (folder, name) = (Path::new(temporary).parent().unwrap_or(Path::new("")), Path::new(temporary).file_name().unwrap_or_default().to_string_lossy());
             let shown = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+            let stem = without_extension(&name);
             for entry in fs::read_dir(shown).into_iter().flatten().flatten() {
                 let other = entry.file_name().to_string_lossy().into_owned();
-                if let Some(rest) = other.strip_prefix(name.as_ref()).filter(|rest| !rest.is_empty()) {
-                    fs::rename(entry.path(), format!("{output}{rest}"))?;
+                if let Some(rest) = other.strip_prefix(stem).filter(|rest| rest.starts_with(['.', '-'])) {
+                    fs::rename(entry.path(), format!("{}{rest}", without_extension(target)))?;
                 }
             }
             *TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
             // The answer speaks of the real file, never of its temporary name.
             for (_, value) in result.iter_mut() {
                 rename_in(value, temporary, output);
+                rename_in(value, without_extension(temporary), without_extension(output));
             }
         }
         let made = output.as_deref().and_then(describe_made);
@@ -2317,10 +2389,15 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
     match attempt() {
         Ok(()) => 0,
         Err(error) => {
-            if let Some(temporary) = &temporary {
+            let mut message = format!("{error:#}");
+            if let (Some(temporary), Some(output)) = (&temporary, &output) {
                 let _ = fs::remove_file(temporary);
+                *TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                // The error speaks of the real file too.
+                let mut text = Value::String(message);
+                rename_in(&mut text, temporary, output);
+                message = text.as_str().unwrap_or_default().to_string();
             }
-            let message = format!("{error:#}");
             finish_job(Answer::from_iter([("state".to_string(), json!("failed")), ("error".to_string(), json!(message))]));
             eprintln!("Error: {message}");
             eprintln!("Usage: {}", command.usage);
@@ -2355,9 +2432,64 @@ fn split_background(given: &[String], usage: &str) -> (bool, Vec<String>) {
 // Picture and document formats joEdit (and its ffmpeg) can open but not make.
 const READ_ONLY_FORMATS: &[&str] = &["heic", "heif", "jxl", "psd", "svg", "svgz", "pdf", "dng", "cr2", "cr3", "nef", "arw", "raw"];
 
-// Media files a command writes go to a temporary name first (sequences like frame-%04d.png do not).
-fn writes_media_file(output: &str) -> bool {
-    has_extension(output, MADE_FILES) && !output.contains('%') && !Path::new(output).is_dir()
+/// Every format a joEdit command can write, by extension: pictures, video, sound, and the data files some commands
+/// make (transcripts, subtitles, scores, looks).
+pub const WRITABLE_FORMATS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp", "gif", "mp4", "m4v", "mov", "mkv", "webm", "avi", "mp3", "wav", "m4a", "aac", "flac",
+    "ogg", "opus", "aif", "aiff", "json", "srt", "vtt", "txt", "mid", "midi", "cube",
+];
+
+// Refuse an output whose extension joEdit cannot write (or that has none: the extension picks the format), before
+// any work. Commands whose output is a folder (<output-folder>) are left alone.
+fn check_output_format(output: &str, usage: &str) -> Result<()> {
+    let placeholder = usage.rfind("<output").map(|at| &usage[at..]).and_then(|rest| rest.split('>').next()).unwrap_or("");
+    if placeholder.contains("folder") {
+        return Ok(());
+    }
+    let ext = extension(output);
+    if ext.is_empty() {
+        bail!("The output \"{output}\" has no extension, and the extension picks the format. Give one, e.g. .mp4, .png or .wav.");
+    }
+    if !WRITABLE_FORMATS.contains(&ext.as_str()) {
+        let readable = if has_extension(output, READ_ONLY_FORMATS) { " (it can read them)" } else { "" };
+        bail!("joEdit cannot write .{ext} files{readable}. Write .jpg, .png, .webp or .avif pictures, .mp4, .mov, .webm or .gif video, .wav, .mp3 or .m4a sound.");
+    }
+    Ok(())
+}
+
+// A single output file is written under a temporary name first (folders, and sequences like frame-%04d.png, are not).
+fn writes_one_file(output: &str) -> bool {
+    !extension(output).is_empty() && !output.contains('%') && !Path::new(output).is_dir()
+}
+
+// The file a path names: a symbolic link is followed to the file it points at (even one not made yet).
+fn link_target(path: &str) -> String {
+    let mut at = PathBuf::from(path);
+    for _ in 0..40 {
+        let is_link = fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink());
+        let Some(next) = is_link.then(|| fs::read_link(&at).ok()).flatten() else { break };
+        at = if next.is_absolute() { next } else { at.parent().unwrap_or(Path::new("")).join(next) };
+    }
+    path_string(at)
+}
+
+// A path without its file's extension: "out/clip.mp4" → "out/clip" (a name with no extension stays as it is).
+fn without_extension(path: &str) -> &str {
+    let name_at = path.rfind(['/', '\\']).map_or(0, |at| at + 1);
+    match path[name_at..].rfind('.') {
+        Some(dot) if dot > 0 => &path[..name_at + dot],
+        _ => path,
+    }
+}
+
+/// The real name of the output a command is making. A command's output file is written under a temporary name and
+/// gets its real name when the command worked (see run_cli): text that names the output (a consent record, a contact
+/// sheet's title, metadata) should use `final_output(output)`. Any other path comes back as it is.
+pub fn final_output(path: &str) -> String {
+    match &*TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((temporary, real)) if temporary == path => real.clone(),
+        _ => path.to_string(),
+    }
 }
 
 // A new name next to a file, with the same extension (so programs still know its format): "clip.mp4" →
@@ -2413,10 +2545,31 @@ fn run_command(command: &Command, args: &Args) -> Result<Answer> {
 // Each job is a file in .jobs/<id>.json: { id, command, state: running | done | failed | cancelled, started,
 // finished, progress, result (the command's JSON answer), error, pid }. `jobs list | wait | cancel` read it.
 
-pub static JOBS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join(".jobs"));
+/// The jobs folder: .jobs in joEdit's folder, or $JOEDIT_JOBS (the tests keep their jobs apart this way).
+pub static JOBS: LazyLock<PathBuf> = LazyLock::new(|| match std::env::var_os("JOEDIT_JOBS").filter(|jobs| !jobs.is_empty()) {
+    Some(jobs) => PathBuf::from(jobs),
+    None => LIB.join(".jobs"),
+});
 
 fn job_file(id: &str) -> PathBuf {
     JOBS.join(format!("{id}.json"))
+}
+
+// One change to a job's file at a time: the job's own threads (parallel scenes all note temporary folders) take
+// turns through JOB_RECORD, and programs (the job, `jobs cancel`) through the system's lock on <id>.lock, which the
+// system lets go of even when a program is stopped by force. `change` edits the job and says whether to save it.
+static JOB_RECORD: Mutex<()> = Mutex::new(());
+
+fn change_job(id: &str, change: impl FnOnce(&mut Map<String, Value>) -> bool) -> Result<()> {
+    let _one_thread = JOB_RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(JOBS.join(format!("{id}.lock")))?;
+    let _ = lock.lock(); // a folder whose system cannot lock files still works, one program at a time
+    let Some(Value::Object(mut job)) = read_json_quietly(job_file(id)) else { return Ok(()) };
+    if change(&mut job) {
+        write_json_file(job_file(id), &job)?;
+    }
+    Ok(())
+    // `lock` is let go here
 }
 
 // Start a command (its joedit arguments) as a background job.
@@ -2457,33 +2610,58 @@ pub fn spawn_detached(command: &mut Process) -> std::io::Result<u32> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        // Windows gives a new program every handle marked inheritable, and this program's own stdin, stdout and stderr
+        // are when whoever started it gave it pipes (an agent reading the answer). A job or pack worker holding them
+        // kept that reader waiting until the job ended. Unmarked, they stay this program's: programs started with
+        // inherited stdio get copies made for them, so nothing else changes.
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+            if !handle.is_null() {
+                // SAFETY: a plain call on this program's own standard handles; a failure only leaves the mark.
+                unsafe { SetHandleInformation(handle as _, HANDLE_FLAG_INHERIT, 0) };
+            }
+        }
     }
     let child = spawn_safely(command)?;
     Ok(child.id())
 }
 
-// The job this program is (when it was started with --background): merge `change` into its file.
-fn update_job(change: Answer, remove: &[&str]) {
+// The job this program is (when it was started with --background), while it is running: change its file.
+fn update_running_job(change: impl FnOnce(&mut Map<String, Value>)) {
     let Ok(id) = std::env::var("JOEDIT_JOB") else { return };
-    if let Some(Value::Object(mut job)) = read_json_quietly(job_file(&id))
-        && job.get("state") == Some(&json!("running"))
-    {
+    let changed = change_job(&id, |job| {
+        if job.get("state") != Some(&json!("running")) {
+            return false; // cancelled meanwhile
+        }
+        change(job);
+        true
+    });
+    if let Err(error) = changed {
+        eprintln!("Warning: could not update the job's file: {error:#}");
+    }
+}
+
+// Merge `change` into this job's file and drop the `remove` fields.
+fn update_job(change: Answer, remove: &[&str]) {
+    update_running_job(|job| {
         job.extend(change);
         for key in remove {
             job.shift_remove(*key);
         }
-        let _ = write_json_file(job_file(&id), &job);
-    }
+    });
 }
 
 // A background job notes its temporary files and folders in its job file, so `jobs cancel` can delete them even
 // when the job had to be stopped by force.
 fn remember_temporary(path: &Path) {
-    let Ok(id) = std::env::var("JOEDIT_JOB") else { return };
-    let mut known: Vec<Value> = read_json_quietly(job_file(&id)).and_then(|job| job["temporary"].as_array().cloned()).unwrap_or_default();
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    known.push(json!(path_string(absolute)));
-    update_job(Answer::from_iter([("temporary".to_string(), Value::Array(known))]), &[]);
+    update_running_job(|job| {
+        let known = job.entry("temporary").or_insert_with(|| json!([]));
+        if let Value::Array(known) = known {
+            known.push(json!(path_string(absolute)));
+        }
+    });
 }
 
 fn finish_job(mut change: Answer) {
@@ -2583,25 +2761,38 @@ pub fn cancel_job(id: &str) -> Result<Value> {
     }
     // The job and everything it started (ffmpeg, Blender ...), but not the shared pack workers.
     kill_tree(pid as u32);
-    // What it was making in temporary places (a forced stop cannot clean up after itself).
-    for path in job["temporary"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        if Path::new(path).is_dir() {
-            remove_folder(Path::new(path));
-        } else {
-            let _ = fs::remove_file(path);
+    // Then its file, in one turn (see change_job): the job is stopped, so the temporary places it lists are final.
+    let mut cancelled = job;
+    change_job(id, |record| {
+        // What it was making in temporary places (a forced stop cannot clean up after itself).
+        for path in record.get("temporary").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if Path::new(path).is_dir() {
+                remove_folder(Path::new(path));
+            } else {
+                remove_file_patiently(Path::new(path));
+            }
         }
-    }
-    let mut cancelled = read_json_quietly(job_file(id)).filter(Value::is_object).unwrap_or(job);
-    if cancelled["state"] != "running" {
-        return Ok(cancelled); // it finished in the meantime
-    }
-    cancelled["state"] = json!("cancelled");
-    cancelled["finished"] = json!(iso_now());
-    if let Some(map) = cancelled.as_object_mut() {
-        map.shift_remove("progress");
-    }
-    write_json_file(job_file(id), &cancelled)?;
+        let running = record.get("state") == Some(&json!("running")); // else it finished in the meantime
+        if running {
+            record.insert("state".into(), json!("cancelled"));
+            record.insert("finished".into(), json!(iso_now()));
+            record.shift_remove("progress");
+            record.shift_remove("temporary");
+        }
+        cancelled = Value::Object(record.clone());
+        running
+    })?;
     Ok(cancelled)
+}
+
+// Delete a file, trying again for a moment (Windows keeps a file a program just had open locked briefly).
+fn remove_file_patiently(file: &Path) {
+    for _ in 0..10 {
+        if fs::remove_file(file).is_ok() || !file.exists() {
+            return;
+        }
+        sleep_ms(100);
+    }
 }
 
 /// Stop a program and every program it started (ffmpeg, Blender, uv ...), and wait until they are gone (asked
@@ -3038,14 +3229,18 @@ fn stop_now() {
     for folder in folders {
         let _ = fs::remove_dir_all(folder);
     }
-    if let Some(output) = TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let _ = fs::remove_file(output);
+    if let Some((temporary, _)) = TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = fs::remove_file(temporary);
+    }
+    // The messages files of the programs it was running (their Drop never runs now).
+    for file in std::mem::take(&mut *MESSAGE_FILES.lock().unwrap_or_else(|e| e.into_inner())) {
+        let _ = fs::remove_file(file);
     }
     std::process::exit(130);
 }
 
-// The temporary output file of the command running now (see run_cli), deleted if the program is stopped.
-static TEMPORARY_OUTPUT: Mutex<Option<String>> = Mutex::new(None);
+// The temporary output file of the command running now and its real name (see run_cli), deleted if the program is stopped.
+static TEMPORARY_OUTPUT: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}{suffix}", base.display()))
@@ -3640,6 +3835,55 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     a.resize(length, 0);
     b.resize(length, 0);
     a > b
+}
+
+/// One install or update of a joEdit folder at a time: install.sh, install.ps1 and `joedit update` all hold this lock
+/// from before they download until they are done or have put everything back. It is a folder,
+/// <joEdit>/.joedit-installing, made in one step (only one program can), holding the id of the program that has it
+/// in `pid`. A lock whose program is gone (stopped by force) is taken over. Dropping it lets go.
+pub struct InstallLock {
+    folder: PathBuf,
+}
+
+/// The name of the lock folder inside a joEdit folder (see InstallLock).
+pub const INSTALL_LOCK: &str = ".joedit-installing";
+
+/// Take the install lock of a joEdit folder, or fail saying which program has it.
+pub fn take_install_lock(dir: &Path) -> Result<InstallLock> {
+    let folder = dir.join(INSTALL_LOCK);
+    for _ in 0..3 {
+        match fs::create_dir(&folder) {
+            Ok(()) => {
+                fs::write(folder.join("pid"), std::process::id().to_string())?;
+                return Ok(InstallLock { folder });
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error.into()),
+            Err(_) => {}
+        }
+        let holder = fs::read_to_string(folder.join("pid")).ok().and_then(|text| text.trim().parse::<u64>().ok());
+        let age = fs::metadata(&folder).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+        let stale = match holder {
+            Some(pid) => !is_running(&json!(pid)),
+            None => age > Duration::from_secs(60), // made, but its program never wrote its id
+        };
+        if !stale {
+            let who = holder.map(|pid| format!(" (process {pid})")).unwrap_or_default();
+            bail!("Another joEdit install or update is running in {}{who}. Try again when it has finished; nothing was changed.", path_string(dir));
+        }
+        // Taken over: moved aside in one step (only one program can), then deleted.
+        let aside = dir.join(format!("{INSTALL_LOCK}-stale-{}", random_id(6)));
+        if fs::rename(&folder, &aside).is_ok() {
+            remove_folder(&aside);
+        }
+    }
+    bail!("Could not take the install lock {}.", path_string(&folder))
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.folder.join("pid"));
+        let _ = fs::remove_dir(&self.folder);
+    }
 }
 
 /// The newest release's version (e.g. "2.3.0"), read from where github.com/…/releases/latest leads (no API token).

@@ -25,15 +25,17 @@ fi
 # until the end. Whatever stops the installer before it is done (an error, Ctrl+C, a closed terminal, an agent
 # cancelling it) puts the old parts back, so joEdit is never left half installed.
 mkdir -p "$dir"
-tmp=$(mktemp -d)
+tmp=""
 stage="$dir/.joedit-new-$$"
 keep="$dir/.joedit-old-$$"
 parts="joedit libs packs AGENTS.md LICENSE"
 done_installing=0
+locked=0
 finish() {
   code=$?
   trap - EXIT INT TERM HUP
   kept_safe=1
+  if [ "$locked" != 1 ]; then exit "$code"; fi # another installer has the folder: it was not touched
   if [ "$done_installing" != 1 ]; then
     for part in $parts; do
       if [ -e "$keep/$part" ]; then
@@ -47,13 +49,43 @@ finish() {
       echo "Could not put every old part back: they are in $keep" >&2
     fi
   fi
-  rm -rf "$stage" "$tmp"
+  rm -rf "$stage" ${tmp:+"$tmp"}
   if [ "$kept_safe" = 1 ]; then rm -rf "$keep"; fi
+  rm -rf "$lock"
   if [ "$code" = 0 ] && [ "$done_installing" != 1 ]; then code=1; fi
   exit "$code"
 }
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
+
+# One install or update of this folder at a time (install.ps1 and `joedit update` take the same lock): a folder made
+# in one step, holding this installer's process id. Without it, two installers swapping parts at once could mix two
+# installs, or one's undo could throw away the other's update. A lock whose program is gone is taken over.
+lock="$dir/.joedit-installing"
+for attempt in 1 2 3; do
+  if mkdir "$lock" 2> /dev/null; then
+    echo $$ > "$lock/pid"
+    locked=1
+    break
+  fi
+  holder=$(cat "$lock/pid" 2> /dev/null || true)
+  if [ -n "$holder" ] && ! kill -0 "$holder" 2> /dev/null; then
+    stale="$dir/.joedit-installing-stale-$$"
+    if mv "$lock" "$stale" 2> /dev/null; then rm -rf "$stale"; fi
+    continue
+  fi
+  if [ -z "$holder" ] && [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2> /dev/null)" ]; then
+    rm -rf "$lock" # made over a minute ago by an installer that never wrote its id
+    continue
+  fi
+  echo "Another joEdit install or update is running in $dir${holder:+ (process $holder)}. Try again when it has finished; nothing was changed." >&2
+  exit 1
+done
+if [ "$locked" != 1 ]; then
+  echo "Could not take the install lock $lock." >&2
+  exit 1
+fi
+tmp=$(mktemp -d)
 
 # Download the newest release.
 url="${JOEDIT_URL:-https://github.com/JosiahHands/joEdit/releases/latest/download/joEdit-$platform.zip}"

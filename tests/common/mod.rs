@@ -34,9 +34,14 @@ pub struct Run {
     pub stderr: String,
 }
 
+/// Where the tests' background jobs go (JOEDIT_JOBS), so they never show up in the real `jobs list`.
+pub fn jobs_folder() -> PathBuf {
+    DIR.join("jobs")
+}
+
 /// Run joEdit the way an AI would: joedit <args>.
 pub fn cli(args: &[&str]) -> Run {
-    let output = Command::new(env!("CARGO_BIN_EXE_joedit")).args(args).env("JOEDIT_HOME", lib()).output().expect("run joedit");
+    let output = Command::new(env!("CARGO_BIN_EXE_joedit")).args(args).env("JOEDIT_HOME", lib()).env("JOEDIT_JOBS", jobs_folder()).output().expect("run joedit");
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 

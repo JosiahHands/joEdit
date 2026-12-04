@@ -18,6 +18,37 @@ if (Test-Path (Join-Path $dir "Cargo.toml")) {
 # until the end. Whatever stops the installer before it is done (an error, Ctrl+C, a closed window) puts the old
 # parts back in the finally block, so joEdit is never left half installed.
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+# One install or update of this folder at a time (install.sh and `joedit update` take the same lock): a folder made
+# in one step, holding this installer's process id. Without it, two installers swapping parts at once could mix two
+# installs, or one's undo could throw away the other's update. A lock whose program is gone is taken over.
+$lock = Join-Path $dir ".joedit-installing"
+$locked = $false
+foreach ($attempt in 1..3) {
+  try {
+    New-Item -ItemType Directory -Path $lock -ErrorAction Stop | Out-Null
+    Set-Content -Path (Join-Path $lock "pid") -Value $PID -NoNewline
+    $locked = $true
+    break
+  } catch {
+    if (-not (Test-Path $lock)) { throw }
+  }
+  $holder = Get-Content -Path (Join-Path $lock "pid") -ErrorAction SilentlyContinue | Select-Object -First 1
+  $made = (Get-Item $lock -ErrorAction SilentlyContinue).LastWriteTime
+  if ($holder -and -not (Get-Process -Id ([int]$holder) -ErrorAction SilentlyContinue)) {
+    $stale = ".joedit-installing-stale-" + $PID
+    try { Rename-Item -Path $lock -NewName $stale -ErrorAction Stop; Remove-Item -Recurse -Force (Join-Path $dir $stale) } catch {}
+    continue
+  }
+  if (-not $holder -and $made -and ((Get-Date) - $made).TotalSeconds -gt 60) {
+    Remove-Item -Recurse -Force $lock -ErrorAction SilentlyContinue # made over a minute ago by an installer that never wrote its id
+    continue
+  }
+  $who = if ($holder) { " (process $holder)" } else { "" }
+  throw "Another joEdit install or update is running in $dir$who. Try again when it has finished; nothing was changed."
+}
+if (-not $locked) { throw "Could not take the install lock $lock." }
+
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("joEdit-" + [Guid]::NewGuid())
 $stage = Join-Path $dir (".joedit-new-" + $PID)
 $old = Join-Path $dir (".joedit-old-" + $PID)
@@ -66,4 +97,5 @@ try {
   }
   Remove-Item -Recurse -Force $stage, $tmp -ErrorAction SilentlyContinue
   if ($safe) { Remove-Item -Recurse -Force $old -ErrorAction SilentlyContinue }
+  Remove-Item -Recurse -Force $lock -ErrorAction SilentlyContinue
 }

@@ -488,6 +488,84 @@ fn formats_joedit_cannot_write_are_refused_up_front() {
     assert!(refused.stderr.contains("cannot write .heic"), "{}", refused.stderr);
 }
 
+#[test]
+fn a_command_knows_its_outputs_real_name_and_files_named_after_it_get_it_too() {
+    setup();
+    // A command that writes its output, a record naming it (like voice clone's consent record) and a file named after
+    // its stem (like voice speak's words). It runs on a temporary name, renamed when it worked.
+    let commands = Commands::from([(
+        "make",
+        joedit::core::shared::Command::new("make <input> <output>", |a| {
+            let output = a.arg(1);
+            fs::write(output, "made")?;
+            fs::write(format!("{output}.record.txt"), format!("output: {}", final_output(output)))?;
+            let stem = output.trim_end_matches(".png");
+            fs::write(format!("{stem}.words.json"), "[]")?;
+            answer(json!({ "wrote": output, "words": format!("{stem}.words.json") }))
+        }),
+    )]);
+    let output = file("named/made.png");
+    let code = run_cli("test", &commands, &strings!["make", file("in.png"), output]);
+    assert_eq!(code, 0);
+    assert_eq!(fs::read_to_string(&output).unwrap(), "made");
+    assert_eq!(fs::read_to_string(format!("{output}.record.txt")).unwrap(), format!("output: {output}"));
+    assert!(std::path::Path::new(&file("named/made.words.json")).exists());
+    let names: Vec<String> = fs::read_dir(file("named")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(!names.iter().any(|n| n.starts_with(".joedit-")), "{names:?}");
+    // Paths that are not the output come back as they are.
+    assert_eq!(final_output("other.png"), "other.png");
+}
+
+#[test]
+fn video_with_sound_is_written_to_webm_and_gif() {
+    setup();
+    let frame = vec![200u8; 64 * 48 * 4];
+    for (name, sound) in [("sound.webm", Some("opus")), ("sound.gif", None), ("sound.mkv", Some("pcm_s16le")), ("sound-aac.mp4", Some("aac"))] {
+        let options = VideoOptions { width: 64, height: 48, fps: 10.0, audio: Some(file("sound.mp3")), ..Default::default() };
+        let mut writer = write_video(&file(name), &options).unwrap();
+        for _ in 0..10 {
+            writer.write(&frame).unwrap();
+        }
+        writer.finish().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let probed = probe(&file(name)).unwrap();
+        assert_eq!(probed.audio().map(|a| a.codec_name.as_str()), sound, "{name}");
+    }
+    assert!(takes_audio("a.mp4") && takes_audio("a.webm") && !takes_audio("a.gif") && !takes_audio("a.png"));
+}
+
+#[test]
+fn overlaying_an_hdr_clip_on_itself_converts_both() {
+    setup();
+    // A uniform clip, as HDR10. The overlay converts its main picture itself (as video overlay does); the layer still
+    // has to be converted, or it comes out darker and duller than the main picture.
+    paint(&file("uniform.png"), 64, 48, |_, _| [176, 64, 48, 255]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-loop", "1", "-i", &file("uniform.png"), "-t", "1", "-r", "10", "-pix_fmt", "yuv420p", &file("uniform.mp4")]);
+    hdr_copy(&file("uniform.mp4"), "smpte2084", &file("uniform-hdr.mp4"));
+    let hdr = file("uniform-hdr.mp4");
+    let graph = format!("[0:v]{HDR_TO_SDR},null[main];[1:v]scale=32:-2[layer];[main][layer]overlay=x=16:y=12[v]");
+    let out = file("hdr-on-hdr.png");
+    ffmpeg(&strings!["-i", hdr, "-i", hdr, "-filter_complex", graph, "-map", "[v]", "-frames:v", 1, out]).unwrap();
+    let (outside, inside) = (rgba(&out, Some("1x1+4+4")), rgba(&out, Some("1x1+32+24")));
+    let apart = outside.iter().zip(&inside).take(3).map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs()).max().unwrap();
+    assert!(apart <= 6, "the overlay {inside:?} differs from the picture under it {outside:?}");
+    // The main picture is converted once, not twice.
+    let args = bt709(&strings!["-i", hdr, "-i", hdr, "-filter_complex", format!("[0:v]{HDR_TO_SDR}[a];[1:v]null[b];[a][b]overlay[v]"), "-map", "[v]", out]);
+    let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+    assert_eq!(graph.matches("tonemap").count(), 2, "{graph}");
+}
+
+#[test]
+fn an_svg_drawn_bigger_stays_sharp() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect x="0" y="0" width="10" height="10" fill="#ff0000"/><rect x="10" y="0" width="10" height="10" fill="#0000ff"/></svg>"##;
+    assert_eq!(svg_size(svg).unwrap(), (20, 10));
+    let big = svg_picture_sized(svg, None, Some((400, 200))).unwrap();
+    assert_eq!(big.dimensions(), (400, 200));
+    // Drawn at that size, the edge between the colors is one pixel wide (a scaled-up 20x10 picture blurs it over 20).
+    assert_eq!(big.get_pixel(198, 100).0, [255, 0, 0, 255]);
+    assert_eq!(big.get_pixel(201, 100).0, [0, 0, 255, 255]);
+    assert_eq!(svg_picture(svg, None).unwrap().dimensions(), (20, 10));
+}
+
 // Measures the overlapped frame helpers against lockstep on 10 s of 1080p with 6 ms of work per frame (what a GPU
 // effect costs). Run with: cargo test --release --test engine -- --ignored --nocapture frame_pipeline_speed
 #[test]

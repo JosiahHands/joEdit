@@ -132,15 +132,170 @@ fn cancelling_a_job_stops_the_programs_it_started() {
     let source = path(&folder.join("long.mp4"));
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=20", "-c:v", "libx264", "-preset", "ultrafast", &source]);
     let out = path(&folder.join("huge-cancelled.mp4"));
+    // The answer comes at once, even to a reader that waits for joEdit's output to close (an agent's shell; on
+    // Windows the job used to hold that pipe open until it ended).
+    let asked = std::time::Instant::now();
     let job = ok_json(&["video", "resize", &source, &out, "--width", "3840", "--background"]);
+    assert!(asked.elapsed().as_secs_f64() < 15.0, "--background took {:?} to answer", asked.elapsed());
     let id = job["job"].as_str().unwrap().to_string();
-    // Its ffmpeg is working (it writes to a temporary name next to the output).
-    assert!(wait_until(30.0, || !processes_with("huge-cancelled.mp4").is_empty()), "ffmpeg never started");
+    // Its ffmpeg is working: it writes to a temporary name next to the output (".joedit-<id>-huge-cancelled.mp4").
+    assert!(wait_until(30.0, || !processes_with("-huge-cancelled.mp4").is_empty()), "ffmpeg never started");
+    let pid = ok_json(&["jobs", "list"])["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id.as_str()).unwrap()["pid"].as_u64().unwrap();
     let cancelled = ok_json(&["jobs", "cancel", &id])["job"].clone();
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    assert!(cancelled.get("temporary").is_none(), "the cancelled job still lists deleted files: {cancelled}");
     assert!(wait_until(5.0, || processes_with("huge-cancelled.mp4").is_empty()), "ffmpeg kept running after the job was cancelled");
     let leftovers: Vec<String> = fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("huge-cancelled")).collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+    // Nor the message logs of the programs it was running.
+    let logs: Vec<String> = fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!("joedit-messages-{pid}-")))
+        .collect();
+    assert!(logs.is_empty(), "{logs:?}");
+}
+
+#[test]
+fn parallel_scenes_never_break_the_job_file_and_cancel_cleans_their_temporary_folders() {
+    // Five canvas scenes render at once, and each frame makes 30 pictures in temporary folders: every one of them is
+    // noted in the job's file from five threads. The file must stay whole and keep every note.
+    let folder = DIR.join("job-race");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("busy.mjs"), "export default function draw(ctx, t, info) { ctx.fillStyle = \"red\"; ctx.fillRect(0, 0, info.width, info.height); for (let i = 0; i < 30; i++) ctx.canvas.toBuffer(); }\n").unwrap();
+    let movie = |seconds: f64, name: &str| {
+        let scenes: Vec<serde_json::Value> = (0..5).map(|i| serde_json::json!({ "canvas": "busy.mjs", "duration": seconds, "data": { "i": i, "name": name } })).collect();
+        fs::write(folder.join(format!("{name}.json")), serde_json::json!({ "size": "32x32", "fps": 10, "scenes": scenes }).to_string()).unwrap();
+        path(&folder.join(format!("{name}.json")))
+    };
+    let start = |name: &str, seconds: f64| -> (String, std::path::PathBuf) {
+        let started = ok_json(&["movie", "render", &movie(seconds, name), &path(&folder.join(format!("{name}.mp4"))), "--background"]);
+        let id = started["job"].as_str().unwrap().to_string();
+        let record = jobs_folder().join(format!("{id}.json"));
+        (id, record)
+    };
+    let (id, record) = start("whole", 1.0);
+    let mut broken = Vec::new();
+    let done = wait_until(120.0, || {
+        let text = fs::read_to_string(&record).unwrap_or_default();
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(job) => job["state"] != "running",
+            Err(_) => {
+                if !text.is_empty() {
+                    broken.push(text);
+                }
+                false
+            }
+        }
+    });
+    assert!(broken.is_empty(), "the job file was broken: {:?}", &broken[..broken.len().min(2)]);
+    assert!(done, "the movie never finished");
+    let job = ok_json(&["jobs", "wait", &id, "--timeout", "60"])["job"].clone();
+    assert_eq!(job["state"], "done", "{job}");
+    // A cancelled one: every temporary folder its scenes had is gone.
+    let (id, record) = start("cancelled", 30.0);
+    let noted = |record: &std::path::Path| -> Vec<String> {
+        let job: serde_json::Value = serde_json::from_str(&fs::read_to_string(record).unwrap_or_default()).unwrap_or_default();
+        job["temporary"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect()
+    };
+    assert!(wait_until(60.0, || noted(&record).len() >= 10), "the job noted no temporary folders: {}", fs::read_to_string(&record).unwrap_or_default());
+    let seen = noted(&record);
+    let cancelled = ok_json(&["jobs", "cancel", &id])["job"].clone();
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    let left: Vec<&String> = seen.iter().filter(|p| Path::new(p).exists()).collect();
+    assert!(left.is_empty(), "left after cancel: {left:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_edit_through_a_symbolic_link_changes_the_file_it_points_at() {
+    setup();
+    let folder = DIR.join("links");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("real")).unwrap();
+    let (real, link) = (folder.join("real").join("p.png"), folder.join("plink.png"));
+    fs::copy(file("in.png"), &real).unwrap();
+    std::os::unix::fs::symlink(Path::new("real").join("p.png"), &link).unwrap();
+    // In place through the link: the real file is resized and the link stays a link.
+    ok(&["picture", "resize", &path(&link), &path(&link), "--width", "100"]);
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link was replaced by a copy");
+    assert_eq!(image::image_dimensions(&real).unwrap(), (100, 75));
+    // A link as the output of another picture: the file it points at gets the result.
+    let (other, out_link) = (folder.join("real").join("other.png"), folder.join("out-link.png"));
+    fs::write(&other, "old").unwrap();
+    std::os::unix::fs::symlink(&other, &out_link).unwrap();
+    let made = ok_json(&["picture", "resize", &file("in.png"), &path(&out_link), "--width", "40"]);
+    assert_eq!(made["output"], path(&out_link).as_str());
+    assert!(fs::symlink_metadata(&out_link).unwrap().file_type().is_symlink());
+    assert_eq!(image::image_dimensions(&other).unwrap(), (40, 30));
+    let names: Vec<String> = fs::read_dir(folder.join("real")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(!names.iter().any(|n| n.starts_with(".joedit-")), "{names:?}");
+}
+
+#[test]
+fn an_output_format_joedit_cannot_write_is_refused_before_any_work() {
+    setup();
+    for (output, says) in [("out.xyz", "cannot write .xyz"), ("noext", "has no extension"), ("out.heic", "cannot write .heic files (it can read them)")] {
+        let run = cli(&["picture", "resize", &file("in.png"), &file(output), "--width", "50"]);
+        assert_eq!(run.code, 1, "{output}: {}", run.stdout);
+        assert!(run.stderr.contains(says), "{output}: {}", run.stderr);
+        assert!(!run.stderr.contains("ffmpeg"), "{output}: the work had started: {}", run.stderr);
+    }
+    // A folder output (voice stems) has no extension and is fine: it gets as far as its own checks.
+    let stems = cli(&["voice", "stems", &file("missing.wav"), &file("stems-out")]);
+    assert!(!stems.stderr.contains("has no extension"), "{}", stems.stderr);
+    // .avif and .aiff are written safely and described like every other picture and sound.
+    let avif = ok_json(&["picture", "convert", &file("in.png"), &file("in.avif")]);
+    assert_eq!((avif["made"]["width"].as_u64(), avif["made"]["height"].as_u64()), (Some(400), Some(300)), "{avif}");
+    let aiff = ok_json(&["sound", "convert", &file("sound.mp3"), &file("sound.aiff")]);
+    near(aiff["made"]["duration"].as_f64().unwrap(), 5.0, 0.2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_that_fails_part_way_keeps_the_old_avif() {
+    // Noise: a picture that takes many kilobytes as .avif.
+    paint(&file("noise.png"), 300, 200, |x, y| {
+        let mixed = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503).rotate_left(13)).wrapping_mul(2_246_822_519);
+        let [a, b, c, _] = (mixed ^ (mixed >> 15)).to_le_bytes();
+        [a, b, c, 255]
+    });
+    let out = file("kept.avif");
+    ok(&["picture", "convert", &file("in.png"), &out]);
+    let before = fs::read(&out).unwrap();
+    // The system stops the program once it has written 512 bytes (like a full disk): the old picture must survive.
+    let script = "ulimit -f 1 && exec \"$0\" \"$@\"";
+    let stopped = std::process::Command::new("sh")
+        .args(["-c", script, env!("CARGO_BIN_EXE_joedit"), "picture", "convert", &file("noise.png"), &out])
+        .env("JOEDIT_HOME", lib())
+        .output()
+        .unwrap();
+    assert!(!stopped.status.success());
+    assert_eq!(fs::read(&out).unwrap(), before, "the old .avif was damaged");
+    for entry in fs::read_dir(&*DIR).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".joedit-") && name.ends_with("kept.avif") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_joedit_cannot_write_in_is_named() {
+    setup();
+    use std::os::unix::fs::PermissionsExt;
+    let folder = DIR.join("read-only");
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(folder.join("probe"), "x").is_ok() {
+        return skip("this user can write anywhere (root)");
+    }
+    let run = cli(&["picture", "resize", &file("in.png"), &path(&folder.join("x.png")), "--width", "50"]);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains(&path(&folder)), "{}", run.stderr);
 }
 
 #[test]
@@ -509,6 +664,40 @@ fn a_cancelled_pack_job_leaves_no_temporary_files_or_answers() {
 }
 
 #[test]
+fn the_image_pack_keeps_small_pictures_whole_and_stops_at_the_next_step_when_cancelled() {
+    let system = ["python3", "python"].into_iter().find(|p| joedit::core::shared::has_program(p)).map(String::from);
+    let Some(python) = any_python().or(system) else { return skip("no Python") };
+    // run.py's own helpers, without its AI libraries (they load only when a picture is made).
+    let script = format!(
+        r#"import importlib.util, os, sys
+sys.argv = ["run.py"]
+spec = importlib.util.spec_from_file_location("image_run", {run})
+run = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(run)
+import joedit_pack
+print("sizes", run.model_size(200, 136), run.model_size(1024, 1024), run.model_size(1000, 250))
+steps = run.StepReport()
+cancel = {cancel}
+open(cancel, "w").close()
+steps.progress, steps.total = joedit_pack._Progress(None, cancel), 30
+try:
+    steps.call_in_loop(t=0, seed=1, prompt="", latents=None, config=None, time_steps=None)
+    print("not stopped")
+except joedit_pack.Cancelled:
+    print("stopped at step", steps.done)
+"#,
+        run = quoted(&path(&lib().join("packs").join("image").join("run.py"))),
+        cancel = quoted(&file("image-step.cancel")),
+    );
+    fs::write(file("image-helpers.py"), script).unwrap();
+    let output = std::process::Command::new(&python).arg(file("image-helpers.py")).output().unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    // 200x136 keeps its shape (scaled by the same factor on both sides), instead of a 256x256 square cropped to 47%.
+    assert!(said.contains("sizes [384, 256] [1024, 1024] [1024, 256]"), "{said}");
+    assert!(said.contains("stopped at step 1"), "{said}");
+}
+
+#[test]
 fn packs_say_which_systems_they_run_on() {
     let this = format!("sys_platform == '{}'", platform());
     assert!(marker_matches(&this));
@@ -580,37 +769,116 @@ fn installing_an_asset_again_replaces_its_program() {
 
 // ---------- install.sh ----------
 
-// install.sh from a local release zip into `dir`, with `mv` replaced by a stand-in that stops the installer (like
-// Ctrl+C or an agent cancelling it) right after its `stop_after`-th move. Returns the exit code.
+// install.sh from a local release zip into `dir`, with `mv` replaced by a stand-in that counts its moves (per `lane`),
+// waits after its `pause_after`-th move until the lane's "go" file appears, and stops the installer (like Ctrl+C or
+// an agent cancelling it) right after its `stop_after`-th move. Returns the command, ready to run.
 #[cfg(unix)]
-fn install_sh(dir: &Path, release: &Path, stop_after: Option<u32>) -> i32 {
+fn installer(dir: &Path, release: &Path, lane: &str, stop_after: Option<u32>, pause_after: Option<u32>) -> std::process::Command {
     let bin = DIR.join("installer-bin");
     fs::create_dir_all(&bin).unwrap();
-    let count = DIR.join("installer-moves");
-    let _ = fs::remove_file(&count);
-    let mv = format!(
-        "#!/bin/sh\nn=$(cat '{count}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{count}'\n/bin/mv \"$@\"; code=$?\nif [ \"$n\" = \"{stop}\" ]; then kill -TERM $PPID; fi\nexit $code\n",
-        count = count.display(),
-        stop = stop_after.unwrap_or(0)
-    );
-    fs::write(bin.join("mv"), mv).unwrap();
+    let mv = "#!/bin/sh\nn=$(cat \"$MV_COUNT\" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > \"$MV_COUNT\"\n/bin/mv \"$@\"; code=$?\n\
+              if [ \"$n\" = \"$MV_PAUSE\" ]; then touch \"$MV_COUNT.paused\"; while [ ! -e \"$MV_COUNT.go\" ]; do sleep 0.05; done; fi\n\
+              if [ \"$n\" = \"$MV_STOP\" ]; then kill -TERM $PPID; fi\nexit $code\n";
+    // Written whole under another name first: tests running at the same time use the same stand-in.
+    let part = bin.join(format!("mv-{lane}"));
+    fs::write(&part, mv).unwrap();
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(bin.join("mv"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&part, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&part, bin.join("mv")).unwrap();
+    let count = DIR.join(format!("installer-moves-{lane}"));
+    for leftover in ["", ".paused", ".go"] {
+        let _ = fs::remove_file(format!("{}{leftover}", count.display()));
+    }
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-    let status = std::process::Command::new("bash")
+    let mut command = std::process::Command::new("bash");
+    command
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
         .env("JOEDIT_DIR", dir)
         .env("JOEDIT_URL", format!("file://{}", release.display()))
         .env("PATH", path)
-        .output()
-        .unwrap();
-    status.status.code().unwrap_or(-1)
+        .env("MV_COUNT", &count)
+        .env("MV_STOP", stop_after.unwrap_or(0).to_string())
+        .env("MV_PAUSE", pause_after.unwrap_or(0).to_string());
+    command
+}
+
+#[cfg(unix)]
+fn install_sh(dir: &Path, release: &Path, stop_after: Option<u32>) -> i32 {
+    installer(dir, release, "single", stop_after, None).output().unwrap().status.code().unwrap_or(-1)
+}
+
+// A release zip of "new" files, and a function that puts an "old" joEdit (with an installed model) in `dir`.
+#[cfg(unix)]
+fn release_and_old_install(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let release = DIR.join(format!("{name}.zip"));
+    make_zip(&release, &[("joEdit/joedit", "#!/bin/sh\necho new\n"), ("joEdit/libs/ffmpeg/VERSION", "new"), ("joEdit/packs/joedit_pack.py", "new"), ("joEdit/AGENTS.md", "new"), ("joEdit/LICENSE", "new")]);
+    let dir = DIR.join(name);
+    let _ = fs::remove_dir_all(&dir);
+    for (part, content) in [("joedit", "old"), ("libs/ffmpeg/VERSION", "old"), ("packs/joedit_pack.py", "old"), ("AGENTS.md", "old"), ("LICENSE", "old"), (".models/kept", "mine")] {
+        fs::create_dir_all(dir.join(part).parent().unwrap()).unwrap();
+        fs::write(dir.join(part), content).unwrap();
+    }
+    (release, dir)
+}
+
+#[cfg(unix)]
+fn has_installer_tools() -> bool {
+    ["unzip", "bsdtar", "python3"].iter().any(|p| joedit::core::shared::has_program(p)) && joedit::core::shared::has_program("curl")
+}
+
+#[cfg(unix)]
+#[test]
+fn two_installers_at_once_never_mix_or_undo_each_other() {
+    if !has_installer_tools() {
+        return skip("no unzip and no curl");
+    }
+    let (release, dir) = release_and_old_install("installed-race");
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_else(|_| format!("{name} is missing"));
+    let parts = ["joedit", "libs/ffmpeg/VERSION", "packs/joedit_pack.py", "AGENTS.md", "LICENSE"];
+    // A is part way (its old libs are moved aside) when B starts: B changes nothing and says why.
+    let mut first = installer(&dir, &release, "race-a", Some(4), Some(3)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let paused = DIR.join("installer-moves-race-a.paused");
+    assert!(wait_until(60.0, || paused.exists()), "the first installer never got to its third move");
+    let second = installer(&dir, &release, "race-b", None, None).output().unwrap();
+    assert_ne!(second.status.code(), Some(0), "the second installer ran while the first was swapping parts");
+    let said = String::from_utf8_lossy(&second.stderr);
+    assert!(said.contains("Another joEdit install or update is running"), "{said}");
+    // A then stops after its next move: everything it changed is put back, and nothing of B's is lost (B did nothing).
+    fs::write(DIR.join("installer-moves-race-a.go"), "").unwrap();
+    let first = first.wait().unwrap();
+    assert_ne!(first.code(), Some(0));
+    for name in parts {
+        assert_eq!(read(name), "old", "{name}");
+    }
+    assert_eq!(read(".models/kept"), "mine");
+    assert!(!dir.join(".joedit-installing").exists(), "the lock was left behind");
+    // A lock left by an installer that was stopped by force (its program is gone) is taken over.
+    let gone = std::process::Command::new("true").spawn().unwrap();
+    let gone_pid = gone.id();
+    let _ = gone.wait_with_output();
+    fs::create_dir_all(dir.join(".joedit-installing")).unwrap();
+    fs::write(dir.join(".joedit-installing").join("pid"), gone_pid.to_string()).unwrap();
+    assert_eq!(installer(&dir, &release, "race-c", None, None).output().unwrap().status.code(), Some(0));
+    for name in &parts[1..] {
+        assert_eq!(read(name), "new", "{name}");
+    }
+    assert!(read("joedit").contains("echo new"));
+    // `joedit update` takes the same lock: while it holds it, install.sh waits its turn, and so does another update.
+    let held = joedit::core::shared::take_install_lock(&dir).unwrap();
+    let blocked = installer(&dir, &release, "race-d", None, None).output().unwrap();
+    assert_ne!(blocked.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains(&format!("process {}", std::process::id())), "{}", String::from_utf8_lossy(&blocked.stderr));
+    assert!(joedit::core::shared::take_install_lock(&dir).is_err());
+    drop(held);
+    assert!(!dir.join(".joedit-installing").exists());
+    let names: Vec<String> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".joedit")).collect();
+    assert!(names.is_empty(), "{names:?}");
 }
 
 #[cfg(unix)]
 #[test]
 fn install_sh_never_leaves_joedit_half_installed() {
-    if !["unzip", "bsdtar", "python3"].iter().any(|p| joedit::core::shared::has_program(p)) || !joedit::core::shared::has_program("curl") {
+    if !has_installer_tools() {
         return skip("no unzip and no curl");
     }
     let release = DIR.join("release.zip");
