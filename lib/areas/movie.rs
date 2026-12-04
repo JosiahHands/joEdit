@@ -2983,11 +2983,12 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
 }
 
 // A contact sheet of the film, titled with its real name: the film is written under a temporary name
-// (".joedit-k3x9q2-ad.mp4") until the command finishes, so the sheet reads a link (or copy) named "ad.mp4".
+// (".joedit-k3x9q2-ad.mp4", shared's final_output knows the real one) until the command finishes, so the sheet
+// reads a link (or copy) named "ad.mp4".
 fn sheet_of(output: &str, sheet: &str) -> Result<()> {
     let name = Path::new(output).file_name().map(path_string).unwrap_or_default();
-    let real = regex::Regex::new(r"^\.joedit-[a-z0-9]+-").expect("pattern").replace(&name, "").into_owned();
-    if real == name {
+    let real = Path::new(&final_output(output)).file_name().map(path_string).unwrap_or_default();
+    if real == name || real.is_empty() {
         look::sheet(output, sheet, 12, 320)?;
         return Ok(());
     }

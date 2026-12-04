@@ -127,29 +127,39 @@ fn picture_chain(source: &VideoInfo, filters: &str, output: &str) -> String {
 
 // Encoder settings for a video output: shared's video_encoder (H.264 FINAL_PRESET at FINAL_CRF with yuv420p and
 // +faststart; fast multi-threaded VP9 for .webm). A GIF has its palette in the picture chain and no sound, and a
-// still picture is one frame with no sound (-an also drops a sound track a command mapped).
+// still picture is one frame (sound_map leaves the sound out of both).
 fn encoder_args(output: &str) -> Vec<String> {
     if has_extension(output, &["gif"]) {
         return strings!["-an", "-loop", "0"];
     }
     if has_extension(output, PICTURE_TYPES) {
-        return strings!["-frames:v", "1", "-update", "1", "-an"];
+        return strings!["-frames:v", "1", "-update", "1"];
     }
     video_encoder(output, false, false)
 }
 
-// Sound settings for a video output. filtered: the sound is changed (it must be encoded); otherwise it is copied
-// when the container takes its codec (AAC/MP3 in .mp4/.mov, anything in .mkv, Opus/Vorbis in .webm).
+// Sound settings for a video output. filtered: the sound is changed (it must be encoded, with shared's
+// audio_encoder: Opus in .webm, AAC in .mp4/.mov); otherwise it is copied when the container takes its codec
+// (AAC/MP3 in .mp4/.mov, anything in .mkv, Opus/Vorbis in .webm).
 fn sound_args(source: &VideoInfo, output: &str, filtered: bool) -> Vec<String> {
-    if !source.has_audio || has_extension(output, &["gif"]) || has_extension(output, PICTURE_TYPES) {
+    if !source.has_audio || !takes_audio(output) {
         return Vec::new();
     }
     let codec = source.audio_codec.as_str();
-    if has_extension(output, &["webm"]) {
-        return if !filtered && ["opus", "vorbis"].contains(&codec) { strings!["-c:a", "copy"] } else { strings!["-c:a", "libopus", "-b:a", "160k"] };
-    }
-    let copies = if has_extension(output, &["mkv"]) { true } else { has_extension(output, &["mp4", "m4v", "mov"]) && ["aac", "mp3", "ac3", "eac3", "alac"].contains(&codec) };
-    if !filtered && copies { strings!["-c:a", "copy"] } else { strings!["-c:a", "aac", "-b:a", "192k"] }
+    let copies = if has_extension(output, &["mkv"]) {
+        true
+    } else if has_extension(output, &["webm"]) {
+        ["opus", "vorbis"].contains(&codec)
+    } else {
+        has_extension(output, &["mp4", "m4v", "mov"]) && ["aac", "mp3", "ac3", "eac3", "alac"].contains(&codec)
+    };
+    if !filtered && copies { strings!["-c:a", "copy"] } else { audio_encoder(output) }
+}
+
+// The first sound track of input 0 for an output that can carry sound (shared's takes_audio); none (-an) for a
+// GIF or a still picture.
+fn sound_map(output: &str) -> Vec<String> {
+    if takes_audio(output) { strings!["-map", "0:a:0?"] } else { strings!["-an"] }
 }
 
 // True when the picture can be copied as it is into this output (nothing changes in it).
@@ -195,7 +205,8 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
         bail!("--start {start} is after the end of the input ({}s).", round(source.duration));
     }
     let length = end.min(source.duration) - start;
-    let mut args = strings!["-ss", start, "-i", input, "-t", length, "-map", "0:v:0", "-map", "0:a:0?", "-vf", picture_chain(&source, "", output)];
+    let mut args = strings!["-ss", start, "-i", input, "-t", length, "-map", "0:v:0", "-vf", picture_chain(&source, "", output)];
+    args.extend(sound_map(output));
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, true)); // encoded: the sound is cut to the sample, like the picture
     args.push(output.to_string());
@@ -205,7 +216,8 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
 // Run a simple picture edit: one -vf filter chain, the first sound track kept (copied when it can be).
 fn edit_picture(input: &str, output: &str, filters: &str) -> Result<()> {
     let source = require_picture(input)?;
-    let mut args = strings!["-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-vf", picture_chain(&source, filters, output)];
+    let mut args = strings!["-i", input, "-map", "0:v:0", "-vf", picture_chain(&source, filters, output)];
+    args.extend(sound_map(output));
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, false));
     args.push(output.to_string());
@@ -267,9 +279,10 @@ pub fn speed(input: &str, output: &str, factor: f64) -> Result<()> {
     let source = require_picture(input)?;
     let rate = if source.fps > 0.0 { source.rate.clone() } else { "30".to_string() };
     let filters = format!("setpts=PTS/{factor},fps={rate}");
-    let mut args = strings!["-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-vf", picture_chain(&source, &filters, output)];
+    let mut args = strings!["-i", input, "-map", "0:v:0", "-vf", picture_chain(&source, &filters, output)];
+    args.extend(sound_map(output));
     // Only change the sound's speed when there is sound (a silent video has none); it ends with the picture.
-    if source.has_audio {
+    if source.has_audio && takes_audio(output) {
         args.extend(strings!["-filter:a", format!("{},atrim=end={}", tempo_filter(factor), round_to(source.duration / factor, 4))]);
     }
     args.extend(encoder_args(output));
@@ -442,8 +455,9 @@ pub fn fade(input: &str, output: &str, fade_in: f64, fade_out: f64, color: &str)
         picture.push(format!("fade=t=out:st={start}:d={fade_out}:color={color}"));
         sound.push(format!("afade=t=out:st={start}:d={fade_out}"));
     }
-    let mut args = strings!["-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-vf", picture_chain(&source, &picture.join(","), output)];
-    if source.has_audio {
+    let mut args = strings!["-i", input, "-map", "0:v:0", "-vf", picture_chain(&source, &picture.join(","), output)];
+    args.extend(sound_map(output));
+    if source.has_audio && takes_audio(output) {
         args.extend(strings!["-af", sound.join(",")]);
     }
     args.extend(encoder_args(output));
@@ -458,8 +472,11 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
     let VideoInfo { duration, has_audio, .. } = source;
     let sound = if has_audio { strings!["-af", "areverse"] } else { vec![] };
     if duration <= 10.0 {
-        let mut args = strings!["-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-vf", picture_chain(&source, "reverse", output)];
-        args.extend(sound);
+        let mut args = strings!["-i", input, "-map", "0:v:0", "-vf", picture_chain(&source, "reverse", output)];
+        args.extend(sound_map(output));
+        if takes_audio(output) {
+            args.extend(sound);
+        }
         args.extend(encoder_args(output));
         args.extend(sound_args(&source, output, true));
         args.push(output.to_string());
@@ -577,7 +594,8 @@ pub fn overlay(input: &str, layer: &str, output: &str, options: &OverlayOptions)
     );
     let mut args = strings!["-i", input];
     args.extend(source);
-    args.extend(strings!["-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"]);
+    args.extend(strings!["-filter_complex", graph, "-map", "[v]"]);
+    args.extend(sound_map(output));
     args.extend(encoder_args(output));
     args.extend(sound_args(&main, output, false));
     args.extend(strings!["-t", main.duration, output]);
@@ -658,9 +676,7 @@ fn apply_graph(input: &str, output: &str, graph: &str) -> Result<()> {
     let source = info(&require_file(input)?)?;
     let graph = format!("[0:v]{}null[src];{graph};[done]{}[out]", first_filters(&source), last_filters(output));
     let mut args = strings!["-i", input, "-filter_complex", graph, "-map", "[out]"];
-    if !has_extension(output, PICTURE_TYPES) {
-        args.extend(strings!["-map", "0:a:0?"]);
-    }
+    args.extend(sound_map(output));
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, false));
     args.push(output.to_string());
@@ -799,7 +815,8 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
             &options.layout,
         )?;
         let graph = format!("[0:v]{}null[main];[main][1:v]overlay=0:0:eof_action=pass,{}[v]", first_filters(&details), last_filters(output));
-        let mut args = strings!["-i", input, "-i", overlay, "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"];
+        let mut args = strings!["-i", input, "-i", overlay, "-filter_complex", graph, "-map", "[v]"];
+        args.extend(sound_map(output));
         args.extend(encoder_args(output));
         args.extend(sound_args(&details, output, false));
         args.push(output.to_string());
@@ -1456,7 +1473,8 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
         // ffmpeg runs inside the temp folder, so the filter names its command file without a "C:" path.
         let (input, output) = (path_string(std::path::absolute(input)?), path_string(std::path::absolute(output)?));
         let chain = picture_chain(&source, &format!("{}{scale},setsar=1", follow.filter), &output);
-        let mut args = strings!["-i", input, "-vf", chain, "-map", "0:v:0", "-map", "0:a:0?"];
+        let mut args = strings!["-i", input, "-vf", chain, "-map", "0:v:0"];
+        args.extend(sound_map(&output));
         args.extend(encoder_args(&output));
         args.extend(sound_args(&source, &output, false));
         args.push(output.clone());
@@ -1817,7 +1835,8 @@ pub fn pip(main: &str, small: &str, output: &str, corner: &str, size: f64, margi
         first_filters(&small_info),
         last_filters(output)
     );
-    let mut args = strings!["-i", main, "-i", small, "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"];
+    let mut args = strings!["-i", main, "-i", small, "-filter_complex", graph, "-map", "[v]"];
+    args.extend(sound_map(output));
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, false));
     args.push(output.to_string());
@@ -1883,7 +1902,8 @@ fn frames_to(input: &str, source: &VideoInfo, rate: &str, folder: &Path) -> Resu
 
 // Numbered PNGs back into a video at `rate`, with the sound of `source` (copied, so it keeps its whole length).
 fn frames_from(folder: &Path, rate: &str, input: &str, source: &VideoInfo, output: &str, filter: Option<&str>) -> Result<()> {
-    let mut args = strings!["-framerate", rate, "-i", file_in(folder, "%08d.png"), "-i", input, "-map", "0:v", "-map", "1:a:0?"];
+    let mut args = strings!["-framerate", rate, "-i", file_in(folder, "%08d.png"), "-i", input, "-map", "0:v"];
+    args.extend(if takes_audio(output) { strings!["-map", "1:a:0?"] } else { strings!["-an"] });
     let filters = match filter {
         Some(filter) => format!("{filter},{}", last_filters(output)),
         None => last_filters(output).to_string(),
@@ -1985,7 +2005,8 @@ pub fn convert(input: &str, output: &str) -> Result<()> {
     if source.width == 0 || has_extension(output, &["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus"]) {
         return ffmpeg(&["-i", input, "-map", "0:a:0", "-vn", output]);
     }
-    let mut args = strings!["-i", input, "-map", "0:v:0", "-map", "0:a:0?"];
+    let mut args = strings!["-i", input, "-map", "0:v:0"];
+    args.extend(sound_map(output));
     args.extend(copy_or_encode(&source, output));
     args.extend(sound_args(&source, output, false));
     args.push(output.to_string());
