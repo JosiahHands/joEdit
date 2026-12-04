@@ -382,6 +382,92 @@ fn kokoro_model() -> Result<std::sync::Arc<std::sync::Mutex<ort::session::Sessio
     })
 }
 
+// ---------- Text that can be spoken ----------
+
+// Emoji and pictographs (🎉 😀 ⭐ ✔), their skin tones, joiners and variation selectors, and flags: a voice
+// would read their names aloud ("party popper"), so they are left out.
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32,
+        0x1F000..=0x1FAFF   // emoji, flags (regional indicators), skin tones, symbols and pictographs
+        | 0x2600..=0x27BF   // weather, signs, dingbats (☀ ✔ ✨)
+        | 0x2B00..=0x2BFF   // arrows and stars (⭐ ⬆)
+        | 0x2300..=0x23FF   // ⌚ ⌛ ⏰
+        | 0x200D            // zero-width joiner
+        | 0x20E3            // keycap
+        | 0xFE00..=0xFE0F   // variation selectors
+        | 0xE0000..=0xE007F // tags (subdivision flags)
+    )
+}
+
+// A letter of the Latin alphabet (with accents): the script every Kokoro voice reads.
+fn is_latin_letter(c: char) -> bool {
+    c.is_alphabetic() && (c.is_ascii() || matches!(c as u32, 0xC0..=0x24F | 0x1E00..=0x1EFF))
+}
+
+// The script of a letter outside the Latin alphabet, for messages.
+fn script_name(c: char) -> &'static str {
+    match c as u32 {
+        0x0370..=0x03FF => "Greek",
+        0x0400..=0x04FF => "Cyrillic",
+        0x0590..=0x05FF => "Hebrew",
+        0x0600..=0x06FF | 0x0750..=0x077F => "Arabic",
+        0x0900..=0x097F => "Devanagari",
+        0x0E00..=0x0E7F => "Thai",
+        0x3040..=0x30FF => "Japanese",
+        0xAC00..=0xD7AF | 0x1100..=0x11FF => "Korean",
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF => "Chinese",
+        _ => "another script",
+    }
+}
+
+/// The text a voice can say: emoji left out, and (for Kokoro, whose voices read the Latin alphabet) words in other
+/// scripts left out with a warning. Text that is mostly in another script is refused with what to use instead.
+/// Answers the text and the warnings.
+fn speakable(text: &str, voice: &str, kokoro: bool) -> Result<(String, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let without_emoji: String = text.chars().map(|c| if is_emoji(c) { ' ' } else { c }).collect();
+    if without_emoji != text {
+        warnings.push("Emoji were left out (a voice would read their names).".to_string());
+    }
+    let mut kept = without_emoji;
+    if kokoro {
+        let letters = kept.chars().filter(|c| c.is_alphabetic()).count();
+        let other: Vec<char> = kept.chars().filter(|c| c.is_alphabetic() && !is_latin_letter(*c)).collect();
+        if !other.is_empty() {
+            let script = script_name(other[0]);
+            if other.len() * 2 > letters {
+                bail!(
+                    "This text is mostly in {script}, which the Kokoro voices cannot speak ({voice} speaks {}). Kokoro speaks English, Spanish, French, Italian and Portuguese. On macOS, --engine say with a voice for that language works (see: {CLI} voice voices).",
+                    language_name(voice)
+                );
+            }
+            // A few words in another script: left out, word by word.
+            let words: Vec<&str> = kept.split_whitespace().collect();
+            let (foreign, own): (Vec<&str>, Vec<&str>) = words.into_iter().partition(|w| w.chars().any(|c| c.is_alphabetic() && !is_latin_letter(c)));
+            warnings.push(format!("Left out words in {script}, which {voice} cannot speak: {}", foreign.join(" ")));
+            kept = own.join(" ");
+        }
+    }
+    let kept = kept.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    if !kept.chars().any(char::is_alphanumeric) {
+        bail!("There is nothing to say: the text has no words a voice can read.");
+    }
+    Ok((kept, warnings))
+}
+
+// The language a Kokoro voice speaks, for messages.
+fn language_name(voice: &str) -> &'static str {
+    match voice.chars().next() {
+        Some('a') => "American English",
+        Some('b') => "British English",
+        Some('e') => "Spanish",
+        Some('f') => "French",
+        Some('i') => "Italian",
+        Some('p') => "Portuguese",
+        _ => "English",
+    }
+}
+
 // Kokoro says up to about 500 sounds at once, so long text is spoken in pieces: paragraphs, then sentences.
 fn pieces(text: &str) -> Vec<String> {
     let sentence_end = pattern(r"(?<=[.!?…])\s+");
@@ -406,7 +492,11 @@ fn kokoro_generate(sounds: &str, voice: &str, speed: f64) -> Result<Vec<f32>> {
     use ort::value::Tensor;
     let vocabulary = kokoro_vocabulary()?;
     // The sounds' numbers, at most 510 of them, between two 0s (Kokoro's start and end mark "$").
-    let mut ids: Vec<i64> = sounds.chars().filter_map(|sound| vocabulary.get(&sound).copied()).take(510).collect();
+    // kokoro_speak splits text so this always fits; nothing is ever cut off without a word.
+    let mut ids: Vec<i64> = sounds.chars().filter_map(|sound| vocabulary.get(&sound).copied()).collect();
+    if ids.len() > 510 {
+        bail!("Too many sounds to say at once ({}; at most 510).", ids.len());
+    }
     ids.insert(0, 0);
     ids.push(0);
     // The voice's style for this many sounds.
@@ -429,32 +519,136 @@ fn kokoro_generate(sounds: &str, voice: &str, speed: f64) -> Result<Vec<f32>> {
 // Speak text with a Kokoro voice. Returns 24000-per-second mono sound.
 fn kokoro_speak(text: &str, voice: &str, speed: f64) -> Result<Vec<f32>> {
     require_model("kokoro")?;
+    let vocabulary = kokoro_vocabulary()?;
     let mut all = Vec::new();
     for piece in pieces(text) {
-        let sounds = match voice.chars().next() {
-            Some('a') | Some('b') => english_sounds(&piece, voice.starts_with('a'))?,
-            _ => other_sounds(&piece, espeak_language(voice))?,
-        };
-        all.extend(kokoro_generate(&sounds, voice, speed)?);
-        all.extend(std::iter::repeat_n(0.0, (24000.0 * 0.15_f64).round() as usize)); // a short breath between pieces
+        let parts = sound_parts(&piece, voice, &vocabulary)?;
+        let last = parts.len() - 1;
+        for (n, sounds) in parts.iter().enumerate() {
+            all.extend(kokoro_generate(sounds, voice, speed)?);
+            // A short breath between pieces; a shorter one where a long sentence was split.
+            let pause: f64 = if n == last { 0.15 } else { 0.06 };
+            all.extend(std::iter::repeat_n(0.0, (24000.0 * pause).round() as usize));
+        }
     }
     Ok(all)
 }
 
-// The time of every word: Whisper listens to the speech, then the script's own spelling is used when the words line up.
-fn word_times(speech: &str, text: &str, voice: &str, output: &str) -> Result<usize> {
-    crate::areas::listen::transcribe(speech, output, "base", language(voice))?;
-    let mut transcript = read_json(output)?;
+// The most sounds Kokoro says at once (it reads up to 510; a little room is kept).
+const MOST_SOUNDS: usize = 480;
+
+// A piece of text as one or more runs of sounds that each fit Kokoro. A piece with too many sounds (a long
+// sentence without a full stop) is split at the comma, semicolon or dash nearest its middle, else at the
+// space nearest its middle, and each half is checked again.
+fn sound_parts(text: &str, voice: &str, vocabulary: &std::collections::HashMap<char, i64>) -> Result<Vec<String>> {
+    let sounds = match voice.chars().next() {
+        Some('a') | Some('b') => english_sounds(text, voice.starts_with('a'))?,
+        _ => other_sounds(text, espeak_language(voice))?,
+    };
+    if sounds.chars().filter(|c| vocabulary.contains_key(c)).count() <= MOST_SOUNDS {
+        return Ok(vec![sounds]);
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let middle = text.len() / 2;
+    let nearest = |is_break: &dyn Fn(char) -> bool| chars.iter().filter(|(at, c)| is_break(*c) && *at > 0 && *at + c.len_utf8() < text.len()).min_by_key(|(at, _)| at.abs_diff(middle)).map(|(at, c)| at + c.len_utf8());
+    let Some(split) = nearest(&|c| matches!(c, ',' | ';' | ':' | '—' | '–')).or_else(|| nearest(&|c| c == ' ')) else {
+        bail!("A word is too long to say: \"{}\".", text.chars().take(60).collect::<String>());
+    };
+    let (first, second) = text.split_at(split);
+    let mut parts = sound_parts(first.trim(), voice, vocabulary)?;
+    parts.extend(sound_parts(second.trim(), voice, vocabulary)?);
+    Ok(parts)
+}
+
+// The time of every word of the script: Whisper listens to the speech, and its words are lined up with the
+// script's, so every word keeps the script's own spelling ("joEdit", "3.0.0") with the time it was said.
+// output: words.json, or a .srt/.vtt subtitle file. Answers how many words.
+fn word_times(speech: &str, text: &str, language: &str, output: &str) -> Result<usize> {
+    use crate::areas::listen::{self, Segment, Transcript, Word};
+    let heard_file = path_string(std::path::Path::new(speech).with_extension("words.json"));
+    listen::transcribe(speech, &heard_file, "base", language)?;
+    let heard: Transcript = read_json_as(&heard_file)?;
     let script: Vec<&str> = text.split_whitespace().collect();
-    let count = transcript["words"].as_array().map_or(0, Vec::len);
-    if script.len() == count {
-        for (word, spelled) in transcript["words"].as_array_mut().into_iter().flatten().zip(&script) {
-            word["word"] = json!(spelled);
+    let words: Vec<Word> = line_up(&script, &heard.words).into_iter().zip(&script).map(|((start, end), word)| Word { word: word.to_string(), start, end, speaker: None }).collect();
+    // Sentences: a new one after . ? ! or a pause longer than 0.8 s.
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut first = 0;
+    for n in 0..words.len() {
+        let ends = words[n].word.ends_with(['.', '?', '!']) || words.get(n + 1).is_none_or(|next| next.start - words[n].end > 0.8);
+        if ends {
+            let text = words[first..=n].iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ");
+            segments.push(Segment { start: words[first].start, end: words[n].end, text });
+            first = n + 1;
         }
-        transcript["text"] = json!(script.join(" "));
+    }
+    let count = words.len();
+    let transcript = Transcript { language: heard.language, text: script.join(" "), words, segments };
+    let format = extension(output);
+    if format == "srt" || format == "vtt" {
+        std::fs::write(output, listen::subtitle_text(&transcript.words, &format, 42))?;
+    } else {
         std::fs::write(output, json_pretty(&transcript))?;
     }
     Ok(count)
+}
+
+// The words as compared: lowercase letters and digits only ("joEdit," → "joedit").
+fn plain(word: &str) -> String {
+    word.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// When each script word was said, from the words a speech-to-text model heard: (start, end) for each script word.
+/// Words that match exactly are anchors (the longest common run of words). Between anchors, the script's words
+/// share the time of the heard words there, in proportion to their length, so a word heard as two ("joEdit" as
+/// "Joe Edit") or a number said as several words ("3.0.0") still gets the right moment.
+pub fn line_up(script: &[&str], heard: &[crate::areas::listen::Word]) -> Vec<(f64, f64)> {
+    let (s, h): (Vec<String>, Vec<String>) = (script.iter().map(|w| plain(w)).collect(), heard.iter().map(|w| plain(&w.word)).collect());
+    // Longest common subsequence of the words (a table of lengths, then walked back to the pairs).
+    let mut table = vec![vec![0u32; h.len() + 1]; s.len() + 1];
+    for i in (0..s.len()).rev() {
+        for j in (0..h.len()).rev() {
+            table[i][j] = if !s[i].is_empty() && s[i] == h[j] { table[i + 1][j + 1] + 1 } else { table[i + 1][j].max(table[i][j + 1]) };
+        }
+    }
+    let mut anchors = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < s.len() && j < h.len() {
+        if !s[i].is_empty() && s[i] == h[j] {
+            anchors.push((i, j));
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let mut times = vec![(0.0, 0.0); script.len()];
+    let end_of_speech = heard.last().map_or(0.0, |w| w.end);
+    // Each stretch between anchors (and before the first and after the last).
+    let (mut si, mut hj, mut clock) = (0, 0, heard.first().map_or(0.0, |w| w.start));
+    for &(ai, aj) in anchors.iter().chain(std::iter::once(&(script.len(), heard.len()))) {
+        let (from, to) = if hj < aj {
+            (heard[hj].start, heard[aj - 1].end)
+        } else {
+            let next = heard.get(aj).map_or(end_of_speech, |w| w.start);
+            (clock, next.max(clock))
+        };
+        let lengths: Vec<f64> = script[si..ai].iter().map(|w| plain(w).chars().count().max(1) as f64).collect();
+        let total: f64 = lengths.iter().sum();
+        let mut at = from;
+        for (k, length) in lengths.iter().enumerate() {
+            let next = at + (to - from) * length / total;
+            times[si + k] = (round(at), round(next));
+            at = next;
+        }
+        if ai < script.len() {
+            times[ai] = (heard[aj].start, heard[aj].end);
+            clock = heard[aj].end;
+        }
+        (si, hj) = (ai + 1, aj + 1);
+    }
+    times
 }
 
 /// Speak text into a sound file. Answers { engine, ... }.
@@ -464,36 +658,49 @@ pub fn speak(output: &str, text: &str, options: &SpeakOptions) -> Result<Answer>
         bail!("Give the words to say with --text (or --file script.txt).");
     }
     let engine = options.engine.as_deref().unwrap_or("kokoro");
+    if engine != "kokoro" && engine != "say" {
+        bail!("Unknown engine \"{engine}\". Engines: kokoro (the default), say (macOS).");
+    }
     let speed = options.speed.unwrap_or(1.0);
+    if !(0.5..=2.0).contains(&speed) {
+        bail!("--speed must be between 0.5 (slower) and 2 (faster), got {}.", json_text(&speed));
+    }
     with_temp_dir(|folder| {
         let raw = file_in(folder, if engine == "say" { "speech.aiff" } else { "speech.wav" });
         let mut result = Answer::new();
         result.insert("engine".into(), json!(engine));
-        if engine == "say" {
+        let (spoken, warnings, language) = if engine == "say" {
             if !has_program("say") {
                 bail!("The say engine is only on macOS. Use the kokoro engine (the default).");
             }
+            let (spoken, warnings) = speakable(text, "say", false)?;
             let mut args = Vec::new();
             if let Some(voice) = &options.voice {
                 args.extend(strings!["-v", voice]);
             }
-            args.extend(strings!["-r", js_round(180.0 * speed), "-o", raw, text]);
+            args.extend(strings!["-r", js_round(180.0 * speed), "-o", raw, spoken]);
             run("say", &args)?;
             result.insert("voice".into(), json!(options.voice.as_deref().unwrap_or("default")));
+            (spoken, warnings, "") // the say voice's language is found by listening
         } else {
             let voice_name = options.voice.as_deref().unwrap_or("af_heart");
             if voice(voice_name).is_none() {
                 bail!("Unknown voice \"{voice_name}\". See: {CLI} voice voices");
             }
-            let speech = kokoro_speak(text, voice_name, speed)?;
+            let (spoken, warnings) = speakable(text, voice_name, true)?;
+            let speech = kokoro_speak(&spoken, voice_name, speed)?;
             crate::areas::sound::write_wav(&raw, std::slice::from_ref(&speech), 24000)?;
             result.insert("voice".into(), json!(voice_name));
-            result.insert("duration".into(), json!(round(speech.len() as f64 / 24000.0)));
-            if let Some(words) = &options.words {
-                result.insert("words".into(), json!(word_times(&raw, text, voice_name, words)?));
-            }
+            (spoken, warnings, language(voice_name))
+        };
+        if let Some(words) = &options.words {
+            result.insert("words".into(), json!(word_times(&raw, &spoken, language, words)?));
         }
         ffmpeg(&strings!["-i", raw, output])?;
+        result.insert("duration".into(), json!(round(probe(output)?.duration())));
+        if !warnings.is_empty() {
+            result.insert("warnings".into(), json!(warnings));
+        }
         Ok(result)
     })
 }
@@ -528,6 +735,20 @@ pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64
     if text.trim().is_empty() {
         bail!("Give the words to say with --text (or --file script.txt).");
     }
+    for (name, value) in [("emotion", emotion), ("pace", pace)] {
+        if !(0.0..=1.0).contains(&value) {
+            bail!("--{name} must be between 0 and 1, got {}.", json_text(&value));
+        }
+    }
+    // The sample: speech of 5-20 seconds works best; under 2 seconds there is too little of the voice.
+    let sample_info = probe(sample)?;
+    if sample_info.audio().is_none() {
+        bail!("The voice sample \"{sample}\" has no sound.");
+    }
+    let length = sample_info.duration();
+    if length < 2.0 {
+        bail!("The voice sample is {} s long: give 5-20 seconds of clear speech.", round(length));
+    }
     let made = with_temp_dir(|folder| {
         let prepared = file_in(folder, "sample.wav");
         ffmpeg(&strings!["-i", sample, "-ac", "1", "-ar", "24000", prepared])?;
@@ -550,6 +771,9 @@ pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64
     std::fs::write(&consent_file, record + "\n")?;
     let mut result = answer(made)?;
     result.insert("consentFile".into(), json!(consent_file));
+    if length > 30.0 {
+        result.insert("note".into(), json!(format!("The sample is {} s long; 5-20 seconds of clear speech works best.", round(length))));
+    }
     Ok(result)
 }
 
@@ -565,6 +789,13 @@ pub fn stems(input: &str, folder: &str, only: &str, model: &str) -> Result<Answe
     if !only.is_empty() && !STEMS.contains(&only) {
         bail!("--only must be one of: {}", STEMS.join(", "));
     }
+    if probe(input)?.audio().is_none() {
+        bail!("\"{input}\" has no sound to split.");
+    }
+    // The pack runs in its own folder, so it gets the full path of the output folder.
+    let given_folder = folder;
+    std::fs::create_dir_all(given_folder)?;
+    let folder = &path_string(dunce::canonicalize(given_folder)?);
     let result = with_temp_dir(|temp| {
         let prepared = file_in(temp, "music.wav");
         ffmpeg(&strings!["-i", input, "-vn", "-ac", "2", "-ar", "44100", prepared])?;
@@ -574,7 +805,7 @@ pub fn stems(input: &str, folder: &str, only: &str, model: &str) -> Result<Answe
     let mut measured = answer(result)?;
     let files = measured.shift_remove("stems").unwrap_or(Value::Null);
     let mut start = Answer::new();
-    start.insert("folder".into(), json!(folder));
+    start.insert("folder".into(), json!(given_folder));
     if only.is_empty() {
         let names: Vec<String> = files.as_object().map(|f| f.keys().cloned().collect()).unwrap_or_default();
         start.insert("stems".into(), json!(names));

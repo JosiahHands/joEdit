@@ -406,6 +406,214 @@ fn batch_converts_a_folder_of_pictures() {
 }
 
 #[test]
+fn batch_never_writes_over_the_originals_and_skips_pictures_it_cannot_read() {
+    setup();
+    let folder = file("batch-mixed");
+    fs::create_dir_all(&folder).unwrap();
+    paint(&file("batch-mixed/a.png"), 40, 20, |_, _| RED);
+    paint(&file("batch-mixed/b.png"), 20, 40, |_, _| BLUE);
+    fs::write(file("batch-mixed/broken.png"), b"not a picture").unwrap();
+    fs::write(file("batch-mixed/logo.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="#00ff00"/></svg>"##).unwrap();
+    let before = fs::read(file("batch-mixed/a.png")).unwrap();
+    // The same folder for input and output is refused, and nothing is touched.
+    let same = cli(&["picture", "batch", &folder, &folder, "--format", "jpg"]);
+    assert_eq!(same.code, 1);
+    assert!(same.stderr.contains("originals"), "{}", same.stderr);
+    assert_eq!(fs::read(file("batch-mixed/a.png")).unwrap(), before);
+    // One unreadable picture is skipped; an SVG (which cannot be written) becomes a .jpg.
+    let result = ok_json(&["picture", "batch", &folder, &file("batch-mixed-out"), "--aspect", "1:1", "--width", "10", "--quality", "50"]);
+    assert_eq!(result["count"], 3);
+    assert_eq!(result["skipped"][0]["file"], "broken.png");
+    assert_eq!(info(&file("batch-mixed-out/a.png")), picture_info(10, 10, "PNG"));
+    assert_eq!(info(&file("batch-mixed-out/logo.jpg")), picture_info(10, 10, "JPEG"));
+    // Two pictures that would get the same name both keep theirs.
+    paint(&file("batch-mixed/a.bmp"), 20, 20, |_, _| WHITE);
+    ok(&["picture", "batch", &folder, &file("batch-mixed-webp"), "--format", "webp"]);
+    assert!(fs::metadata(file("batch-mixed-webp/a.webp")).is_ok() && fs::metadata(file("batch-mixed-webp/a-png.webp")).is_ok());
+}
+
+#[test]
+fn webp_keeps_see_through_parts_and_quality() {
+    setup();
+    paint(&file("dot-webp.png"), 64, 64, |x, y| if in_circle(x, y, 32.0, 32.0, 20.0) { RED } else { CLEAR });
+    ok(&["picture", "convert", &file("dot-webp.png"), &file("dot.webp"), "--quality", "90"]);
+    assert_eq!(info(&file("dot.webp")), picture_info(64, 64, "WEBP"));
+    // Read with the image library (ffmpeg's own WebP reader does not read see-through WebP).
+    let made = image::open(file("dot.webp")).unwrap().to_rgba8();
+    assert_eq!(made.get_pixel(2, 2).0[3], 0);
+    let middle = made.get_pixel(32, 32).0;
+    assert!(middle[0] > 240 && middle[1] < 20 && middle[3] == 255, "{middle:?}");
+}
+
+#[test]
+fn info_reports_the_upright_size_of_a_photo_stored_sideways() {
+    setup();
+    // A 40x20 JPEG with EXIF orientation 6 (turn 90° clockwise to show it): every command sees it as 20x40.
+    paint(&file("wide.png"), 40, 20, |x, _| if x < 20 { RED } else { BLUE });
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image::open(file("wide.png")).unwrap().to_rgb8()).unwrap();
+    // APP1 Exif segment with one IFD entry: Orientation (0x0112) = 6, inserted after the SOI marker.
+    let tiff: Vec<u8> = [b"MM\x00\x2a\x00\x00\x00\x08\x00\x01".as_slice(), b"\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00", b"\x00\x00\x00\x00"].concat();
+    let mut app1 = vec![0xFF, 0xE1];
+    app1.extend(((tiff.len() + 8) as u16).to_be_bytes());
+    app1.extend(b"Exif\x00\x00");
+    app1.extend(&tiff);
+    let rotated: Vec<u8> = [&jpeg[..2], &app1[..], &jpeg[2..]].concat();
+    fs::write(file("sideways.jpg"), rotated).unwrap();
+    assert_eq!(info(&file("sideways.jpg")), picture_info(20, 40, "JPEG"));
+    ok(&["picture", "convert", &file("sideways.jpg"), &file("upright.png")]);
+    assert_eq!(info(&file("upright.png")), picture_info(20, 40, "PNG"));
+}
+
+#[test]
+fn sizes_are_checked_before_any_work() {
+    setup();
+    let refused = |args: &[&str], words: &str| {
+        let run = cli(args);
+        assert_eq!(run.code, 1, "{args:?} should fail");
+        assert!(run.stderr.contains(words), "{args:?}: {}", run.stderr);
+    };
+    refused(&["picture", "resize", &file("in.png"), &file("x.png"), "--width", "-100"], "1 or more");
+    refused(&["picture", "resize", &file("in.png"), &file("x.png"), "--width", "0.4"], "1 or more");
+    refused(&["picture", "resize", &file("in.png"), &file("x.png"), "--width", "100000", "--height", "100000"], "at most 16384");
+    refused(&["picture", "crop", &file("in.png"), &file("x.png"), "--x", "700", "--y", "0", "--width", "10", "--height", "10"], "outside");
+    refused(&["picture", "text", &file("in.png"), &file("x.png"), "--text", "hi", "--size", "-10"], "--size");
+    refused(&["picture", "animate", &file("in.png"), &file("x.mp4"), "--fps", "0"], "--fps");
+    refused(&["picture", "animate", &file("in.png"), &file("x.mp4"), "--duration", "-1"], "--duration");
+    // A crop that starts outside keeps the part that overlaps the picture.
+    ok(&["picture", "crop", &file("in.png"), &file("overlap.png"), "--x", "-50", "--y", "0", "--width", "100", "--height", "100"]);
+    assert_eq!(info(&file("overlap.png")), picture_info(50, 100, "PNG"));
+    // An odd video size goes up to an even one, and the result says so.
+    let result = ok_json(&["picture", "animate", &file("in.png"), &file("odd.mp4"), "--duration", "0.5", "--width", "161", "--height", "91"]);
+    assert!(result["note"].as_str().unwrap().contains("162x92"), "{result}");
+    let details = video::info(&file("odd.mp4")).unwrap();
+    assert_eq!((details.width, details.height), (162, 92));
+}
+
+#[test]
+fn compose_shadow_and_glow_do_not_draw_a_see_through_picture_twice() {
+    setup();
+    // A half see-through red square on white. A white shadow or glow is invisible on white, so the square's middle
+    // must look exactly as it does without one (drawing the picture again would make it solid red).
+    paint(&file("half.png"), 60, 60, |_, _| [255, 0, 0, 128]);
+    let design = json!({
+        "width": 400, "height": 100, "background": "#FFFFFF",
+        "layers": [
+            { "image": "half.png", "x": 20, "y": 20 },
+            { "image": "half.png", "x": 120, "y": 20, "shadow": 30, "shadowColor": "#FFFFFF" },
+            { "image": "half.png", "x": 220, "y": 20, "glow": 20, "glowColor": "#FFFFFF" },
+            { "image": "half.png", "x": 320, "y": 20, "shadow": 30 },
+        ],
+    });
+    fs::write(file("half.json"), design.to_string()).unwrap();
+    ok(&["picture", "compose", &file("half.json"), &file("half-out.png")]);
+    let plain = rgba(&file("half-out.png"), Some("1x1+50+50"));
+    for x in [150, 250] {
+        let other = rgba(&file("half-out.png"), Some(&format!("1x1+{x}+50")));
+        for c in 0..3 {
+            assert!((i32::from(plain[c]) - i32::from(other[c])).abs() <= 2, "x {x}: {other:?} vs plain {plain:?}");
+        }
+    }
+    // A dark shadow still shows, below the square.
+    let c = channels(&pixel(&file("half-out.png"), 350, 88));
+    assert!(c[0] < 250.0, "no shadow: {c:?}");
+}
+
+#[test]
+fn compose_text_in_a_box_svg_backgrounds_and_misspelt_keys() {
+    setup();
+    fs::write(file("bg.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#0000ff"/></svg>"##).unwrap();
+    // Centred text with a width sits in the middle of its box (x is the box's left edge).
+    let design = json!({
+        "background": "bg.svg",
+        "layers": [{ "text": "II", "x": 100, "y": 30, "width": 100, "size": 40, "color": "#FFFFFF", "align": "center" }],
+    });
+    fs::write(file("boxed.json"), design.to_string()).unwrap();
+    let result = ok_json(&["picture", "compose", &file("boxed.json"), &file("boxed.png")]);
+    assert_eq!((result["width"].as_u64(), result["height"].as_u64()), (Some(200), Some(100)));
+    assert_eq!(pixel(&file("boxed.png"), 10, 10), "srgb(0,0,255)"); // the SVG background
+    let left_half = mean(&file("boxed.png"), Some("100x60+0+20"));
+    let right_half = mean(&file("boxed.png"), Some("100x60+100+20"));
+    assert!(right_half > left_half + 0.02, "the text is not in its box: {left_half} {right_half}");
+    fs::write(file("typo.json"), json!({ "layers": [{ "color": "red", "width": 10, "height": 10, "sise": 3 }] }).to_string()).unwrap();
+    let typo = cli(&["picture", "compose", &file("typo.json"), &file("x.png")]);
+    assert!(typo.stderr.contains("unknown key \"sise\"") && typo.stderr.contains("size"), "{}", typo.stderr);
+}
+
+#[test]
+fn compose_gradients_ellipses_outlines_and_text_that_shrinks_to_its_box() {
+    setup();
+    let design = json!({
+        "width": 300, "height": 200, "background": "#FFFFFF",
+        "layers": [
+            { "gradient": ["#000000", "#FFFFFF"], "angle": 0, "x": 0, "y": 0, "width": 300, "height": 50 },
+            { "shape": "ellipse", "color": "#FF0000", "x": 0, "y": 60, "width": 100, "height": 100, "stroke": "#0000FF", "strokeWidth": 8 },
+            { "text": "Supercalifragilisticexpialidocious", "x": 150, "y": 60, "width": 140, "height": 60, "size": 80, "color": "#000000" },
+        ],
+    });
+    fs::write(file("shapes.json"), design.to_string()).unwrap();
+    ok(&["picture", "compose", &file("shapes.json"), &file("shapes.png")]);
+    // The gradient goes from black on the left to white on the right.
+    let (left, right) = (channels(&pixel(&file("shapes.png"), 5, 25)), channels(&pixel(&file("shapes.png"), 295, 25)));
+    assert!(left[0] < 20.0 && right[0] > 235.0, "{left:?} {right:?}");
+    assert_eq!(pixel(&file("shapes.png"), 50, 110), "srgb(255,0,0)"); // inside the ellipse
+    assert_eq!(pixel(&file("shapes.png"), 3, 63), "srgb(255,255,255)"); // the corner of its box stays empty
+    assert_eq!(pixel(&file("shapes.png"), 50, 62), "srgb(0,0,255)"); // its outline
+    // The long word was made smaller to fit its box: nothing is drawn right of it.
+    assert!(mean(&file("shapes.png"), Some("8x60+292+60")) > 0.99, "the text runs out of its box");
+    assert!(mean(&file("shapes.png"), Some("140x60+150+60")) < 0.97, "no text in the box");
+    fs::write(file("bad-gradient.json"), json!({ "layers": [{ "gradient": ["red"], "width": 10, "height": 10 }] }).to_string()).unwrap();
+    assert!(cli(&["picture", "compose", &file("bad-gradient.json"), &file("x.png")]).stderr.contains("2 or more colors"));
+}
+
+#[test]
+fn grade_and_effects_keep_see_through_parts() {
+    setup();
+    paint(&file("dot-grade.png"), 100, 100, |x, y| if in_circle(x, y, 50.0, 50.0, 30.0) { RED } else { CLEAR });
+    ok(&["picture", "grade", &file("dot-grade.png"), &file("dot-noir.png"), "--look", "noir"]);
+    assert_eq!(rgba(&file("dot-noir.png"), Some("1x1+3+3"))[3], 0);
+    let middle = channels(&pixel(&file("dot-noir.png"), 50, 50));
+    assert!((middle[0] - middle[1]).abs() < 3.0, "not graded: {middle:?}");
+    ok(&["picture", "effects", &file("dot-grade.png"), &file("dot-fx.png"), "--vignette", "0.5", "--letterbox", "2.39"]);
+    assert_eq!(rgba(&file("dot-fx.png"), Some("1x1+3+50"))[3], 0); // see-through beside the dot
+    assert_eq!(pixel(&file("dot-fx.png"), 50, 2), "srgb(0,0,0)"); // the bars are solid black
+    // Strength 0 is the picture unchanged.
+    ok(&["picture", "grade", &file("in.png"), &file("noir0.png"), "--look", "noir", "--strength", "0"]);
+    assert_eq!(rgba(&file("noir0.png"), None), rgba(&file("in.png"), None));
+}
+
+#[test]
+fn cutout_finds_no_subject_in_a_plain_picture() {
+    if !has_model("cutout") {
+        return skip("cutout model not installed");
+    }
+    setup();
+    paint(&file("plain-gray.png"), 320, 240, |_, _| [128, 128, 128, 255]);
+    let result = ok_json(&["picture", "cutout", &file("plain-gray.png"), &file("plain-cut.png")]);
+    assert_eq!(result["subject"], false, "{result}");
+    assert!(result["coverage"].as_f64().unwrap() < 0.05, "{result}");
+    let ball = ok_json(&["picture", "cutout", &subject(), &file("ball-cut.png")]);
+    assert_eq!(ball["subject"], true, "{ball}");
+    // A half see-through subject stays half see-through (never more solid than it was).
+    paint(&file("half-ball.png"), 320, 240, |x, y| if in_circle(x, y, 160.0, 120.0, 70.0) { [255, 0, 0, 128] } else { [255, 255, 255, 255] });
+    ok(&["picture", "cutout", &file("half-ball.png"), &file("half-ball-cut.png")]);
+    assert!(rgba(&file("half-ball-cut.png"), Some("1x1+160+120"))[3] <= 129);
+}
+
+#[test]
+fn generate_gives_exactly_the_size_asked_for() {
+    if !has_pack("image") {
+        return skip("image pack not installed");
+    }
+    setup();
+    let result = ok_json(&["picture", "generate", &file("made-odd.png"), "--prompt", "a blue cup", "--width", "300", "--height", "270", "--steps", "2", "--seed", "3"]);
+    assert_eq!(info(&file("made-odd.png")), picture_info(300, 270, "PNG"));
+    assert_eq!((result["width"].as_f64(), result["height"].as_f64()), (Some(300.0), Some(270.0)));
+    assert!(result["rendered"].is_string(), "{result}");
+    assert_eq!(cli(&["picture", "generate", &file("x.png"), "--prompt", "a cup", "--width", "10"]).code, 1);
+}
+
+#[test]
 fn errors_missing_file_missing_flag_unknown_command() {
     setup();
     assert_eq!(cli(&["picture", "resize", &file("nope.png"), &file("x.png"), "--width", "10"]).code, 1);

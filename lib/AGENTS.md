@@ -60,7 +60,7 @@ Everything works the same on all three; `doctor` shows what this computer has an
 
 **picture** (Skia)
 ```
-info <in>                                   → width, height, format
+info <in>                                   → width, height (upright, as every command sees it), format
 resize <in> <out> [--width N] [--height N]  give one value to keep the shape
 crop <in> <out> --x N --y N --width N --height N
 rotate <in> <out> --degrees N               clockwise, any angle
@@ -71,7 +71,8 @@ text <in> <out> --text "words" [--x] [--y] [--size 32] [--color white] [--font I
 fit <in> <out> [--aspect 9:16] [--width N] [--height N] [--focus smart|center|top|bottom|left|right]   crop to a shape, keeping what matters
 compose <design.json> <out> [--brand brand.json]   a designed picture from layers (thumbnails, posters, slides)
 batch <folder> <out-folder> [--width] [--height] [--aspect 1:1] [--format webp|jpg|png|avif] [--quality]
-grade | effects                             same looks and effects as video (below)
+                                            → count, skipped (pictures that could not be read, with why)
+grade | effects                             same looks and effects as video (below); see-through parts stay see-through
 animate <in> <out.mp4> [--duration 5] [--motion zoom-in|zoom-out|pan-left|pan-right|pan-up|pan-down|none] [--amount 0.15]   slow camera move over a still
 convert <in> <out> [--quality 1..100]       e.g. .png → .jpg
 generate <out.png> --prompt "..." [--width 1024] [--height 1024] [--seed N] [--steps 9]   new picture from a description
@@ -84,10 +85,14 @@ parallax <in> <out.mp4> [--motion dolly|orbit|pan-left|pan-right|rise|fall] [--d
 - `compose` draws a JSON design. Each layer is one of `image`, `text` or `color` (a rectangle), with `x`, `y`, `width`, `height`, `fit` (cover|contain|fill), `opacity`, `blend` (multiply, screen, overlay …), `rotate`, `radius` (rounded corners), `shadow`/`shadowColor`, and text styling (`size`, `font`, `weight`, `color`, `stroke`, `shadow`, `box`, `align`, `maxWidth`). Colors and fonts can be brand names (`"accent"`, `"heading"`):
   `{"width": 1280, "height": 720, "background": "photo.jpg", "layers": [{"color": "#00000088", "x": 0, "y": 560, "width": 1280, "height": 160}, {"text": "Big news", "x": 640, "y": 590, "size": 72, "align": "center", "font": "heading", "color": "accent"}, {"image": "logo.png", "x": 1140, "y": 30, "width": 110, "height": 110, "fit": "contain"}]}`
 - On an `image` layer, `shadow`, `glow`/`glowColor` and `outline`/`outlineColor` (pixels) follow the picture's own shape, so a `cutout` gets a sticker edge or a halo: `{"image": "cut.png", "x": 250, "y": 60, "height": 500, "outline": 8, "glow": 30, "glowColor": "#00E0FF"}`.
+- A `text` layer with a `width` sits in that box like an image (`x`, `y` = its top-left; `align` places the lines inside it, and they wrap at the width). With a `height` too, the text shrinks until it fits the box (long headlines never run off). Without a `width`, `x` is the point the text is aligned to.
+- Shapes: a layer with a `color` or a `gradient` (2+ colors, top to bottom; `angle` 0 = left to right) and no image or text is a rectangle (`radius` rounds it) or, with `"shape": "ellipse"`, an ellipse. `stroke` and `strokeWidth` give it an outline. A gradient from `"#00000000"` to `"#000000CC"` darkens the bottom of a photo so a title reads. The `background` can be a color, `"none"` or a picture (SVG too). A misspelt key (`"colour"`) is an error that names the closest one.
 - `fit --focus smart` keeps the most detailed, eye-catching part when changing shape.
-- `generate` (`install image`, Z-Image Turbo) makes photoreal or illustrated pictures in seconds on Apple Silicon or an NVIDIA GPU. Describe the subject, setting, light, lens and style in plain words (`"studio portrait, soft window light, 85mm, film grain"`). The same `--seed` and prompt give the same picture, so you can change one word and compare. It renders short text in the picture well.
+- `generate` (`install image`, Z-Image Turbo) makes photoreal or illustrated pictures in seconds on Apple Silicon or an NVIDIA GPU. Describe the subject, setting, light, lens and style in plain words (`"studio portrait, soft window light, 85mm, film grain"`). The same `--seed` and prompt give the same picture, so you can change one word and compare. It renders short text in the picture well. The picture is exactly `--width` x `--height` (64-4096): the model draws in blocks of 16 pixels, so it draws a little bigger and the middle is kept (`rendered` says what it drew).
+- `batch` never writes over the originals (the output folder must be another folder). Pictures it cannot read are listed under `skipped` and the rest are still done. `.heic` and `.svg` become `.jpg` (`.png` if see-through) unless `--format` is given. It uses every processor core.
+- Sizes are checked before any work: 1-16384 pixels a side for pictures. Videos (`animate`, `parallax`) need even sizes, so an odd one goes up by one and the result's `note` says so.
 - `upscale` (`install upscaler`) restores detail when enlarging: old photos, small web pictures, generated pictures before printing. `--style art` is tuned for drawings, anime and graphics.
-- `cutout` (`install cutout`) keeps hair and fine edges. Put the subject on a new background with `compose`, or use `--mask` to grade or blur only the subject or the background.
+- `cutout` (`install cutout`) keeps hair and fine edges. Put the subject on a new background with `compose`, or use `--mask` to grade or blur only the subject or the background. The result has `coverage` (how much of the picture is subject, 0..1) and `subject` (false when the model found no clear subject, so little or nothing was kept). Parts already see-through stay see-through. The model needs about 9 GB of memory while it runs, so on a small computer run one cutout at a time.
 - `depth` (`install depth`) is the base for parallax, fake depth of field, fog, and near/far masks.
 - `parallax` (`install depth`) brings a still to life far more than `animate`: a slow `dolly` push in, an `orbit` sway, or a sideways pan. `--amount` above 1 moves more but starts to stretch the edges of near objects; check a frame. `--depth` reuses a map you already made.
 
@@ -170,15 +175,18 @@ compare <pic1> <pic2> <out.png>             → difference 0..1, plus a picture 
 colors <picture|video> [--count 6] [--swatch out.png]   → main colors (hex) and their share of the picture
 find <video|picture|folder> --query "a dog on a beach" [--top 5] [--every 1] [--sheet out.png]   search by meaning
 objects <picture|video> [--what person,car] [--min 0.5] [--every 1] [--draw boxes.png]   80 kinds of things, with boxes
-faces <picture|video> [--min 0.6] [--every 1] [--draw boxes.png]
+faces <picture|video> [--min 0.7] [--every 1] [--draw boxes.png]
 read <picture|video> [--every 1] [--draw boxes.png]   the text in it (signs, slides, screens), with boxes and times
 track <video> <track.json> [--what person|face|car|dog|...] [--every 0.2] [--draw track.png]   follow one thing through a video
 index <folder> [--output index.json] [--every 2] [--only cuts,colors,things,faces,text,speech,sounds]   one JSON log of all the footage
 ```
-- `find` (`install vision`) searches what footage shows, not what it is called: `"close-up of hands typing"`, `"crowd cheering"`, `"logo on a white background"`. Each match has the best `time` and the whole moment (`start`–`end`), ready for `video trim` or a movie scene's `from`/`to`. Scores only mean something relative to each other within one search. Frames are cached in `.joedit-cache/`, so further searches of the same footage take seconds.
+- `sheet`, `strip` and `colors` take frames from the picture's own length, so a video whose sound goes on after the picture ends still works (a moment with no frame shows the last one, labelled "held").
+- `find` (`install vision`) searches what footage shows, not what it is called: `"close-up of hands typing"`, `"crowd cheering"`, `"logo on a white background"`. Each match has the best `time` and the whole moment (`start`–`end`), ready for `video trim` or a movie scene's `from`/`to`. Scores only mean something relative to each other within one search (so one picture alone gives no useful score). Frames are cached in `.joedit-cache/`, so further searches of the same footage take seconds. In a folder, files that cannot be read are listed under `skipped` and the rest are searched.
+- `read` on a video reads a frame only when it differs from the last frame read (reading takes about 2 s a frame), so slides, titles and still shots are quick.
+- `objects`/`faces --draw` keep labels from covering each other. `faces` counts a face from `--min 0.7` (lower finds faces turned away, and more hands and patterns that only look like faces).
 - `objects` and `track` need `install objects` (`--what face` needs `install faces`); `read` needs `install read`. `objects` knows the 80 everyday COCO kinds (person, car, dog, cup, laptop …); for anything else (a guitar pick, a logo, a character) use `find` with words, or `video reframe --follow` for the main subject.
 - `track` saves `{label, width, height, every, points: [{time, x, y, width, height}]}`: the main thing's box every `--every` seconds, smoothed. Use it in a movie layer's `track` to make text or a picture follow it, or to steer your own crops and effects.
-- `index` uses whichever AI models are installed and skips files that have not changed since the last run. It prints progress per file to stderr. `--only` picks parts (e.g. `--only cuts,speech` for a quick pass). Each file gets `steady` moments (long stretches without change). Text that is only a letter or two is left out, and speech is only transcribed where there is sound that is speech or singing, so the log does not invent words.
+- `index` uses whichever AI models are installed and skips files that have not changed since the last run. It prints progress per file to stderr. `--only` picks parts (e.g. `--only cuts,speech` for a quick pass). Pictures and videos have the same shape: `things` is `[{label, most, moments}]` and `faces` is `{most, moments}` (`most`: how many at once; `moments` only for videos, the stretches that last more than one check). Text that is only a letter or two is left out, and speech is only transcribed where there is sound that is speech or singing, and only kept when it has more than one word, so the log does not invent words.
 - `colors` gives a palette to match titles, captions and brand colors to the footage.
 
 **listen**: sound as numbers, text and pictures
@@ -304,8 +312,8 @@ voices                                      → Kokoro voices (with descriptions
 clone <out.wav> --sample voice.wav --text "..." --consent "who agreed, and when" [--emotion 0.5] [--pace 0.5]
 stems <music> <folder> [--only vocals|drums|bass|other]   → vocals.wav drums.wav bass.wav other.wav
 ```
-- `speak` uses Kokoro (`install kokoro`): natural voices in American and British English, plus Spanish, French, Italian and Portuguese. Good picks: `af_heart` (warm), `am_michael` (warm male), `bm_george` (classic narrator), `af_bella` (lively). `--words` saves the time of every word, ready for `video captions --transcript`. `--engine say` uses the built-in macOS voices.
-- `clone` (`install clone`, Chatterbox) speaks new words in the voice of a 5–20 second sample. It needs `--consent` with a sentence about whose voice it is and that they agreed; that statement is saved in `<out>.consent.txt` (with a fingerprint of the sample) and in the file's metadata, and the speech carries Chatterbox's inaudible watermark. `--emotion` 0.25 (calm) … 1 (very expressive).
+- `speak` uses Kokoro (`install kokoro`): natural voices in American and British English, plus Spanish, French, Italian and Portuguese. Good picks: `af_heart` (warm), `am_michael` (warm male), `bm_george` (classic narrator), `af_bella` (lively). `--words` saves the time of every word, ready for `video captions --transcript` (or a `.srt`/`.vtt` file); every word keeps the script's own spelling (names like "joEdit", numbers like "3.0.0"). `--engine say` uses the built-in macOS voices (any language they have). `--speed` is 0.5-2. Emoji are left out (a voice would read their names). Kokoro voices read the Latin alphabet: a few words in another script are left out with a warning, and text mostly in another script (Japanese, Arabic …) is refused with what to use instead. Long sentences are spoken whole: a sentence too long to say at once is split at a comma or a space.
+- `clone` (`install clone`, Chatterbox) speaks new words in the voice of a 5–20 second sample. It needs `--consent` with a sentence about whose voice it is and that they agreed; that statement is saved in `<out>.consent.txt` (with a fingerprint of the sample) and in the file's metadata, and the speech carries Chatterbox's inaudible watermark. `--emotion` 0.25 (calm) … 1 (very expressive); `--emotion` and `--pace` are 0..1. A sample under 2 seconds, or with no sound, is refused.
 - `stems` (`install stems`, Demucs) splits any song or video sound. `--only vocals` gives `vocals.wav` and `without-vocals.wav`: voice isolation from noisy footage, karaoke backing tracks, remixes, or ducking a song's music under new speech.
 
 **music**: write music as a score, or generate whole songs
@@ -356,18 +364,19 @@ A score is JSON. You decide every note, so the music fits the film exactly (leng
 ```
 render <scene.py> <out.mp4|.mov|.webm|.png> [--duration 4] [--frame 1] [--width 1920] [--height 1080] [--fps 30]
        [--engine eevee|cycles] [--samples N] [--draft] [--transparent]
-title <out.mp4|.png> --text "TITLE" [--subtitle "..."] [--color "#hex"] [--background "#hex"] [--font BebasNeue] [--brand brand.json] [--duration 4]
+title <out.mp4|.png> --text "TITLE" [--subtitle "..."] [--color "#hex"] [--background "#hex"] [--font "Bebas Neue"] [--brand brand.json] [--duration 4]
 turntable <model.glb|.gltf|.obj|.fbx|.stl|.ply> <out.mp4> [--duration 6] [--turns 1] [--background "#hex"]
 ```
 A scene is a short Python script. It starts with a dark sky, a camera looking at the middle and soft studio lights (each replaced as soon as your script makes its own), and has these ready to use:
 ```python
 shape(kind, location=(0,0,0), size=1, rotation=(0,0,0), material=None, bevel=0)   # cube sphere cylinder cone torus plane monkey
-text3d(text, size=1, depth=0.15, bevel=0.02, font="BebasNeue", material=None, location=(0,0,0), rotation=(90,0,0))
+text3d(text, size=1, depth=0.15, bevel=0.02, font="Bebas Neue", material=None, location=(0,0,0), rotation=(90,0,0))   # font: joEdit's name or a .ttf/.otf path
 load(path, size=2.0, location=(0,0,0))     # import a model, scaled to `size` meters and standing on the ground
 material(color="#FFFFFF", metal=0, rough=0.4, glow=0, glass=False)
 ground(color, reflect=0, shadow_only=False)   sky(color, top=None, strength=1)
 studio_light(style="soft")                 # soft bright dramatic sunset cool
 camera(location=(0,-8,2), target=(0,0,0.5), lens=50)
+color_view("Standard")                     # colors exactly as given; the default "AgX" softens highlights but dulls colors
 orbit_camera(target, radius=8, height=2, turns=1)
 keyframe(obj, "location" | "rotation_euler" | "scale", {1: value, seconds(2): value}, ease=True)
 FPS, FRAMES, WIDTH, HEIGHT, seconds(s), hex_color("#hex"), bpy   # bpy = all of Blender's Python API
@@ -387,7 +396,8 @@ orbit_camera(radius=7, height=2.5, turns=0.25)
 - `eevee` renders in seconds and looks great. `cycles` traces real light (glass, caustics, soft shadows); its first render on a machine compiles GPU code for a few minutes, after that it is quick. `--draft` (half size, few samples) is for checking motion; `render` to a `.png` with `--frame N` checks one moment.
 - An error in the script comes back with the script's own line number. What the script `print`s comes back under `printed` (and with the error), handy for measuring a scene from Python.
 - `--frame N` with a `.png` renders frame N of a scene that is `--duration` long, so `FRAMES` and `seconds()` mean the same as in the video.
-- `--transparent` with `.mov`, `.webm` or `.png` keeps only the objects, ready to lay over video (with `--engine cycles`, `ground(shadow_only=True)` keeps their shadows too).
+- `--transparent` with `.mov`, `.webm` or `.png` keeps only the objects, ready to lay over video (with `--engine cycles`, `ground(shadow_only=True)` keeps their shadows too). A `.jpg` cannot be see-through, so it is refused.
+- `title` and `turntable` show colors exactly (`#FFFFFF` is white, brand colors match 2D titles and cards). `title --brand` uses the brand's colors, its heading font for the title and its body font and text color for the subtitle; a long subtitle is made smaller to fit. Fonts are joEdit's by name (`"Bebas Neue"`, `"Montserrat"`, `"Inter"`, `"Playfair Display"`, `"JetBrains Mono"`), an installed font by its file name (`"Arial"`), or a `.ttf`/`.otf` path. An unknown font, or text the font has no letters for (Arabic or Chinese in a Latin font), is an error rather than empty boxes.
 - Ideas: 3D logo reveals (`title`), product spins from a model (`turntable`), charts as 3D bars (`shape("cube")` scaled by data), a generated picture on a `plane` as a backdrop, exporting what you build (`bpy.ops.export_scene.gltf(filepath=...)`) for Three.js pages.
 
 **top level**
