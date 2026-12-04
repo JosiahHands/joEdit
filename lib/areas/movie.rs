@@ -582,6 +582,42 @@ fn fx_set(set: &Option<FxSet>) -> String {
     }
 }
 
+// fx settings measured in pixels (and their defaults): a draft is a third of the size, so they are made a third
+// as big, and the draft looks like a small copy of the film (grain as fine, blurs as soft).
+const PIXEL_SETTINGS: &[(&str, &str, f64)] = &[
+    ("grain", "size", 1.5),
+    ("bloom", "radius", 16.0),
+    ("dream", "radius", 20.0),
+    ("blur", "radius", 8.0),
+    ("chromatic", "offset", 6.0),
+    ("scanlines", "spacing", 3.0),
+    ("pixelate", "size", 16.0),
+    ("halftone", "size", 8.0),
+    ("tilt-shift", "radius", 10.0),
+];
+
+// The fx settings, scaled for a draft. Grain is also fainter there: a full-size film's grain, seen at a third of
+// the size, averages out.
+fn fx_settings(effects: &Fx, ctx: &Ctx) -> Result<IndexMap<String, String>> {
+    let mut set = fx::parse_set(&fx_set(&effects.set))?;
+    if ctx.unit >= 1.0 {
+        return Ok(set);
+    }
+    let names = effect_list(&effects.effect);
+    let mut scaled: Vec<(&str, &str, f64)> = PIXEL_SETTINGS.to_vec();
+    scaled.push(("grain", "strength", 0.12));
+    for (effect, setting, default) in scaled {
+        if !names.iter().any(|name| name == effect) {
+            continue;
+        }
+        let key = format!("{effect}.{setting}");
+        let given = set.get(&key).or_else(|| set.get(setting)).map(|value| js_number(value)).filter(|value| value.is_finite());
+        let value = given.unwrap_or(default) * ctx.unit;
+        set.insert(key, num(round_to(value, 4)));
+    }
+    Ok(set)
+}
+
 // One value of a keyframe by name.
 fn key_value(key: &Key, name: &str) -> Option<f64> {
     match name {
@@ -1231,7 +1267,7 @@ fn fit_filter(ctx: &Ctx, fit: &str) -> String {
 fn sdr_filter(clip: &str) -> String {
     let args = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "default=noprint_wrappers=1:nokey=1", clip];
     match run("ffprobe", &args).unwrap_or_default().trim() {
-        "smpte2084" | "arib-std-b67" => "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,".into(),
+        "smpte2084" | "arib-std-b67" => "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,".into(),
         _ => String::new(),
     }
 }
@@ -1498,7 +1534,6 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
         return Ok((output, true));
     }
     let SceneSource { source, sound, made } = scene_source(scene, n, start, duration, ctx)?;
-mark("scene-source"); // TIMING
     let Source { inputs, graphs, cwd } = source;
     let (mut inputs, mut graphs) = (inputs, ending_with(&graphs, HOLD, "v"));
     let (width, height, fps) = (ctx.width, ctx.height, ctx.fps);
@@ -1589,7 +1624,6 @@ mark("scene-source"); // TIMING
         }
     }
     move_file(&partial, &output)?;
-mark("scene-done"); // TIMING
     Ok((output, false))
 }
 
@@ -1760,18 +1794,12 @@ fn pipe_frames(source: &Source, writer: &[String], length: f64, ctx: &Ctx, mut w
         let failed = &failed;
         let encoder = scope.spawn(move || write_frames(writer, count, &ctx.temp, to_encode, spare_out, failed));
         let drawn = (|| -> Result<()> {
-            let (mut waited, mut worked, mut sent) = (0.0, 0.0, 0.0); // TIMING
-            let mut clock = Instant::now(); // TIMING
             for (index, frame) in frames.iter().enumerate() {
-                waited += clock.elapsed().as_secs_f64(); clock = Instant::now(); // TIMING
                 let pixels = work(frame?, index as f64 / ctx.fps)?;
-                worked += clock.elapsed().as_secs_f64(); clock = Instant::now(); // TIMING
                 if done.send(pixels).is_err() {
                     break; // the encoder stopped: its error says why
                 }
-                sent += clock.elapsed().as_secs_f64(); clock = Instant::now(); // TIMING
             }
-            mark(&format!("pipe {count} frames: waited {waited:.2} worked {worked:.2} sent {sent:.2}")); // TIMING
             Ok(())
         })();
         failed.store(drawn.is_err(), Ordering::Relaxed);
@@ -2016,7 +2044,7 @@ fn frame_pass(
     let steps = match effects {
         Some(effects) => {
             let lut = effects.lut.as_ref().map(|lut| path_from(&ctx.base, lut));
-            fx::prepare_effects(&fx_names(effects, &ctx.base), &fx::parse_set(&fx_set(&effects.set))?, lut.as_deref())?
+            fx::prepare_effects(&fx_names(effects, &ctx.base), &fx_settings(effects, ctx)?, lut.as_deref())?
         }
         None => Vec::new(),
     };
@@ -2483,7 +2511,6 @@ fn scene_sound_clips(movie: &Movie, lengths: &[f64], scene_sound: &str, length: 
 // Music (duck: true) dips a moment before anyone speaks, in the scenes or the voice-over, and comes back after.
 fn mix_sound(movie: &Movie, tracks: &[Track], lengths: &[f64], scene_sound: &str, length: f64, output: &str, ctx: &Ctx) -> Result<()> {
     let mut clips = scene_sound_clips(movie, lengths, scene_sound, length)?;
-mark("classify"); // TIMING
     for track in tracks {
         let role = if track.duck == Some(true) { "music" } else { "voice" };
         clips.push(track_clip(track, path_from(&ctx.base, &track.file), role));
@@ -2493,10 +2520,8 @@ mark("classify"); // TIMING
     }
     let raw = ctx.temp_file("mix.wav");
     sound::mix_clips(&clips, &raw, &MixOptions { length: Some(length), duck: None })?;
-mark("mixclips"); // TIMING
     // Set to the online standard loudness (silent movies stay silent).
     sound::normalize(&raw, output)?;
-mark("normalize"); // TIMING
     Ok(())
 }
 
@@ -2512,15 +2537,16 @@ fn sfx_file(effect: &SfxSpec, ctx: &Ctx) -> Result<String> {
     Ok(file)
 }
 
-// Picture and sound together. The picture is copied as it is (no re-encoding). The sound is held under `ceiling`
-// dB (a limiter at 4x the sample rate, so peaks between samples count too) and compressed once (AAC).
-fn mux(picture: &str, sound: &str, output: &str, length: f64, ceiling: f64) -> Result<()> {
-    let limit = 10f64.powf(ceiling / 20.0).clamp(0.0625, 1.0);
-    let limiter = format!("aresample=192000,alimiter=limit={}:attack=1:release=50:level=false,aresample=48000", round_to(limit, 4));
-    ffmpeg(&strings![
-        "-i", picture, "-i", sound, "-map", "0:v", "-map", "1:a:0", "-af", limiter, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart", "-t", num(round_to(length, 3)), output
-    ])
+// Picture and sound together. The picture is copied as it is (no re-encoding); the sound is compressed once (AAC),
+// held under `ceiling` dB when given (a limiter at 4x the sample rate, so peaks between samples count too).
+fn mux(picture: &str, sound: &str, output: &str, length: f64, ceiling: Option<f64>) -> Result<()> {
+    let mut args = strings!["-i", picture, "-i", sound, "-map", "0:v", "-map", "1:a:0"];
+    if let Some(ceiling) = ceiling {
+        let limit = 10f64.powf(ceiling / 20.0).clamp(0.0625, 1.0);
+        args.extend(strings!["-af", format!("aresample=192000,alimiter=limit={}:attack=1:release=50:level=false,aresample=48000", round_to(limit, 4))]);
+    }
+    args.extend(strings!["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-t", num(round_to(length, 3)), output]);
+    ffmpeg(&args)
 }
 
 // The movie's music: its file, and the exact beat times of a composed score.
@@ -2706,7 +2732,6 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         if music.is_some() {
             backing = music;
         }
-mark("scenes"); // TIMING
         let segments: Vec<String> = results.iter().map(|(file, _)| file.clone()).collect();
         let cached = results.iter().filter(|(_, cached)| *cached).count();
 
@@ -2758,7 +2783,6 @@ mark("scenes"); // TIMING
             let moments = (|| -> Result<PictureMoments> {
                 if let Some(joined) = &joined {
                     let words = if captions_on(&movie) { caption_words(&movie, &scene_sound, length, spoken.as_ref(), &ctx)? } else { Vec::new() };
-mark("words"); // TIMING
                     let given = caption_settings(&movie).transcript.is_some();
                     if let Some(last) = words.iter().map(|w| w.end).reduce(f64::max).filter(|end| given && *end > length + 0.5) {
                         warnings.push(format!(
@@ -2769,7 +2793,6 @@ mark("words"); // TIMING
                     }
                     let partial = ctx.temp_file("picture.mp4");
                     finish_picture(&movie, joined, &partial, length, &tidy_words(words, length), &ctx)?;
-mark("finished"); // TIMING
                     move_file(&partial, &picture_file)?; // only finished pictures go into the cache
                 }
                 // The picture's part of the check (every frame read) is saved with the cached picture.
@@ -2777,7 +2800,6 @@ mark("finished"); // TIMING
                     Ok(moments) => Ok(moments),
                     Err(_) => {
                         let moments = picture_moments(&picture_file)?;
-mark("moments"); // TIMING
                         fs::write(&moments_file, json_text(&moments))?;
                         Ok(moments)
                     }
@@ -2812,20 +2834,17 @@ mark("moments"); // TIMING
             }
         }
 
-        // 4. Picture and sound together. AAC can overshoot a little: if the finished sound peaks above -1.2 dB,
-        // it is limited lower and put in again (sound only, quick).
-        mux(&picture_file, &mixed, output, length, -2.0)?;
-mark("mux"); // TIMING
+        // 4. Picture and sound together. The mix was limited with room for AAC; if the finished sound still peaks
+        // above -1.2 dB, it is limited lower and put in again (sound only, quick).
+        mux(&picture_file, &mixed, output, length, None)?;
         let peak = listen::loudness(output)?.peak;
         if peak > -1.2 {
-            mux(&picture_file, &mixed, output, length, -2.0 - (peak + 1.5))?;
-mark("remux"); // TIMING
+            mux(&picture_file, &mixed, output, length, Some(-2.0 - (peak + 1.5)))?;
         }
 
         // 5. Quality check. A picture that holds still inside a title, canvas, page, color or unmoving picture scene,
         // or is black inside a color scene, is how it was designed; so is silence where nothing was meant to sound.
         let report = check(output, Some(moments))?;
-mark("check"); // TIMING
         let designed = designed_scenes(&movie, &lengths);
         let quiet = quiet_by_design(&movie, &lengths, &tracks, length, &ctx)?;
         // A film with nothing to hear (no video scenes, audio, sfx, music or voice-over) is silent on purpose.
@@ -3157,6 +3176,3 @@ pub fn commands() -> Commands {
         ),
     ])
 }
-
-static TIMING_START: LazyLock<Instant> = LazyLock::new(Instant::now); // TIMING
-fn mark(what: &str) { if std::env::var_os("JOEDIT_TIMING").is_some() { eprintln!("{:.2} {what}", TIMING_START.elapsed().as_secs_f64()); } } // TIMING

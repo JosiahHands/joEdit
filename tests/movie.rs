@@ -366,3 +366,210 @@ fn validate_explains_speed_reframe_and_film_layers() {
     );
     has_all(&errors(&bad), &["speed and reframe are for video scenes", r"speed is between 0\.1", r#"reframe is "follow""#, "track"]);
 }
+
+// ---------- v3.0 fixes ----------
+
+// The loudness (mean dB) of one band of a file's sound from `from` to `to` seconds.
+fn band_level(path: &str, hz: u32, from: f64, to: f64) -> f64 {
+    let filter = format!("atrim={from}:{to},bandpass=f={hz}:width_type=q:w=8,volumedetect");
+    let output = std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-hide_banner", "-i", path, "-af", &filter, "-f", "null", "-"]).output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    regex::Regex::new(r"mean_volume: (-?[\d.]+) dB").unwrap().captures(&log).unwrap_or_else(|| panic!("no level in {path}"))[1].parse().unwrap()
+}
+
+// How many video frames a file holds (decoded, not guessed from its length).
+fn frames_in(path: &str) -> usize {
+    let output = std::process::Command::new(joedit::core::shared::FFMPEG.as_str())
+        .args(["-loglevel", "error", "-i", path, "-map", "0:v", "-vf", "scale=8:8", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    output.stdout.len() / 64
+}
+
+#[test]
+fn validate_catches_sound_timing_sizes_colors_and_layouts() {
+    let dir = folder("movie-bad4", &["sound.mp3"]);
+    let bad = write(
+        &dir,
+        "bad4.json",
+        &json!({
+            "size": "1921x1081",
+            "scenes": [
+                { "color": "notacolor", "duration": 1, "volume": -1 },
+                { "title": "Hi", "layout": { "align": "diagonal", "size": -5 }, "text": [{ "text": "x", "layout": { "animation": "spin" } }] },
+                { "color": "red", "layout": { "align": "left" }, "speech": "yes" },
+            ],
+            "audio": [{ "file": "sound.mp3", "at": -3, "pan": 4, "from": 2, "to": 1 }],
+            "sfx": [{ "type": "whoosh", "at": -1 }],
+            "captions": { "style": "pop", "glow": true, "animation": "wobble", "margin": 0.9 },
+            "voiceover": { "text": "hello", "at": -1 },
+        }),
+    );
+    has_all(
+        &errors(&bad),
+        &[
+            "even numbers",
+            r#"unknown color "notacolor""#,
+            r#"scene 1: "volume""#,
+            r#"align "diagonal""#,
+            r#""size" is the text size"#,
+            r#"animation "spin""#,
+            "layout is for title scenes",
+            "speech is true",
+            r#"audio 1: "at" is seconds from the start of the film, 0 or more \(to start partway into the file, use "from"\)"#,
+            r#"audio 1: "pan""#,
+            r#"audio 1: "to" must be after "from""#,
+            r#"sfx 1: "at""#,
+            r#"captions: unknown key "glow""#,
+            r#"animation "wobble""#,
+            r#"captions: "margin""#,
+            r#"voiceover: "at""#,
+        ],
+    );
+}
+
+#[test]
+fn loud_music_passes_the_movies_own_peak_check() {
+    // A square wave at full scale: its peaks between samples go over 0 dB unless the mix is limited for AAC.
+    let dir = folder("movie-peaks", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.99*sgn(sin(2*PI*220*t))':s=48000:d=5", &at(&dir, "loud.wav")]);
+    let movie = write(&dir, "peaks.json", &json!({ "size": "160x90", "scenes": [{ "color": "#203040", "duration": 4 }], "music": { "file": "loud.wav", "volume": 1, "fadeOut": 0 } }));
+    let video_file = at(&dir, "peaks.mp4");
+    let result = ok_json(&["movie", "render", &movie, &video_file]);
+    let level = ok_json(&["listen", "loudness", &video_file]);
+    assert!(level["peak"].as_f64().unwrap() <= -1.0, "{level}");
+    assert_eq!(result["check"]["passed"], true, "{}", result["check"]);
+}
+
+#[test]
+fn a_canvas_scene_renders_again_when_a_module_it_imports_changes() {
+    let dir = folder("movie-imports", &[]);
+    fs::write(at(&dir, "helper.mjs"), "export const COLOR = \"#ff0000\";\n").unwrap();
+    let draw = "import { COLOR } from \"./helper.mjs\";\nexport default function draw(ctx, t, info) { ctx.fillStyle = COLOR; ctx.fillRect(0, 0, info.width, info.height); }\n";
+    fs::write(at(&dir, "draw.mjs"), draw).unwrap();
+    let movie = write(&dir, "imports.json", &json!({ "size": "160x90", "scenes": [{ "canvas": "draw.mjs", "duration": 1 }] }));
+    let video_file = at(&dir, "imports.mp4");
+    let still = at(&dir, "imports.png");
+    assert_eq!(ok_json(&["movie", "render", &movie, &video_file])["rendered"], 1);
+    frame_at(&video_file, 0.5, &still);
+    assert!(rgb(&still, 80, 45)[0] > 200.0);
+    fs::write(at(&dir, "helper.mjs"), "export const COLOR = \"#0000ff\";\n").unwrap();
+    let again = ok_json(&["movie", "render", &movie, &video_file]);
+    assert_eq!(again["rendered"], 1, "a changed import must render the scene again: {again}");
+    frame_at(&video_file, 0.5, &still);
+    let c = rgb(&still, 80, 45);
+    assert!(c[2] > 200.0 && c[0] < 60.0, "still the old color: {c:?}");
+}
+
+#[test]
+fn music_ducks_under_speech_but_not_under_b_roll_sound() {
+    // The music is a 440 Hz tone; the scene's own sound is noise around 3 kHz. Steady noise (wind, traffic) is not
+    // speech, so the music stays up; noise that comes in short bursts like syllables is, and so is "speech": true.
+    let dir = folder("movie-duck", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=8", &at(&dir, "music.wav")]);
+    for (name, gate) in [("steady", "1"), ("bursts", "lt(mod(t,0.25),0.1)")] {
+        let noise = format!("aevalsrc='0.8*(2*random(0)-1)*{gate}':s=48000:d=6");
+        let output = at(&dir, &format!("{name}.mp4"));
+        run_ffmpeg(&[
+            "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=160x90:r=30:d=6", "-f", "lavfi", "-i", &noise,
+            "-af", "bandpass=f=3000:width_type=q:w=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", &output,
+        ]);
+    }
+    // How far the music sits over the scene's sound, in dB, from 1 to 5 seconds.
+    let music_over_scene = |scene: Value, name: &str| {
+        let film = json!({ "size": "160x90", "scenes": [scene], "music": { "file": "music.wav", "volume": 0.5, "fadeOut": 0 } });
+        let movie = write(&dir, &format!("{name}.json"), &film);
+        let video_file = at(&dir, &format!("{name}-out.mp4"));
+        ok(&["movie", "render", &movie, &video_file]);
+        band_level(&video_file, 440, 1.0, 5.0) - band_level(&video_file, 3000, 1.0, 5.0)
+    };
+    let b_roll = music_over_scene(json!({ "video": "steady.mp4" }), "broll");
+    let told = music_over_scene(json!({ "video": "steady.mp4", "speech": true }), "told");
+    let bursts = music_over_scene(json!({ "video": "bursts.mp4" }), "bursts");
+    let bursts_off = music_over_scene(json!({ "video": "bursts.mp4", "speech": false }), "bursts-off");
+    assert!(b_roll - told > 6.0, "B-roll sound ducked the music: {b_roll} dB vs {told} dB when it is speech");
+    assert!(bursts_off - bursts > 6.0, "speech-like sound did not duck the music: {bursts} dB vs {bursts_off} dB");
+}
+
+#[test]
+fn designed_silence_is_expected_and_the_film_look_leaves_graphics_alone() {
+    let dir = folder("movie-look", &["in.png", "in.mp4"]);
+    let film = json!({
+        "size": "320x180",
+        "look": "noir",
+        "scenes": [{ "color": "#ff0000", "duration": 3 }, { "image": "in.png", "motion": "none", "duration": 1 }, { "video": "in.mp4" }],
+    });
+    let movie = write(&dir, "look.json", &film);
+    let video_file = at(&dir, "look.mp4");
+    let result = ok_json(&["movie", "render", &movie, &video_file]);
+    // The color card and the picture are silent by design: listed as expected, not as a problem.
+    let check = &result["check"];
+    assert!(!check["problems"].as_array().unwrap().iter().any(|p| p["problem"].as_str().unwrap().contains("silence")), "{check}");
+    assert!(check["expected"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("silence")), "{check}");
+    // noir is black and white: the picture scene loses its red, the color card (a graphic) keeps it.
+    let still = at(&dir, "look.png");
+    frame_at(&video_file, 1.0, &still);
+    let card = rgb(&still, 160, 90);
+    assert!(card[0] > 200.0 && card[1] < 60.0, "the color card was graded: {card:?}");
+    frame_at(&video_file, 3.5, &still);
+    let picture = rgb(&still, 40, 150);
+    assert!((picture[0] - picture[1]).abs() < 25.0, "the picture scene did not take the look: {picture:?}");
+}
+
+#[test]
+fn caption_words_never_linger_and_picture_scenes_have_every_frame() {
+    let dir = folder("movie-captions", &["in.png"]);
+    // A transcript word that "lasts" 9 seconds (a transcriber can do that over music) is shown for at most 1.5 s.
+    fs::write(at(&dir, "words.json"), json!({ "words": [{ "word": "HELLO", "start": 0.2, "end": 9 }] }).to_string()).unwrap();
+    let film = json!({
+        "size": "320x180",
+        "scenes": [{ "color": "black", "duration": 4 }, { "image": "in.png", "motion": "zoom-in", "duration": 2 }],
+        "captions": { "transcript": "words.json", "style": "bold", "size": 40, "background": "none" },
+    });
+    let movie = write(&dir, "captions.json", &film);
+    let video_file = at(&dir, "captions.mp4");
+    ok_json(&["movie", "render", &movie, &video_file]);
+    let still = at(&dir, "captions.png");
+    frame_at(&video_file, 0.8, &still);
+    let shown = mean(&still, None);
+    frame_at(&video_file, 3.0, &still);
+    let later = mean(&still, None);
+    assert!(shown > later + 0.01, "the word is still on screen after 1.5 s ({shown} then {later})");
+    // 4 + 2 seconds at 30 fps: every frame is there (a picture scene used to lose its last frame).
+    assert_eq!(frames_in(&video_file), 180);
+}
+
+#[test]
+fn hdr_footage_is_tone_mapped_to_the_movies_colors() {
+    // A clip of the color #b04030 stored as HDR (PQ, BT.2020, 10-bit), like phone and camera footage.
+    let dir = folder("movie-hdr", &[]);
+    let to_pq = "zscale=tin=bt709:min=bt709:pin=bt709:rin=tv:t=smpte2084:m=bt2020nc:p=bt2020:r=tv:npl=100,format=yuv420p10le";
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xb04030:s=320x180:r=30:d=1", "-vf", to_pq, "-c:v", "libx265",
+        "-x265-params", "log-level=error", "-color_trc", "smpte2084", "-color_primaries", "bt2020", "-colorspace", "bt2020nc", &at(&dir, "hdr.mp4"),
+    ]);
+    let movie = write(&dir, "hdr.json", &json!({ "size": "320x180", "scenes": [{ "video": "hdr.mp4" }] }));
+    let video_file = at(&dir, "hdr-out.mp4");
+    ok(&["movie", "render", &movie, &video_file]);
+    let still = at(&dir, "hdr.png");
+    frame_at(&video_file, 0.5, &still);
+    let c = rgb(&still, 160, 90);
+    for (got, want) in c.iter().zip([176.0, 64.0, 48.0]) {
+        assert!((got - want).abs() < 25.0, "HDR colors not mapped: {c:?} (want about 176, 64, 48)");
+    }
+}
+
+#[test]
+fn title_scenes_and_text_take_layout_options() {
+    let dir = folder("movie-layout", &["in.png"]);
+    let film = json!({
+        "size": "320x180",
+        "scenes": [
+            { "title": "Left and top", "duration": 1.5, "layout": { "align": "left", "position": "top", "animation": "fade", "size": 30 } },
+            { "image": "in.png", "duration": 1.5, "text": [{ "text": "Name", "duration": 1, "layout": { "animation": "fade", "accent": "#00ff00" } }] },
+        ],
+    });
+    let movie = write(&dir, "layout.json", &film);
+    let result = ok_json(&["movie", "render", &movie, &at(&dir, "layout.mp4")]);
+    near(result["duration"].as_f64().unwrap(), 3.0, 0.05);
+}
