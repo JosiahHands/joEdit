@@ -1074,7 +1074,26 @@ fn make_font_collection() -> FontCollection {
         if let Ok(bytes) = fs::read(FONTS.join(file))
             && let Some(typeface) = system.new_from_data(skia_safe::Data::new_copy(&bytes), None)
         {
-            own.register_typeface(typeface, Some(*family));
+            // Variable fonts (Inter, Montserrat …) hold every weight in one file: register one instance per weight,
+            // so weight 800 draws bold instead of the file's default weight.
+            let weight = skia_safe::FourByteTag::from_chars('w', 'g', 'h', 't');
+            let axis = typeface.variation_design_parameters().unwrap_or_default().into_iter().find(|a| a.tag == weight);
+            match axis {
+                Some(axis) => {
+                    for w in (100..=900).step_by(100) {
+                        let value = (w as f32).clamp(axis.min, axis.max);
+                        let coordinates = [skia_safe::font_arguments::variation_position::Coordinate { axis: weight, value }];
+                        let position = skia_safe::font_arguments::VariationPosition { coordinates: &coordinates };
+                        let arguments = skia_safe::FontArguments::new().set_variation_design_position(position);
+                        if let Some(instance) = typeface.clone_with_arguments(&arguments) {
+                            own.register_typeface(instance, Some(*family));
+                        }
+                    }
+                }
+                None => {
+                    own.register_typeface(typeface, Some(*family));
+                }
+            }
         }
     }
     let mut collection = FontCollection::new();
@@ -2242,7 +2261,11 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
             "kokoro",
             model(
                 "onnx-community/Kokoro-82M-v1.0-ONNX",
-                strings!["config.json", "tokenizer.json", "tokenizer_config.json", "onnx/model.onnx"],
+                // The model, plus one small file per voice (voices/af_heart.bin …).
+                strings!["config.json", "tokenizer.json", "tokenizer_config.json", "onnx/model.onnx"]
+                    .into_iter()
+                    .chain(crate::areas::voice::VOICES.iter().map(|(name, _)| format!("voices/{name}.bin")))
+                    .collect(),
                 "voice speak, movie voiceover: natural voices in English, Spanish, French, Italian and Portuguese. 330 MB",
                 "Apache-2.0",
             ),
@@ -2394,7 +2417,10 @@ pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Re
 pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Session>>> {
     let path = require_model(name)?.join(file);
     load_model(&format!("onnx:{}", path.display()), || {
+        // On the CPU, like Transformers.js did: ort's default hands models to CoreML on macOS, which can stall for minutes.
         let session = ort::session::Session::builder(&onnx_environment()?)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
             .map_err(|e| anyhow!("{e}"))?
             .commit_from_file(&path)
             .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;

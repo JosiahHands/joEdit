@@ -584,12 +584,18 @@ pub fn keep_only(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<f64> {
 pub const FILLERS: &[&str] = &["um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm"];
 
 /// Options for `remove_fillers` (repeats: also cut stutters; default true).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FillerOptions {
     pub transcript: Option<String>,
     pub words: Option<Vec<String>>,
     pub repeats: bool,
     pub model: Option<String>,
+}
+
+impl Default for FillerOptions {
+    fn default() -> Self {
+        FillerOptions { transcript: None, words: None, repeats: true, model: None }
+    }
 }
 
 /// Cut filler words ("um", "uh") and stutters ("I I think" → "I think") out of speech, using the word times.

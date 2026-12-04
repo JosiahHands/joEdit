@@ -438,7 +438,7 @@ pub fn speak(output: &str, text: &str, options: &SpeakOptions) -> Result<Answer>
                 bail!("Unknown voice \"{voice_name}\". See: {CLI} voice voices");
             }
             let speech = kokoro_speak(text, voice_name, speed)?;
-            crate::areas::sound::write_wav(&raw, &[speech.clone()], 24000)?;
+            crate::areas::sound::write_wav(&raw, std::slice::from_ref(&speech), 24000)?;
             result.insert("voice".into(), json!(voice_name));
             result.insert("duration".into(), json!(round(speech.len() as f64 / 24000.0)));
             if let Some(words) = &options.words {

@@ -179,7 +179,6 @@ fn feel_swing_moves_the_off_beats_natural_playing_drifts_a_few_ms_the_same_seed_
 }
 
 #[test]
-#[ignore = "needs sound::write_wav (sound.rs) and listen::beats (listen.rs), being written in parallel"]
 fn compose_plays_the_score_in_time() {
     if !has_instruments() {
         return skip("instruments asset missing");
@@ -194,7 +193,6 @@ fn compose_plays_the_score_in_time() {
 }
 
 #[test]
-#[ignore = "needs sound::write_wav, render_audio, audio_buffer, drive_curve (sound.rs) and listen::bands, beats (listen.rs), being written in parallel"]
 fn compose_a_plucked_guitar_through_a_metal_amp_has_bite_and_stems_saves_each_part() {
     if !has_instruments() {
         return skip("instruments asset missing");
@@ -236,7 +234,6 @@ fn compose_explains_bad_chords_notes_and_instruments() {
 }
 
 #[test]
-#[ignore = "needs the movie area (movie render) and look scenes, being written in parallel"]
 fn a_movie_can_use_composed_music_and_cut_on_its_beat() {
     if !has_instruments() {
         return skip("instruments asset missing");
@@ -262,7 +259,6 @@ fn a_movie_can_use_composed_music_and_cut_on_its_beat() {
 }
 
 #[test]
-#[ignore = "needs sound::decode, band_levels, mono_of (sound.rs) and listen::energy (listen.rs), being written in parallel"]
 fn review_hears_a_flat_mono_abrupt_track_and_says_how_to_fix_it() {
     fs::create_dir_all(&*DIR).unwrap();
     // 24 seconds of the same mono chord at one level, cut off at full volume.
@@ -300,7 +296,6 @@ fn every_starter_score_composes() {
 }
 
 #[test]
-#[ignore = "needs sound::write_wav, render_audio, decode, band_levels, mono_of (sound.rs) and listen::energy (listen.rs), being written in parallel"]
 fn every_starter_score_sounds_finished() {
     if !has_instruments() {
         return skip("instruments asset missing");
@@ -352,7 +347,6 @@ fn sing_and_repaint_explain_what_they_need() {
 }
 
 #[test]
-#[ignore = "needs sound::write_wav (sound.rs, being written in parallel) for the composed instrumental; then the song pack's base model"]
 fn sing_puts_a_voice_on_a_composed_instrumental_which_keeps_its_length() {
     if !has_pack("song") || !lib().join(".packs").join("song").join("checkpoints").join("acestep-v15-base").exists() {
         return skip("song base model not installed");

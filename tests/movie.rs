@@ -200,7 +200,6 @@ fn templates_write_starting_movies_that_name_their_placeholder_files() {
 }
 
 #[test]
-#[ignore = "needs picture::animate_args (picture area, being written in parallel) for the image scene"]
 fn render_joins_scenes_with_transitions_mixes_sound_checks_the_result_and_reuses_unchanged_scenes() {
     // One test (the TypeScript had two in a row): the second part reuses the first part's cached scenes.
     let dir = folder("movie-basic", &["in.png", "in.mp4", "sound.mp3"]);
@@ -257,7 +256,6 @@ fn render_reuses_unchanged_scenes_and_drafts_are_smaller_with_color_and_video_sc
 }
 
 #[test]
-#[ignore = "needs graphics::title (graphics area) and look::sheet (look area), being written in parallel"]
 fn render_sheet_and_held_still_designed_scenes_are_expected_not_problems() {
     // A title and a plain color card hold still on purpose; check would call that frozen in any other video.
     let dir = folder("movie-still", &[]);
@@ -271,7 +269,6 @@ fn render_sheet_and_held_still_designed_scenes_are_expected_not_problems() {
 }
 
 #[test]
-#[ignore = "needs listen::beats (listen area) and look::scenes (look area), being written in parallel"]
 fn beat_sync_moves_cuts_onto_the_beat() {
     // The click track beats every 0.5s, so cuts at 1.3s and 2.6s move to about 1.5s and 2.5s.
     let dir = folder("movie-beats", &["click120.wav"]);

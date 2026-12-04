@@ -45,7 +45,6 @@ fn speak_with_kokoro_in_english_and_spanish() {
 }
 
 #[test]
-#[ignore = "needs listen::transcribe (the listen area, being written in parallel)"]
 fn speak_with_kokoro_says_the_words_with_word_times() {
     if !has_model("kokoro") || !has_whisper() {
         return skip("kokoro or whisper model not installed");
@@ -65,7 +64,6 @@ fn speak_with_kokoro_says_the_words_with_word_times() {
 }
 
 #[test]
-#[ignore = "needs listen::transcribe (the listen area, being written in parallel)"]
 fn speak_in_spanish_and_transcribe_finds_the_language() {
     if !has_model("kokoro") || !has_whisper() {
         return skip("kokoro or whisper model not installed");
@@ -145,7 +143,6 @@ fn stems_separates_a_voice_from_drums() {
 }
 
 #[test]
-#[ignore = "needs the movie area (movie render) and listen::transcribe"]
 fn a_movie_voice_over_is_spoken_mixed_and_captioned() {
     if !has_model("kokoro") || !has_whisper() {
         return skip("kokoro/whisper model missing");

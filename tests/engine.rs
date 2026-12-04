@@ -32,7 +32,6 @@ fn json_with_a_byte_order_mark_reads_fine_and_broken_json_names_the_file() {
 }
 
 #[test]
-#[ignore = "needs the movie area (movie validate)"]
 fn a_movie_saved_with_a_byte_order_mark_validates() {
     fs::write(file("bom-movie.json"), format!("\u{feff}{}", json!({ "size": "160x90", "scenes": [{ "color": "red", "duration": 1 }] }))).unwrap();
     assert_eq!(ok_json(&["movie", "validate", &file("bom-movie.json")])["valid"], true);

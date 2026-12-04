@@ -98,7 +98,6 @@ fn make_drop() {
 }
 
 #[test]
-#[ignore = "needs sound::band_levels and sound::mono_of (the sound area, being written in parallel)"]
 fn bands_describe_tonal_balance() {
     setup();
     make_drop();
@@ -155,7 +154,6 @@ fn speakers_tells_two_voices_apart_sentence_by_sentence() {
 }
 
 #[test]
-#[ignore = "needs `sound sfx` (the sound area, being written in parallel)"]
 fn find_hears_where_a_sound_is_and_skips_silence() {
     if !has_model("sounds") {
         return skip("sounds model not installed");

@@ -784,25 +784,9 @@ fn rgb_pixels(input: &str) -> Result<RgbImage> {
     Ok(image::DynamicImage::ImageRgba8(open_picture(&require_file(input)?)?).to_rgb8())
 }
 
-// A model's onnx/model.onnx, loaded once per run, on the CPU (as onnxruntime-node did). ONNX Runtime would
-// otherwise pick CoreML on macOS, which can hang for minutes compiling a big model for the Neural Engine.
-// (shared::onnx_model has the same default; once it chooses the CPU this can use it instead.)
-fn cpu_model(name: &str) -> Result<std::sync::Arc<std::sync::Mutex<ort::session::Session>>> {
-    let path = require_model(name)?.join("onnx").join("model.onnx");
-    load_model(&format!("cpu-onnx:{}", path.display()), || {
-        let session = ort::session::Session::builder(&onnx_environment()?)
-            .map_err(|e| anyhow!("{e}"))?
-            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
-            .map_err(|e| anyhow!("{e}"))?
-            .commit_from_file(&path)
-            .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
-        Ok(std::sync::Mutex::new(session))
-    })
-}
-
 // Run an ONNX model with one picture-shaped input (1 x 3 x height x width); answers its first output's numbers.
 fn run_model(name: &str, pixels: Vec<f32>, width: u32, height: u32) -> Result<Vec<f32>> {
-    let model = cpu_model(name)?;
+    let model = onnx_model(name, "onnx/model.onnx")?;
     let mut session = model.lock().unwrap_or_else(|e| e.into_inner());
     let tensor = ort::value::Tensor::from_array((vec![1i64, 3, i64::from(height), i64::from(width)], pixels)).map_err(|e| anyhow!("{e}"))?;
     let input = session.inputs()[0].name().to_string();

@@ -441,21 +441,6 @@ fn planes(rgb: &[u8], mean: [f64; 3], std: [f64; 3]) -> Vec<f32> {
     out
 }
 
-// One ONNX file of an installed model, run on the processor (as Transformers.js did in Node). ONNX Runtime's
-// default on macOS hands the model to CoreML, which can take minutes to prepare a model, or never finish.
-fn cpu_model(name: &str, file: &str) -> Result<Arc<Mutex<Session>>> {
-    let path = require_model(name)?.join(file);
-    load_model(&format!("onnx-cpu:{}", path.display()), || {
-        let session = Session::builder(&onnx_environment()?)
-            .map_err(|e| anyhow!("{e}"))?
-            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
-            .map_err(|e| anyhow!("{e}"))?
-            .commit_from_file(&path)
-            .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
-        Ok(Mutex::new(session))
-    })
-}
-
 // A model's session, ready to run (only one run at a time).
 fn lock(session: &Mutex<Session>) -> MutexGuard<'_, Session> {
     session.lock().unwrap_or_else(|e| e.into_inner())
@@ -524,7 +509,7 @@ pub fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<
         }
     }
     require_model("vision")?;
-    let model = cpu_model("vision", "onnx/vision_model.onnx")?;
+    let model = onnx_model("vision", "onnx/vision_model.onnx")?;
     let mut vectors = Vec::new();
     for batch in pictures.chunks(16) {
         // SigLIP looks at 224x224 pictures (bilinear), values -1..1.
@@ -555,7 +540,7 @@ pub fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<
 pub fn words_vector(text: &str) -> Result<Vec<f32>> {
     let tokenizer = load_tokenizer("vision")?;
     let ids = token_ids(&tokenizer, &text.to_lowercase())?;
-    let model = cpu_model("vision", "onnx/text_model_quantized.onnx")?;
+    let model = onnx_model("vision", "onnx/text_model_quantized.onnx")?;
     let mut session = lock(&model);
     let outputs = session.run(ort::inputs!["input_ids" => Tensor::from_array(([1, ids.len()], ids))?])?;
     Ok(unit(&output_numbers(&outputs, "pooler_output")?.1))
@@ -760,7 +745,7 @@ pub fn object_labels() -> Result<Vec<String>> {
 // Things in a picture (RGB pixels), at least `min` sure, with D-FINE. what: only these kinds.
 fn detect_objects(rgb: &[u8], width: u32, height: u32, min: f64, what: Option<&[String]>) -> Result<Vec<Thing>> {
     let labels = object_labels()?;
-    let model = cpu_model("objects", "onnx/model.onnx")?;
+    let model = onnx_model("objects", "onnx/model.onnx")?;
     // D-FINE looks at a 640x640 picture (bilinear), values 0..1.
     let data = planes(&resample(rgb, width, height, 640, 640, false), [0.0; 3], [1.0; 3]);
     let mut session = lock(&model);
@@ -813,7 +798,7 @@ fn overlap(a: &Thing, b: &Thing) -> f64 {
 // Faces in a picture (RGB pixels), with YuNet (OpenCV's face finder). min: how sure, 0..1.
 fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64) -> Result<Vec<Thing>> {
     const SIZE: usize = 640;
-    let model = cpu_model("faces", "face_detection_yunet_2023mar.onnx")?;
+    let model = onnx_model("faces", "face_detection_yunet_2023mar.onnx")?;
     // YuNet looks at a 640x640 picture: scale ours to fit in the top-left corner. It wants B, G, R planes, 0..255.
     let scale = (SIZE as f64 / f64::from(width)).min(SIZE as f64 / f64::from(height));
     let w = (js_round(f64::from(width) * scale).max(1.0) as usize).min(SIZE);
@@ -1212,7 +1197,7 @@ const MAX_NEW_TOKENS: usize = 512;
 
 // Words as Florence-2's token vectors (embed_tokens.onnx): [count, 768] numbers.
 fn embed_tokens(ids: &[i64]) -> Result<(usize, Vec<f32>)> {
-    let model = cpu_model("read", "onnx/embed_tokens.onnx")?;
+    let model = onnx_model("read", "onnx/embed_tokens.onnx")?;
     let mut session = lock(&model);
     let outputs = session.run(ort::inputs!["input_ids" => Tensor::from_array(([1, ids.len()], ids.to_vec()))?])?;
     let (shape, data) = output_numbers(&outputs, "inputs_embeds")?;
@@ -1234,7 +1219,7 @@ fn read_lines(rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextLine>> {
     // 1. The picture as Florence-2 sees it: 768x768 (bicubic), normalized like CLIP.
     let pixels = planes(&resample(rgb, width, height, 768, 768, true), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]);
     let image_features = {
-        let model = cpu_model("read", "onnx/vision_encoder.onnx")?;
+        let model = onnx_model("read", "onnx/vision_encoder.onnx")?;
         let mut session = lock(&model);
         let outputs = session.run(ort::inputs!["pixel_values" => Tensor::from_array(([1usize, 3, 768, 768], pixels))?])?;
         output_numbers(&outputs, "image_features")?.1
@@ -1246,7 +1231,7 @@ fn read_lines(rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextLine>> {
     inputs_embeds.extend(text_features);
     let length = inputs_embeds.len() / hidden;
     let encoded = {
-        let model = cpu_model("read", "onnx/encoder_model_q4.onnx")?;
+        let model = onnx_model("read", "onnx/encoder_model_q4.onnx")?;
         let mut session = lock(&model);
         let outputs = session.run(ort::inputs![
             "attention_mask" => Tensor::from_array(([1, length], vec![1i64; length]))?,
@@ -1256,7 +1241,7 @@ fn read_lines(rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextLine>> {
     };
     // 3. Write the answer one token at a time. Transformers.js takes the likeliest token each step (its beam search
     //    keeps one beam), with the model's generation_config.json: <s> first, no 3 tokens repeated, </s> at the limit.
-    let decoder = cpu_model("read", "onnx/decoder_model_merged_q4.onnx")?;
+    let decoder = onnx_model("read", "onnx/decoder_model_merged_q4.onnx")?;
     let encoder_states = Tensor::from_array(([1, length, hidden], encoded))?;
     let encoder_mask = Tensor::from_array(([1, length], vec![1i64; length]))?;
     let mut past: Vec<(String, DynValue)> = Vec::new();

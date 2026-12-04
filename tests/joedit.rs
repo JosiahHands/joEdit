@@ -128,7 +128,6 @@ fn check_finds_black_frames_and_suggests_the_exact_trim() {
 }
 
 #[test]
-#[ignore = "needs the graphics area (graphics title)"]
 fn check_does_not_call_a_title_on_a_dark_card_black() {
     ok(&["graphics", "title", &file("dark-title.mp4"), "--text", "Hi", "--duration", "2", "--width", "640", "--height", "360"]);
     let result = ok_json(&["check", &file("dark-title.mp4")]);

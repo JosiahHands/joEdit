@@ -132,7 +132,6 @@ fn transition_overlaps_two_clips_and_crossfades_the_sound() {
 }
 
 #[test]
-#[ignore = "needs look::board (the look area, being written in parallel)"]
 fn gallery_shows_every_effect_and_every_transition() {
     if !fx_files() {
         return;

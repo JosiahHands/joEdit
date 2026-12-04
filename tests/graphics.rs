@@ -79,7 +79,6 @@ fn render_passes_data_to_the_page() {
 }
 
 #[test]
-#[ignore = "needs listen::beats and listen::levels (the listen port)"]
 fn render_passes_audio_to_the_page() {
     if !has_chrome() {
         return skip("Chrome not found");

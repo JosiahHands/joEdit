@@ -178,7 +178,6 @@ fn logged(path: &str) -> serde_json::Value {
 }
 
 #[test]
-#[ignore = "needs listen::sound_tags and listen::transcribe (listen area): with the sounds or whisper model installed, index listens to the clip"]
 fn index_logs_a_folder_of_footage_and_only_looks_again_at_files_that_changed() {
     let folder = footage("footage");
     let first = ok_json(&["look", "index", &folder]);
@@ -252,7 +251,6 @@ fn objects_and_track_follow_a_thing_moving_through_a_video() {
 }
 
 #[test]
-#[ignore = "needs picture::generate (picture area) to make the photo of two people"]
 fn faces_finds_faces_and_blur_faces_hides_them_in_a_moving_video() {
     if !has_model("faces") || !has_pack("image") {
         return skip("faces model or image pack missing");

@@ -304,7 +304,6 @@ fn remove_silence_cuts_out_the_pause() {
 }
 
 #[test]
-#[ignore = "needs listen::mono_samples and listen::speech_pauses (listen area)"]
 fn remove_fillers_cuts_um_and_stutters_with_the_pause_after_them() {
     setup();
     // Tones stand in for words: "so" 0-1, "um" 1.3-1.6, "I" 1.9-2.2, "I" 2.4-2.7, "agree" 3-4.
@@ -323,7 +322,6 @@ fn remove_fillers_cuts_um_and_stutters_with_the_pause_after_them() {
 }
 
 #[test]
-#[ignore = "needs listen::mono_samples and listen::speech_pauses (listen area)"]
 fn remove_fillers_with_nothing_to_cut_copies_the_file() {
     // No filler and no stutter: the file is copied as it is.
     setup();
@@ -345,7 +343,6 @@ fn reframe_crops_to_a_phone_shape() {
 }
 
 #[test]
-#[ignore = "needs picture::subject_mask (picture area)"]
 fn reframe_follow_keeps_a_moving_subject_in_the_crop() {
     if !has_model("cutout") {
         return skip("cutout model not installed");
@@ -488,7 +485,6 @@ fn generate_makes_a_clip_from_a_description_on_this_gpu() {
 }
 
 #[test]
-#[ignore = "needs graphics::captions_overlay (graphics area)"]
 fn captions_from_a_transcript_appear_at_the_bottom() {
     setup();
     let words = json!({ "words": [
@@ -508,7 +504,6 @@ fn captions_from_a_transcript_appear_at_the_bottom() {
 }
 
 #[test]
-#[ignore = "needs graphics::captions_overlay (graphics area)"]
 fn captions_speakers_colors_each_speakers_words() {
     setup();
     // Two speakers, one word each, on a black clip; minimal style so no word is highlighted.
