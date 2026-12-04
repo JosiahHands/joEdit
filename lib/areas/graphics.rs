@@ -133,11 +133,23 @@ fn open_chrome(profile: &Path) -> Result<Chrome> {
             let _ = lines.send(line);
         }
     });
+    // Chrome says where to connect on stderr, and also writes it to DevToolsActivePort in its profile (port, then
+    // path); on Windows the file is the reliable one. Whichever comes first is used.
     let pattern = regex::Regex::new(r"DevTools listening on (ws://\S+)")?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let port_file = profile.join("DevToolsActivePort");
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut log = String::new();
     let address = loop {
-        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if let Ok(text) = fs::read_to_string(&port_file) {
+            let mut lines = text.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next())
+                && port.trim().parse::<u16>().is_ok()
+                && path.starts_with('/')
+            {
+                break format!("ws://127.0.0.1:{}{}", port.trim(), path.trim());
+            }
+        }
+        match received.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
                 if let Some(found) = pattern.captures(&line) {
                     break found[1].to_string();
@@ -145,15 +157,19 @@ fn open_chrome(profile: &Path) -> Result<Chrome> {
                 log.push_str(&line);
                 log.push('\n');
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = process.kill();
-                let _ = process.wait();
-                bail!("Chrome did not start: {}", tail(&log, 300));
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = process.wait();
-                bail!("Chrome stopped: {}", tail(&log, 300));
+                // stderr closed: Chrome either stopped, or (on Windows) just does not write there.
+                if let Ok(Some(_)) = process.try_wait() {
+                    bail!("Chrome stopped: {}", tail(&log, 300));
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
+        }
+        if Instant::now() > deadline {
+            let _ = process.kill();
+            let _ = process.wait();
+            bail!("Chrome did not start within 60 s: {}", tail(&log, 300));
         }
     };
     // Screenshots are big messages: no size limits.
