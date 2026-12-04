@@ -1,23 +1,24 @@
 # joEdit: Guide for AI Agents
 
-joEdit is a studio for editing pictures, video and sound, making motion graphics and films, and **seeing and hearing the results**. Everything runs on this computer: no API keys, no cost per edit, no internet needed. Use it however suits the job: one command at a time, chained in a script, or imported as TypeScript functions. When joEdit has no command for something, run its own ffmpeg directly (`doctor` shows its path) or extend joEdit.
+joEdit is a studio for editing pictures, video and sound, making motion graphics and films, and **seeing and hearing the results**. Everything runs on this computer: no API keys, no cost per edit, no internet needed. Use it however suits the job: one command at a time, chained in a script, or from a script in any language (every command prints one line of JSON). When joEdit has no command for something, run its own ffmpeg directly (`doctor` shows its path) or extend joEdit.
 
 ```
-node joedit.ts <area> <command> ...      areas: picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d
-node joedit.ts                           prints every command
-node joedit.ts doctor                    shows what this computer has and how to add what is missing
+joedit <area> <command> ...      areas: picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d
+joedit                           prints every command
+joedit doctor                    shows what this computer has and how to add what is missing
 ```
-Paths here are written as if you are in this folder. From elsewhere, use `node joEdit/joedit.ts ...`.
+`joedit` is the program in this folder: run it as `./joedit` on macOS and Linux, `.\joedit` on Windows, or `joEdit/joedit` from the folder above. Paths here are written as if you are in this folder.
+`joedit update` updates joEdit to the newest release and keeps your installed models, assets and packs (`joedit update --check` only says whether there is one).
 
-The folders follow who calls whom, top to bottom:
+joEdit is written in Rust. Its source (on GitHub, in `lib/`) follows who calls whom, top to bottom:
 ```
-joedit.ts        every command starts here, and passes it to its area
-areas/           one file per area (picture.ts, video.ts, music.ts …); movie.ts combines the others into films
-core/shared.ts   what every area uses: ffmpeg, frames, text, installs, hardware, pack workers, jobs
-packs/           the Python side of the AI packs (run by shared.ts as workers; joedit_pack.py is their plumbing)
-libs/            the bundled libraries (npm packages, raylib, fonts)
+joedit.rs        every command starts here, and passes it to its area
+areas/           one file per area (picture.rs, video.rs, music.rs …); movie.rs combines the others into films
+core/shared.rs   what every area uses: ffmpeg, frames, text, installs, hardware, pack workers, jobs
+packs/           the Python side of the AI packs (run by shared.rs as workers; joedit_pack.py is their plumbing)
+libs/            the bundled files (FFmpeg, raylib, fonts, gl-transitions, Three.js)
 ```
-To change how a command works, edit its area file; to change something every area shares, edit core/shared.ts.
+To change how a command works, edit its area file; to change something every area shares, edit core/shared.rs. Then `cargo build --release` in `lib/` (needs Rust from rustup.rs).
 
 ## How it works
 - **Output:** every command prints one line of JSON, often with extra facts (times, sizes, scores). Commands that make a file also describe it under `made`, e.g. `{"ok":true,"output":"out.mp4","made":{"duration":8,"width":1920,"height":1080,"hasAudio":true,"size":"4.1 MB"}}`, so you know what came out without another command. Errors exit with code 1 and print `Error: ...` and the correct usage to stderr.
@@ -25,9 +26,9 @@ To change how a command works, edit its area file; to change something every are
 - **Flags:** `--width 100` or `--width=100`. A flag a command doesn't have is refused with the closest match ("Did you mean --strength?"), so a typo never passes silently. `<area> <command> --help` prints that command's usage; a command in the wrong area says where it lives.
 - **Colour:** video is made in BT.709, the HD standard, and tagged as such, so colours stay the same through any number of edits and look right in players and editors.
 - **Units:** times are in seconds (`1.5`). Positions are in pixels from the top-left corner (movie layers use fractions of the frame, so drafts and finals match).
-- **Engines:** joEdit brings its own FFmpeg 8, sharp (pictures), Skia (text and drawing), Web Audio (mixing and sound design), raylib (GPU effects), AI models that run in Node, fonts and Three.js. `npm install` in this folder is the whole setup.
-- **Adding more:** `packs` lists the optional extras and `install <name>` adds one; it is the only time joEdit downloads anything. Once installed, everything runs offline. Install an extra when a task needs it:
-  - **AI models** (run in Node): `whisper` (speech to text; `whisper-tiny/small/turbo` for other speeds), `kokoro` (voices), `cutout`, `depth`, `vision` (search pictures by meaning), `objects`, `faces`, `read` (text in pictures), `sounds` (search sounds by meaning), `speakers` (who speaks when).
+- **Engines:** joEdit is one program with its own FFmpeg 8, Skia (pictures, text and drawing), Web Audio (mixing and sound design), a JavaScript engine for your canvas and sound scripts, raylib (GPU effects), ONNX Runtime (AI models), fonts and Three.js. Nothing else to install: no Node, Python or Rust needed for the core.
+- **Adding more:** `packs` lists the optional extras and `install <name>` adds one; it and `update` are the only times joEdit downloads anything. Once installed, everything runs offline. Install an extra when a task needs it:
+  - **AI models** (run inside joEdit): `whisper` (speech to text; `whisper-tiny/small/turbo` for other speeds), `kokoro` (voices), `cutout`, `depth`, `vision` (search pictures by meaning), `objects`, `faces`, `read` (text in pictures), `sounds` (search sounds by meaning), `speakers` (who speaks when).
   - **Assets**: `instruments` (sounds for music compose), `upscaler` (Real-ESRGAN), `interpolator` (RIFE, AI in-between frames), `browser` (a headless Chrome, only if Chrome is not installed and you render HTML pages).
   - **Packs** (Python, need `uv`): `image` (picture generate), `song` (AI songs), `clone` (voice cloning), `stems` (split music), `videogen` (video generate, 8 GB+ GPU).
 - **Packs stay loaded:** the first command that uses a pack loads its models, then the pack keeps them for 10 minutes (2 when they hold over 40% of the RAM or of the GPU's memory), so the next song, picture or cloned line starts at once. Only one pack holds the GPU at a time; asking for another pack frees it. Results include `seconds` (the work), `loadSeconds` (when it had to load), `ramGb` and `vramGb` (GPU memory; on Apple Silicon the most seen while it worked). While a pack works, progress and the time left are printed to stderr. `jobs stop` frees the memory now.
@@ -50,14 +51,14 @@ Looking at results between steps catches most mistakes early. How often you look
 
 ## Windows, Linux and macOS
 Everything works the same on all three; `doctor` shows what this computer has and the install command for anything missing, for this system.
-- **Windows:** use `node joedit.ts ...` from PowerShell or cmd. Paths with `C:\`, spaces or quotes are fine. Python packs need `uv` (`winget install astral-sh.uv`) and use the NVIDIA GPU through CUDA when there is one. On GPUs under 20 GB, picture `generate` keeps the model in main memory and moves each layer onto the GPU while it runs. `song` uses ACE-Step's settings for the GPU's memory (what waits in main memory, which language model) and runs its language model on PyTorch. Both report `seconds` and `vramGb` (peak GPU memory). Blender and Chrome/Edge are found in their usual install folders. JSON files saved by Windows editors (with a byte-order mark) read fine.
+- **Windows:** use `.\joedit ...` from PowerShell or `joedit ...` from cmd. Paths with `C:\`, spaces or quotes are fine. Python packs need `uv` (`winget install astral-sh.uv`) and use the NVIDIA GPU through CUDA when there is one. On GPUs under 20 GB, picture `generate` keeps the model in main memory and moves each layer onto the GPU while it runs. `song` uses ACE-Step's settings for the GPU's memory (what waits in main memory, which language model) and runs its language model on PyTorch. Both report `seconds` and `vramGb` (peak GPU memory). Blender and Chrome/Edge are found in their usual install folders. JSON files saved by Windows editors (with a byte-order mark) read fine.
 - **Linux:** GPU effects (`fx`, transitions, `parallax`) need a display; on a server, run under `xvfb-run`.
 - **Apple Silicon** runs packs and models on the Metal GPU.
 
 ## Commands
 `<in>` is an input file and `<out>` is a new output file.
 
-**picture** (sharp and Skia)
+**picture** (Skia)
 ```
 info <in>                                   → width, height, format
 resize <in> <out> [--width N] [--height N]  give one value to keep the shape
@@ -157,7 +158,7 @@ match <in> <out> --reference ref.wav [--strength 1]   EQ toward the bass/middle/
 - `match` measures both sounds per octave (`listen bands`), sets an equalizer (at most ±12 dB per band) that moves `<in>` toward the reference, and returns the balance before and after. `--strength 0.5` goes half way. A video keeps its picture.
 - `timeline` takes a list of clips: `[{"file": "music.mp3", "role": "music", "loop": true, "fadeOut": 2}, {"file": "voice.wav", "at": 1.5, "reverb": "room"}, {"file": "whoosh.wav", "at": 3, "role": "effect", "pan": -0.5}]`. Keys: `file, at, from, to, volume, fadeIn, fadeOut, loop, pan, reverb, role` (`voice`, `music` or `effect`). Music dips a moment before anyone speaks and comes back after.
 - `fx --voice` shapes speech: `podcast` (close and clear), `warm`, `radio`, `telephone`, `megaphone`. A video input keeps its picture.
-- `design` runs your script with a Web Audio `OfflineAudioContext`: `export default ({ ctx, duration, noise }) => { const o = ctx.createOscillator(); o.frequency.setValueAtTime(80, 0); o.frequency.exponentialRampToValueAtTime(30, duration); o.connect(ctx.destination); o.start(0); }`. `noise(seconds, "white"|"pink"|"brown")` gives a noise buffer (wind, rain, rumble). Oscillators, filters, gains with automation, delays, convolvers and wave shapers all work: risers, drones, UI sounds, ambiences.
+- `design` runs your script with a Web Audio `OfflineAudioContext`: `export default ({ ctx, duration, noise }) => { const o = ctx.createOscillator(); o.frequency.setValueAtTime(80, 0); o.frequency.exponentialRampToValueAtTime(30, duration); o.connect(ctx.destination); o.start(0); }`. `noise(seconds, "white"|"pink"|"brown")` gives a noise buffer (wind, rain, rumble). Oscillators, filters, gains with automation, delays, convolvers, wave shapers and panners all work: risers, drones, UI sounds, ambiences. The script runs in joEdit's own JavaScript engine (no Node needed): it can import other files next to it, read a sample with `readFileSync` from `node:fs` and `ctx.decodeAudioData`, but not npm packages.
 - Sound effects from `sfx` are made from scratch and all peak at the same level. Ideas: `whoosh`/`swoosh` on transitions, `hit`/`boom` on a title landing, `riser` before a reveal, `pop`/`click` when captions or icons appear.
 
 **look**: pictures of video, to read
@@ -219,9 +220,9 @@ still <page.html> <out.png> --time S [--width] [--height] [--transparent] [--dat
     info.text(ctx, "Sales", info.width / 2, 80, { size: 96, font: "Bebas Neue", align: "center" });
   }
   ```
-  `ctx` is a full Canvas 2D context (paths, gradients, `ctx.filter = "blur(8px)"`, `letterSpacing`, transforms, blend modes). `info` = `{width, height, fps, duration, frame, data, brand, audio, level, text(ctx, text, x, y, style), measure(ctx, text, style), ease(x), clamp(x), image(path)}`; `await info.image("logo.png")` loads a picture (cached). With `--audio`, `audio` is `{bpm, beats, levels}` and `level` is this frame's loudness 0..1, for visuals that pulse with music; the sound goes into the video. Errors point at your file and line.
+  `ctx` is a full Canvas 2D context (paths, gradients, `ctx.filter = "blur(8px)"`, `letterSpacing`, transforms, blend modes). `info` = `{width, height, fps, duration, frame, data, brand, audio, level, text(ctx, text, x, y, style), measure(ctx, text, style), ease(x), clamp(x), image(path)}`; `await info.image("logo.png")` loads a picture (cached). With `--audio`, `audio` is `{bpm, beats, levels}` and `level` is this frame's loudness 0..1, for visuals that pulse with music; the sound goes into the video. Errors point at your file and line. The module runs in joEdit's own JavaScript engine (no Node needed): it can import other files next to it, but not npm packages or `node:` modules.
 - `render` and `still` turn an HTML page into video in headless Chrome (install Chrome, or `install browser`): CSS animations, SVG, WebGL, GSAP if the page includes it. The page runs on a **virtual clock**, so renders are smooth and identical every time. `window.joedit` = `{time, fps, duration, width, height, data, audio}`, and `window.joedit.render = (time) => {...}` is called every frame. The joEdit fonts are available by name.
-  Real-time 3D in a page: copy Three.js next to it (`cp -r joEdit/libs/node_modules/three .`), then `<script type="importmap">{"imports": {"three": "./three/build/three.module.js", "three/addons/": "./three/examples/jsm/"}}</script>` and `import * as THREE from "three"` in a `<script type="module">`. Create the renderer with `preserveDrawingBuffer: true` and draw in `window.joedit.render`.
+  Real-time 3D in a page: copy Three.js next to it (`cp -r joEdit/libs/three .`), then `<script type="importmap">{"imports": {"three": "./three/three.module.js", "three/addons/": "./three/addons/"}}</script>` and `import * as THREE from "three"` in a `<script type="module">`. Create the renderer with `preserveDrawingBuffer: true` and draw in `window.joedit.render`.
 - `--transparent` with a `.mov` (ProRes 4444), `.webm` or `.png` output keeps a see-through background, ready to lay over video.
 - A `.png` output (or `still`, or `canvas --time`) is a fast way to check a design before rendering the whole thing.
 
@@ -405,124 +406,120 @@ Ideas for combining commands, not fixed recipes.
 
 **Tighten a talk**
 ```
-node joedit.ts video remove-fillers talk.mp4 clean.mp4
-node joedit.ts video remove-silence clean.mp4 tight.mp4 --min 0.6
-node joedit.ts look strip tight.mp4 cut.png --start 11.5 --end 13.5      (check a cut)
+joedit video remove-fillers talk.mp4 clean.mp4
+joedit video remove-silence clean.mp4 tight.mp4 --min 0.6
+joedit look strip tight.mp4 cut.png --start 11.5 --end 13.5      (check a cut)
 ```
 
 **A finished film from a template**
 ```
-node joedit.ts movie template short movie.json
+joedit movie template short movie.json
 (edit movie.json: your clips, words and music)
-node joedit.ts movie validate movie.json
-node joedit.ts movie render movie.json draft.mp4 --draft --sheet sheet.png
+joedit movie validate movie.json
+joedit movie render movie.json draft.mp4 --draft --sheet sheet.png
 (read sheet.png, adjust, then the full render reuses every unchanged scene)
-node joedit.ts movie render movie.json final.mp4
+joedit movie render movie.json final.mp4
 ```
 
 **Know a pile of footage**
 ```
-node joedit.ts look index footage/ --output footage.json      (what is in every file: things, faces, text, speech, sounds)
-node joedit.ts look find footage/ --query "sunset over water" --top 3 --sheet found.png
-node joedit.ts listen find footage/street.mp4 --query "car horn"
+joedit look index footage/ --output footage.json      (what is in every file: things, faces, text, speech, sounds)
+joedit look find footage/ --query "sunset over water" --top 3 --sheet found.png
+joedit listen find footage/street.mp4 --query "car horn"
 ```
 
 **Narrated explainer, no microphone**
 ```
-node joedit.ts voice speak narration.wav --file script.txt --voice bm_george --words words.json
-node joedit.ts sound duck music.mp3 narration.wav mix.wav
-node joedit.ts video add-audio visuals.mp4 narrated.mp4 --audio mix.wav
-node joedit.ts video captions narrated.mp4 final.mp4 --transcript words.json --style minimal
+joedit voice speak narration.wav --file script.txt --voice bm_george --words words.json
+joedit sound duck music.mp3 narration.wav mix.wav
+joedit video add-audio visuals.mp4 narrated.mp4 --audio mix.wav
+joedit video captions narrated.mp4 final.mp4 --transcript words.json --style minimal
 ```
 (or put `"voiceover"` in a movie file, which does all of this)
 
 **Interview with a name that follows the speaker**
 ```
-node joedit.ts look track interview.mp4 ada.json --what person --draw ada.png
+joedit look track interview.mp4 ada.json --what person --draw ada.png
 (movie scene: {"video": "interview.mp4", "layers": [{"text": "Ada Lovelace", "style": {"size": 56, "box": "#000000AA"}, "track": "ada.json", "duration": 4, "fadeIn": 0.3, "fadeOut": 0.3}]})
 ```
 
 **Two-person podcast with a color per speaker**
 ```
-node joedit.ts listen speakers podcast.mp4 words.json --speakers 2
-node joedit.ts video reframe podcast.mp4 tall.mp4 --aspect 9:16 --follow
-node joedit.ts video captions tall.mp4 final.mp4 --transcript words.json --style pop --speakers
+joedit listen speakers podcast.mp4 words.json --speakers 2
+joedit video reframe podcast.mp4 tall.mp4 --aspect 9:16 --follow
+joedit video captions tall.mp4 final.mp4 --transcript words.json --style pop --speakers
 ```
 
 **Clean up speech recorded in a noisy place**
 ```
-node joedit.ts voice stems street-interview.mp4 parts --only vocals
-node joedit.ts sound denoise parts/vocals.wav clean.wav
-node joedit.ts sound fx clean.wav voice.wav --voice podcast
-node joedit.ts video add-audio street-interview.mp4 fixed.mp4 --audio voice.wav
+joedit voice stems street-interview.mp4 parts --only vocals
+joedit sound denoise parts/vocals.wav clean.wav
+joedit sound fx clean.wav voice.wav --voice podcast
+joedit video add-audio street-interview.mp4 fixed.mp4 --audio voice.wav
 ```
 
 **Cut a montage to the music**
 ```
-node joedit.ts listen beats song.mp3                   → bpm 120, beats [0.5, 1.0, 1.5, ...]
+joedit listen beats song.mp3                   → bpm 120, beats [0.5, 1.0, 1.5, ...]
 (movie file with the clips as scenes and "beatSync": "song.mp3", or trim clips to the beat spacing and concat)
 ```
 
 **A stylized look of your own**
 ```
-node joedit.ts fx gallery effects.png --input clip.mp4             (see every effect on this footage)
-node joedit.ts fx apply clip.mp4 styled.mp4 --effect grade,bloom,grain --set "grade.saturation=1.2,bloom.radius=24"
-node joedit.ts look strip styled.mp4 check.png --start 2 --end 3
+joedit fx gallery effects.png --input clip.mp4             (see every effect on this footage)
+joedit fx apply clip.mp4 styled.mp4 --effect grade,bloom,grain --set "grade.saturation=1.2,bloom.radius=24"
+joedit look strip styled.mp4 check.png --start 2 --end 3
 ```
 
 **Snow falling on a still photo**
 ```
-node joedit.ts picture parallax cabin.jpg move.mp4 --motion dolly --duration 6
-node joedit.ts fx apply move.mp4 snowy.mp4 --effect snow,vignette
+joedit picture parallax cabin.jpg move.mp4 --motion dolly --duration 6
+joedit fx apply move.mp4 snowy.mp4 --effect snow,vignette
 ```
 
 **Intro title with a sound hit**
 ```
-node joedit.ts graphics title intro.mp4 --text "Summer Trip" --subtitle "2026" --brand brand.json
-node joedit.ts sound sfx hit.wav --type boom
-node joedit.ts video add-audio intro.mp4 intro-sound.mp4 --audio hit.wav
-node joedit.ts fx transition intro-sound.mp4 trip.mp4 film.mp4 --name whip-left --duration 0.4
+joedit graphics title intro.mp4 --text "Summer Trip" --subtitle "2026" --brand brand.json
+joedit sound sfx hit.wav --type boom
+joedit video add-audio intro.mp4 intro-sound.mp4 --audio hit.wav
+joedit fx transition intro-sound.mp4 trip.mp4 film.mp4 --name whip-left --duration 0.4
 ```
 
 **Your own animated chart**
 ```
 (write chart.mjs: bars that grow, values from info.data)
-node joedit.ts graphics canvas chart.mjs check.png --time 1.5 --data numbers.json
-node joedit.ts graphics canvas chart.mjs chart.mp4 --duration 4 --data numbers.json
+joedit graphics canvas chart.mjs check.png --time 1.5 --data numbers.json
+joedit graphics canvas chart.mjs chart.mp4 --duration 4 --data numbers.json
 ```
 
 **Product shot from one photo**
 ```
-node joedit.ts picture cutout phone.jpg phone.png
-node joedit.ts picture generate set.png --prompt "minimal marble table, soft morning light, blurred plants behind" --width 1920 --height 1080
+joedit picture cutout phone.jpg phone.png
+joedit picture generate set.png --prompt "minimal marble table, soft morning light, blurred plants behind" --width 1920 --height 1080
 (design.json: background set.png, layer {"image": "phone.png", "x": 660, "y": 140, "width": 600, "height": 800, "fit": "contain"})
-node joedit.ts picture compose design.json scene.png
-node joedit.ts look colors scene.png                   → pick title colors that fit
-node joedit.ts picture parallax scene.png shot.mp4 --motion dolly --duration 5
+joedit picture compose design.json scene.png
+joedit look colors scene.png                   → pick title colors that fit
+joedit picture parallax scene.png shot.mp4 --motion dolly --duration 5
 ```
 
 **Branded upload with subtitles**
 ```
-node joedit.ts video stabilize walk.mp4 steady.mp4
-node joedit.ts video overlay steady.mp4 logo.png branded.mp4 --x 0.92 --y 0.08 --width 0.1 --opacity 0.85
-node joedit.ts video fade branded.mp4 final.mp4 --in 0.5 --out 1
-node joedit.ts listen transcribe final.mp4 final.srt                 (upload next to the video)
+joedit video stabilize walk.mp4 steady.mp4
+joedit video overlay steady.mp4 logo.png branded.mp4 --x 0.92 --y 0.08 --width 0.1 --opacity 0.85
+joedit video fade branded.mp4 final.mp4 --in 0.5 --out 1
+joedit listen transcribe final.mp4 final.srt                 (upload next to the video)
 ```
 
 **Privacy before posting**
 ```
-node joedit.ts video blur-faces crowd.mp4 safe.mp4
-node joedit.ts look read safe.mp4 --every 2               (any names, plates or screens still readable?)
+joedit video blur-faces crowd.mp4 safe.mp4
+joedit look read safe.mp4 --every 2               (any names, plates or screens still readable?)
 ```
 
 ## Use from code
-Every command is also an exported TypeScript function (`extract-audio` → `extractAudio`). Functions throw an `Error` on failure. Good for loops and bigger jobs.
-```ts
-import { trim } from "./joEdit/areas/video.ts";
-import { sheet } from "./joEdit/areas/look.ts";
-import { check } from "./joEdit/joedit.ts";
-trim("in.mp4", "out.mp4", 1, 4);
-await sheet("out.mp4", "sheet.png");
-console.log(check("out.mp4"));
+Every command prints one line of JSON and exits with code 1 on failure, so any script can drive joEdit: a shell loop, Python's `subprocess`, or anything else.
+```bash
+for f in clips/*.mp4; do ./joedit video trim "$f" "short/$(basename "$f")" --start 0 --end 4; done
+./joedit look sheet short/a.mp4 sheet.png
 ```
-Lower-level building blocks live in `core/shared.ts` (`readFrames`/`writeVideo` for raw RGBA frames, `skia`, `drawText`) and `areas/fx.ts` (`prepareEffects` + `effectFrame`, `prepareTransition` + `transitionFrame`), for frame-by-frame work of your own.
+joEdit is also a Rust library (from the source on GitHub: `joedit = { path = "joEdit/lib" }` in your Cargo.toml). Every command is a function in its area (`extract-audio` → `joedit::areas::video::extract_audio`) that returns a `Result`. Lower-level building blocks live in `core/shared.rs` (`read_frames`/`write_video` for raw RGBA frames, `draw_text` and the other Skia helpers) and `areas/fx.rs` (prepared effects and transitions, frame by frame), for frame-by-frame work of your own.

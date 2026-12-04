@@ -1,6 +1,6 @@
 # Split music into stems with Demucs (htdemucs): vocals, drums, bass and other.
 # Usage: python run.py <in.wav> <out-folder> [--model htdemucs] [--device auto|cpu|mps|cuda]
-# The input should be a 44.1 kHz stereo wav (voice.ts prepares it).
+# The input should be a 44.1 kHz stereo wav (voice.rs prepares it).
 # Prints one line of JSON: {"stems": {name: path}, "device", "seconds", "ramGb"}.
 # Runs as a joEdit worker too (see ../joedit_pack.py): the model stays loaded between songs.
 import argparse
@@ -21,7 +21,7 @@ parser.add_argument("--model", default="htdemucs")
 parser.add_argument("--device", default="auto")
 
 
-# `node joedit.ts install stems` runs this once to add the model; after that every run is offline.
+# `joedit install stems` runs this once to add the model; after that every run is offline.
 def download():
     from demucs.api import Separator
 

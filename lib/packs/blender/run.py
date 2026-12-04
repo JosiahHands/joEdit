@@ -1,4 +1,4 @@
-# Runs inside Blender (started by 3d.ts): sets up the render, runs the scene script, renders PNG frames.
+# Runs inside Blender (started by 3d.rs): sets up the render, runs the scene script, renders PNG frames.
 # Usage: blender -b --factory-startup --python run.py -- <settings.json>
 # settings: {script, folder, width, height, fps, frames, engine, samples, transparent, fonts, still, printed}
 import contextlib

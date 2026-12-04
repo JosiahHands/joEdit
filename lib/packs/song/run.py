@@ -85,7 +85,7 @@ def use_model(models, name):
     if models["model"] == name:
         return
     if not os.path.isdir(os.path.join(CHECKPOINTS, MODELS[name])):
-        raise ValueError(f'The "{name}" song model is not installed. Run: node joedit.ts install song --extra {name}')
+        raise ValueError(f'The "{name}" song model is not installed. Run: joedit install song --extra {name}')
     # Free the model in use first (ACE-Step only does this on NVIDIA), so two never share the memory.
     if models["model"]:
         import gc
@@ -114,7 +114,7 @@ def use_model(models, name):
     models["model"] = name
 
 
-# `node joedit.ts install song` runs this once: it downloads the models, then loads them to check; after that every run is offline.
+# `joedit install song` runs this once: it downloads the models, then loads them to check; after that every run is offline.
 # JOEDIT_EXTRA (from `install song --extra sft,xl`) adds the bigger music models.
 def download():
     from acestep.model_downloader import ensure_main_model

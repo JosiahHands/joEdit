@@ -21,7 +21,7 @@ parser.add_argument("--emotion", type=float, default=0.5)  # 0.25 calm ... 1.0 v
 parser.add_argument("--pace", type=float, default=0.5)  # lower = slower, more deliberate
 
 
-# `node joedit.ts install clone` runs this once to add the model; after that every run is offline.
+# `joedit install clone` runs this once to add the model; after that every run is offline.
 def download():
     from huggingface_hub import snapshot_download
 

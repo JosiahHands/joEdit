@@ -48,7 +48,7 @@ parser.add_argument("--seed", type=int, default=-1)
 parser.add_argument("--memory", default="auto", choices=["auto", "full", "gpu", "offload", "small", "mps", "cpu"])
 
 
-# `node joedit.ts install videogen` runs this once to add the model; after that every run is offline.
+# `joedit install videogen` runs this once to add the model; after that every run is offline.
 def download():
     from huggingface_hub import snapshot_download
 

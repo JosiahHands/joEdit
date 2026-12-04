@@ -23,7 +23,7 @@ parser.add_argument("--steps", type=int, default=9)
 parser.add_argument("--seed", type=int, default=-1)
 
 
-# `node joedit.ts install image` runs this once to add the model; after that every run is offline.
+# `joedit install image` runs this once to add the model; after that every run is offline.
 def download():
     from huggingface_hub import snapshot_download
 

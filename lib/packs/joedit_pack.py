@@ -1,8 +1,8 @@
-# Plumbing shared by joEdit's Python packs (shared.ts is the Node side).
+# Plumbing shared by joEdit's Python packs (shared.rs is the Rust side).
 #
 # A pack's run.py describes one kind of job and ends with joedit_pack.main(...):
 #   parser                        argparse parser for one job's arguments
-#   download()                    adds the models (only `node joedit.ts install <pack>` runs it); returns a dict
+#   download()                    adds the models (only `joedit install <pack>` runs it); returns a dict
 #   load()                        loads the models; returns whatever make() needs
 #   make(models, args, progress)  does one job and returns its result (a dict). It may call
 #                                 progress(step, total) or progress(phase="...") now and then.
@@ -13,7 +13,7 @@
 #   python run.py --serve           a worker: loads the models once, then does queued jobs until it has been
 #                                   idle for 10 minutes (JOEDIT_WORKER_IDLE seconds), so later jobs skip the loading
 #
-# Jobs are files in .packs/queue/, written by runPack in shared.ts:
+# Jobs are files in .packs/queue/, written by run_pack in shared.rs:
 #   <id>.json           the request {"pack", "args"}; renamed to <id>.running when a worker takes it
 #   <id>.progress.json  {"phase", "step", "total", "eta"}, written by the worker
 #   <id>.result.json    {"ok": true, "result": {...}} or {"ok": false, "error": "..."}
@@ -32,7 +32,7 @@ QUEUE = os.path.join(PACKS, "queue")
 GPU_LOCK = os.path.join(PACKS, "gpu.lock")
 IDLE_SECONDS = float(os.environ.get("JOEDIT_WORKER_IDLE", 600))
 
-# This computer's memory, measured by joEdit (shared.ts hardware()). 0 = no GPU found.
+# This computer's memory, measured by joEdit (shared.rs hardware()). 0 = no GPU found.
 VRAM_GB = float(os.environ.get("JOEDIT_VRAM_GB", 0) or 0)
 RAM_GB = float(os.environ.get("JOEDIT_RAM_GB", 0) or 0)
 
