@@ -1129,6 +1129,7 @@ fn hann_window(length: usize) -> Vec<f64> {
 
 /// Power spectrogram through mel filters (Transformers.js `spectrogram` with power 2): frames centred on every
 /// `hop` samples (the sound mirrored at both ends), at most `max_frames`. Answers mel[filter][frame].
+#[allow(clippy::needless_range_loop)] // frames and filters index the same rows
 fn mel_spectrogram(waveform: &[f32], window: &[f64], hop: usize, filters: &[Vec<f32>], max_frames: Option<usize>) -> Vec<Vec<f32>> {
     let size = window.len();
     let pad = size / 2;
@@ -2274,6 +2275,7 @@ pub struct SpeakersOptions {
 /// Label who speaks each sentence (S1, S2 ... in order of first appearance), from voice fingerprints.
 /// Sentences whose voices are alike (similarity above 0.6, or until `count` speakers are left) are joined.
 /// The transcript (from transcribe; made here if not given) is saved with a speaker on every segment and word.
+#[allow(clippy::needless_range_loop)] // the likeness table is indexed by group on both sides
 pub fn speakers(input: &str, output: &str, options: &SpeakersOptions) -> Result<Answer> {
     let audio = mono_samples(input, 16000, 0.0, None)?;
     let mut transcript = match &options.transcript {

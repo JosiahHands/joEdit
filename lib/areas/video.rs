@@ -146,7 +146,7 @@ fn picture_fits(source: &VideoInfo, output: &str) -> bool {
     } else if has_extension(output, &["webm"]) {
         ["vp8", "vp9", "av1"].contains(&codec)
     } else if has_extension(output, &["mp4", "m4v", "mov"]) {
-        ["h264", "hevc", "av1"].contains(&codec) && source.width % 2 == 0 && source.height % 2 == 0
+        ["h264", "hevc", "av1"].contains(&codec) && source.width.is_multiple_of(2) && source.height.is_multiple_of(2)
     } else {
         false
     }

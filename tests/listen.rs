@@ -55,11 +55,11 @@ fn subtitles_break_at_phrases_join_tiny_cues_and_stay_up_a_second() {
     let srt = fs::read_to_string(file("phrase.srt")).unwrap();
     let cues: Vec<&str> = srt.split("\n\n").filter(|c| !c.trim().is_empty()).collect();
     // Each cue: at most two lines of 32, and at least 1 s on screen.
+    let stamp = Regex::new(r"(\d\d):(\d\d):(\d\d),(\d\d\d)").unwrap();
     for cue in &cues {
         let lines: Vec<&str> = cue.lines().collect();
         assert!(lines.len() <= 4 && lines[2..].iter().all(|l| l.encode_utf16().count() <= 32), "{cue}");
-        let times: Vec<f64> = Regex::new(r"(\d\d):(\d\d):(\d\d),(\d\d\d)")
-            .unwrap()
+        let times: Vec<f64> = stamp
             .captures_iter(lines[1])
             .map(|c| c[1].parse::<f64>().unwrap() * 3600.0 + c[2].parse::<f64>().unwrap() * 60.0 + c[3].parse::<f64>().unwrap() + c[4].parse::<f64>().unwrap() / 1000.0)
             .collect();

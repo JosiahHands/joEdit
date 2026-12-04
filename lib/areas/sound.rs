@@ -30,7 +30,7 @@ pub type Channels = Vec<Vec<f32>>;
 
 /// Decode any sound (or a video's sound) into [left, right], from `from` to `to` seconds (None = the end).
 pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
-    info(input)?; // a clear message when the file has no sound (a picture, a silent video)
+    let length = info(input)?.duration; // a clear message when the file has no sound (a picture, a silent video)
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
     if from != 0.0 {
         args.extend(strings!["-ss", from]);
@@ -54,7 +54,9 @@ pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
             text
         })
     });
-    let (mut left, mut right) = (Vec::new(), Vec::new());
+    // Room for the whole sound up front (growing a long one would briefly need twice the memory).
+    let expected = ((to.unwrap_or(length).min(length) - from).max(0.0) * f64::from(RATE)) as usize + RATE as usize;
+    let (mut left, mut right) = (Vec::with_capacity(expected), Vec::with_capacity(expected));
     if let Some(mut stdout) = child.stdout.take() {
         let mut block = vec![0u8; 1 << 16];
         let mut carry: Vec<u8> = Vec::new();
@@ -2176,10 +2178,11 @@ pub fn normalize_to(input: &str, output: &str, lufs: f64, peak: f64) -> Result<A
     // the limited sound (quick, nothing is written) until it lands on the target.
     let mut ceiling = peak - 0.5;
     let mut gain = lufs - before.lufs;
+    let integrated = regex::Regex::new(r"I:\s+(-?[\d.]+) LUFS")?;
     for _ in 0..5 {
         let log = analyze(input, "audio", &format!("{},ebur128", level(gain, ceiling)))?;
         let summary = &log[log.rfind("Summary:").unwrap_or(0)..];
-        let measured = regex::Regex::new(r"I:\s+(-?[\d.]+) LUFS")?.captures(summary).map_or(lufs, |c| js_number(&c[1]));
+        let measured = integrated.captures(summary).map_or(lufs, |c| js_number(&c[1]));
         if (measured - lufs).abs() <= 0.3 || gain >= 40.0 {
             break;
         }
