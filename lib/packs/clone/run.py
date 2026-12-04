@@ -48,6 +48,7 @@ def make(models, args, progress):
     model = models["model"]
     progress(phase="speaking")
     speech = model.generate(args.text, audio_prompt_path=args.sample, exaggeration=args.emotion, cfg_weight=args.pace)
+    progress(phase="saving")  # a last check: a job cancelled while it spoke writes nothing
     torchaudio.save(args.output, speech.cpu(), model.sr)
     return {"duration": round(speech.shape[-1] / model.sr, 2), "device": models["device"]}
 

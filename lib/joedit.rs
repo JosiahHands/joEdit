@@ -436,34 +436,25 @@ pub fn update(check: bool) -> Result<Answer> {
         return answer(json!({ "from": VERSION, "to": VERSION, "updated": false, "changedPacks": [], "note": format!("joEdit {VERSION} is the newest release.") }));
     }
     let Some(zip_name) = release_zip() else { bail!("There is no joEdit release for {} {}.", platform(), arch()) };
-    let work = LIB.join(".update");
-    remove_folder(&work);
+    // One install or update at a time (install.sh and install.ps1 take the same lock), held until it is done.
+    let _lock = take_install_lock(&LIB)?;
+    // Work folders left by an update that was stopped by force (none is running: this one holds the lock). One that
+    // still holds old parts (old-libs ...) that could not be put back is kept.
+    for entry in fs::read_dir(&*LIB)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let holds_old = fs::read_dir(entry.path()).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("old-"));
+        if (name == ".update" || name.starts_with(".update-")) && !holds_old {
+            remove_folder(&entry.path());
+        }
+    }
+    let work = LIB.join(format!(".update-{}-{}", std::process::id(), random_id(6)));
     fs::create_dir_all(&work)?;
-    let zip = work.join("joEdit.zip");
-    eprintln!("Downloading joEdit {latest} ({zip_name})");
-    download(&format!("{RELEASES}/latest/download/{zip_name}"), &zip)?;
-    unzip(&zip, &work.join("new"))?;
-    // The zip holds a joEdit/ folder, or (Windows) the files themselves.
-    let new = if work.join("new").join("joEdit").is_dir() { work.join("new").join("joEdit") } else { work.join("new") };
-    if !new.join("packs").join("joedit_pack.py").exists() {
-        bail!("The download is not a joEdit release (no joEdit/packs/joedit_pack.py inside).");
+    let (result, kept_safe) = download_and_swap(&latest, zip_name, &work);
+    // The work folder holds the old parts only when they could not all be put back: then it stays.
+    if kept_safe {
+        remove_folder(&work);
     }
-    let exe = std::env::current_exe()?;
-    let program = new.join(exe_name("joedit"));
-    if !program.exists() || !new.join("libs").is_dir() {
-        bail!("The download is missing the joedit program or libs/: nothing was changed.");
-    }
-    // Installed packs whose Python needs changed: they must be installed again.
-    let lock = |folder: &Path, name: &str| fs::read(folder.join("packs").join(name).join("uv.lock")).ok();
-    let changed: Vec<String> = list_packs().into_iter().filter(|p| p.installed && lock(&LIB, &p.name) != lock(&new, &p.name)).map(|p| p.name).collect();
-    // The new program goes next to the old one first, so a full disk fails here, before anything changed.
-    let incoming = exe.with_file_name(exe_name("joedit.new"));
-    fs::copy(&program, &incoming)?;
-    if let Err(error) = swap_in(&new, &work, &exe, &incoming) {
-        let _ = fs::remove_file(&incoming);
-        bail!("The update failed and joEdit {VERSION} was put back: {error:#}");
-    }
-    remove_folder(&work);
+    let changed = result?;
     let mut made = answer(json!({ "from": VERSION, "to": latest, "updated": true, "changedPacks": changed }))?;
     if !changed.is_empty() {
         let again: Vec<String> = changed.iter().map(|name| format!("{CLI} install {name}")).collect();
@@ -472,9 +463,51 @@ pub fn update(check: bool) -> Result<Answer> {
     Ok(made)
 }
 
+// Download the release into `work` and swap it in. Answers the installed packs whose Python needs changed, and
+// whether every old part is back in place or was replaced (false: some are still in `work`).
+fn download_and_swap(latest: &str, zip_name: &str, work: &Path) -> (Result<Vec<String>>, bool) {
+    let prepared = (|| -> Result<_> {
+        let zip = work.join("joEdit.zip");
+        eprintln!("Downloading joEdit {latest} ({zip_name})");
+        download(&format!("{RELEASES}/latest/download/{zip_name}"), &zip)?;
+        unzip(&zip, &work.join("new"))?;
+        // The zip holds a joEdit/ folder, or (Windows) the files themselves.
+        let new = if work.join("new").join("joEdit").is_dir() { work.join("new").join("joEdit") } else { work.join("new") };
+        if !new.join("packs").join("joedit_pack.py").exists() {
+            bail!("The download is not a joEdit release (no joEdit/packs/joedit_pack.py inside).");
+        }
+        let exe = std::env::current_exe()?;
+        let program = new.join(exe_name("joedit"));
+        if !program.exists() || !new.join("libs").is_dir() {
+            bail!("The download is missing the joedit program or libs/: nothing was changed.");
+        }
+        // Installed packs whose Python needs changed: they must be installed again.
+        let lock = |folder: &Path, name: &str| fs::read(folder.join("packs").join(name).join("uv.lock")).ok();
+        let changed: Vec<String> = list_packs().into_iter().filter(|p| p.installed && lock(&LIB, &p.name) != lock(&new, &p.name)).map(|p| p.name).collect();
+        // The new program goes next to the old one first, so a full disk fails here, before anything changed.
+        let incoming = exe.with_file_name(exe_name("joedit.new"));
+        fs::copy(&program, &incoming)?;
+        Ok((new, exe, incoming, changed))
+    })();
+    let (new, exe, incoming, changed) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return (Err(error), true),
+    };
+    let (swapped, all_back) = swap_in(&new, work, &exe, &incoming);
+    if let Err(error) = swapped {
+        let _ = fs::remove_file(&incoming);
+        if all_back {
+            return (Err(anyhow!("The update failed and joEdit {VERSION} was put back: {error:#}")), true);
+        }
+        return (Err(anyhow!("The update failed ({error:#}) and some old parts could not be put back: they are in {}. Move them back into {}.", path_string(work), path_string(&*LIB))), false);
+    }
+    (Ok(changed), true)
+}
+
 // Move the new libs/, packs/, AGENTS.md, LICENSE and program into place. The old ones are moved aside first,
 // and put back if any step fails, so joEdit is never left half updated.
-fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> Result<()> {
+// Answers whether it worked, and whether every old part is back in place after a failure.
+fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> (Result<()>, bool) {
     let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new(); // (where it was, where it is kept)
     let result = (|| -> Result<()> {
         for name in ["libs", "packs", "AGENTS.md", "LICENSE"] {
@@ -522,17 +555,19 @@ fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> Result<()> {
         }
         Ok(())
     })();
+    let mut all_back = true;
     if result.is_err() {
+        // Only this update changes the folder now (it holds the install lock), so what is in each place is its own.
         for (place, kept) in moved.iter().rev() {
             if place.is_dir() {
                 remove_folder(place);
             } else {
                 let _ = fs::remove_file(place);
             }
-            let _ = fs::rename(kept, place);
+            all_back &= fs::rename(kept, place).is_ok();
         }
     }
-    result
+    (result, all_back)
 }
 
 // ---------- the CLI ----------
