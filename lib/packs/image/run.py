@@ -23,7 +23,7 @@ parser.add_argument("--steps", type=int, default=9)
 parser.add_argument("--seed", type=int, default=-1)
 
 
-# `node joedit.ts install image` runs this once to add the model; after that every run is offline.
+# `joedit install image` runs this once to add the model; after that every run is offline.
 def download():
     from huggingface_hub import snapshot_download
 
@@ -47,7 +47,10 @@ def load():
         # Apple Silicon: MLX through mflux, with the ready-made 4-bit model (small, fast).
         from mflux.models.z_image.cli.z_image_turbo_generate import ZImageTurboCommand
 
-        return {"engine": "mflux", "model": ZImageTurboCommand.load(mflux_options(["--prompt", "-"]))}
+        model = ZImageTurboCommand.load(mflux_options(["--prompt", "-"]))
+        steps = StepReport()
+        model.callbacks.register(steps)  # mflux calls it at every step of the drawing
+        return {"engine": "mflux", "model": model, "steps": steps}
     import torch
     from diffusers import ZImagePipeline
 
@@ -62,19 +65,45 @@ def load():
     return {"engine": "diffusers", "pipe": pipe, "device": device}
 
 
+class StepReport:
+    """An mflux in-loop callback: reports each step to joEdit's progress, which also stops the job when it is cancelled
+    (progress raises Cancelled, so the drawing ends at its next step)."""
+
+    def __init__(self):
+        self.progress, self.total, self.done = None, 0, 0
+
+    def call_in_loop(self, t, seed, prompt, latents, config, time_steps):
+        if self.progress:
+            self.done += 1
+            self.progress(self.done, self.total)
+
+
+def model_size(width, height):
+    """The size the model draws at: blocks of 16 pixels, at least 256 on the short side. A small picture is scaled up
+    on both sides by the same factor first, so it keeps its shape and joEdit only shrinks it to the exact size asked for."""
+    grow = max(1.0, 256 / min(width, height))
+    return [max(256, -(-round(side * grow) // 16) * 16) for side in (width, height)]
+
+
 def make(models, args, progress):
     seed = args.seed if args.seed >= 0 else random.randint(0, 2**31 - 1)
-    # The model works in blocks of 16 pixels.
-    width = max(256, round(args.width / 16) * 16)
-    height = max(256, round(args.height / 16) * 16)
+    width, height = model_size(args.width, args.height)
     if models["engine"] == "mflux":
         from mflux.models.z_image.cli.z_image_turbo_generate import ZImageTurboCommand
 
         options = mflux_options(["--prompt", args.prompt, "--width", str(width), "--height", str(height), "--steps", str(args.steps), "--output", args.output])
         progress(phase="drawing")
-        ZImageTurboCommand.generate(models["model"], options, seed, args.prompt).save(path=args.output)
+        steps = models["steps"]
+        steps.progress, steps.total, steps.done = progress, args.steps, 0
+        try:
+            picture = ZImageTurboCommand.generate(models["model"], options, seed, args.prompt)
+        finally:
+            steps.progress = None
+        picture.save(path=args.output)
     else:
         import torch
+
+        progress(phase="drawing")
 
         def step_done(pipe, step, timestep, values):
             progress(step + 1, args.steps)

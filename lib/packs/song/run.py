@@ -1,11 +1,14 @@
-# Whole songs from a description (and lyrics) with ACE-Step 1.5, plus singing over an instrumental and
-# remaking one part of a song.
-# Usage: python run.py <work-folder> --prompt "..." [--lyrics "..."] [--duration 30] [--bpm N] [--seed N] [--steps N]
-#                      [--model turbo|sft|base|xl] [--task song|sing|repaint] [--source song.wav] [--start S] [--end S]
-#                      [--guidance 7]
-#   song     a new song from the description (and lyrics).
+# Whole songs from a description (and lyrics) with ACE-Step 1.5, plus singing over an instrumental, remaking one
+# part of a song, and producing a track again (cover).
+# Usage: python run.py <work-folder> --prompt "..." [--lyrics "..."] [--duration 30] [--bpm N] [--key "A minor"] [--time 4]
+#                      [--seed N] [--steps N] [--model turbo|sft|base|xl] [--task song|sing|repaint|cover]
+#                      [--source song.wav] [--start S] [--end S] [--strength 0.5] [--guidance 7]
+#   song     a new song from the description (and lyrics). An instrumental gets section tags for its length
+#            (intro, verse, chorus, bridge, outro), so it has a form instead of wandering.
 #   sing     a vocal track sung over --source (an instrumental), from --lyrics; the base model's "lego" task.
 #   repaint  remakes --start..--end seconds of --source to the description (and lyrics), keeping the rest.
+#   cover    plays and produces --source again to the description: its form, chords and timing stay
+#            (--strength: how closely, 0..1).
 # Prints one line of JSON: {"file", "duration", "seed", "model", "device", "tier", "lm", "backend", "offload", "seconds", "ramGb"}, plus "vramGb" on NVIDIA.
 # Runs as a joEdit worker too (see ../joedit_pack.py): the models stay loaded between songs.
 # The models (several GB) download into checkpoints/ next to this pack's environment when it is installed;
@@ -34,12 +37,15 @@ parser.add_argument("--bpm", type=int, default=None)
 parser.add_argument("--seed", type=int, default=-1)
 parser.add_argument("--steps", type=int, default=0)  # 0 = the model's own (turbo 8, the others 32); turbo takes at most 20
 parser.add_argument("--model", default="", choices=["", *MODELS])  # "" = turbo (base for sing)
-parser.add_argument("--task", default="song", choices=["song", "sing", "repaint"])
+parser.add_argument("--task", default="song", choices=["song", "sing", "repaint", "cover"])
 parser.add_argument("--source", default=None)
 parser.add_argument("--start", type=float, default=0)
 parser.add_argument("--end", type=float, default=-1)
 parser.add_argument("--language", default="unknown")  # the lyrics' language (en, es, ja …): sing and repaint can't detect it
 parser.add_argument("--guidance", type=float, default=7.0)  # how closely the guided models follow the prompt (turbo ignores it)
+parser.add_argument("--key", default="")  # "A minor", "F# major" ("" = the model decides)
+parser.add_argument("--time", default="")  # beats per bar: 2, 3, 4 or 6 ("" = the model decides)
+parser.add_argument("--strength", type=float, default=0.5)  # cover: how closely it keeps the source (0..1)
 
 # Keep ACE-Step's models inside joEdit's pack folder (lib/.packs/song/checkpoints).
 home = os.path.dirname(os.path.dirname(sys.executable))
@@ -85,7 +91,7 @@ def use_model(models, name):
     if models["model"] == name:
         return
     if not os.path.isdir(os.path.join(CHECKPOINTS, MODELS[name])):
-        raise ValueError(f'The "{name}" song model is not installed. Run: node joedit.ts install song --extra {name}')
+        raise ValueError(f'The "{name}" song model is not installed. Run: joedit install song --extra {name}')
     # Free the model in use first (ACE-Step only does this on NVIDIA), so two never share the memory.
     if models["model"]:
         import gc
@@ -114,7 +120,7 @@ def use_model(models, name):
     models["model"] = name
 
 
-# `node joedit.ts install song` runs this once: it downloads the models, then loads them to check; after that every run is offline.
+# `joedit install song` runs this once: it downloads the models, then loads them to check; after that every run is offline.
 # JOEDIT_EXTRA (from `install song --extra sft,xl`) adds the bigger music models.
 def download():
     from acestep.model_downloader import ensure_main_model
@@ -150,6 +156,14 @@ def seed_everything(seed, device):
         mlx.core.random.seed(seed)
 
 
+def instrumental_form(duration):
+    """Section tags for an instrumental of this length: a form for the model to follow."""
+    if duration < 25:
+        return "[Instrumental]"
+    parts = ["Intro", "Verse", "Chorus", "Outro"] if duration < 50 else ["Intro", "Verse", "Chorus", "Verse", "Chorus", "Bridge", "Chorus", "Outro"]
+    return "\n\n".join(f"[{part}]\n[Instrumental]" for part in parts)
+
+
 def make(models, args, progress):
     from acestep.constants import TASK_INSTRUCTIONS
     from acestep.inference import GenerationConfig, GenerationParams, generate_music
@@ -166,11 +180,19 @@ def make(models, args, progress):
         seed_everything(args.seed, models["device"])
 
     lyrics = args.lyrics.strip()
-    common = dict(caption=args.prompt, bpm=args.bpm, inference_steps=args.steps or STEPS[name], seed=args.seed, guidance_scale=args.guidance)
+    common = dict(caption=args.prompt, bpm=args.bpm, inference_steps=args.steps or STEPS[name], seed=args.seed, guidance_scale=args.guidance,
+                  keyscale=args.key, timesignature=args.time)
     if args.task == "song":
         params = GenerationParams(
             task_type="text2music", thinking=bool(models["lm"]),  # the language model plans the song first when there is one
-            lyrics=lyrics or "[Instrumental]", instrumental=not lyrics, duration=args.duration, **common,
+            lyrics=lyrics or instrumental_form(args.duration), instrumental=not lyrics, duration=args.duration, **common,
+        )
+    elif args.task == "cover":
+        # "cover": the source's structure (form, chords, timing) is kept and played again to the description.
+        params = GenerationParams(
+            task_type="cover", instruction=TASK_INSTRUCTIONS["cover"], src_audio=args.source, audio_cover_strength=args.strength,
+            thinking=False, lyrics=lyrics or "[Instrumental]", instrumental=not lyrics, vocal_language=args.language,
+            duration=args.duration, **common,
         )
     elif args.task == "sing":
         # "lego": the base model writes one new track (here the lead vocal) that fits the music it hears.

@@ -1,7 +1,9 @@
 node_modules/
-.packs/
-.assets/
-.models/
+.packs
+.assets
+.models
 .joedit-cache/
-.jobs/
+.jobs
 __pycache__/
+target/
+libs/ffmpeg/

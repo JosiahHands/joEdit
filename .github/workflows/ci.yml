@@ -1,0 +1,49 @@
+# Build and test joEdit on macOS, Linux and Windows for every push and pull request.
+# Tests that need a model, pack, asset, Chrome, Blender or a GPU are skipped where they are missing.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux build libraries (Skia needs fontconfig)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1 # the same as rust-toolchain.toml
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            lib
+            .
+
+      - name: Build
+        run: cargo build --release --manifest-path lib/Cargo.toml
+
+      - name: Lint (no warnings allowed)
+        if: runner.os == 'Linux'
+        run: cargo clippy --all-targets --manifest-path lib/Cargo.toml -- -D warnings
+
+      - name: Test
+        run: cargo test --no-fail-fast

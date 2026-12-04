@@ -1,5 +1,6 @@
 # Auto release: a commit on main whose title starts with a version, like "v2.1.1: color fixes",
 # is tagged v2.1.1 and published as "joEdit 2.1.1". The release notes are the commit message body.
+# Each release carries a ready-to-run joEdit folder for macOS, Windows and Linux (no Rust or Node needed).
 name: Release
 
 on:
@@ -10,12 +11,13 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  version:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Release the version in the commit title
+      - id: tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -23,12 +25,75 @@ jobs:
           tag=$(echo "$title" | grep -oE '^v[0-9]+\.[0-9]+\.[0-9]+' || true)
           if [ -z "$tag" ]; then
             echo "No vX.Y.Z at the start of \"$title\": nothing to release."
-            exit 0
-          fi
-          if gh release view "$tag" > /dev/null 2>&1; then
+          elif gh release view "$tag" > /dev/null 2>&1; then
             echo "$tag is already released."
-            exit 0
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
           fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.tag != ''
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: ubuntu-latest, name: linux-x64 }
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+          - { os: windows-latest, name: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux build libraries (Skia needs fontconfig)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1 # the same as rust-toolchain.toml
+          components: clippy
+      - name: Build
+        # The dist profile (lib/Cargo.toml): link-time optimized and stripped, for a smaller program.
+        run: cargo build --profile dist --manifest-path lib/Cargo.toml
+      - name: Pack the joEdit folder
+        shell: bash
+        run: |
+          mkdir -p dist/joEdit
+          cp lib/target/dist/joedit* dist/joEdit/ 2>/dev/null || true
+          rm -f dist/joEdit/*.d dist/joEdit/*.pdb
+          # Libraries the program loads from its own folder (ONNX Runtime's DirectML.dll on Windows).
+          cp lib/target/dist/*.dll lib/target/dist/*.so lib/target/dist/*.dylib dist/joEdit/ 2>/dev/null || true
+          cp -r lib/AGENTS.md lib/LICENSE lib/packs dist/joEdit/
+          mkdir -p dist/joEdit/libs
+          cp -r lib/libs/fonts lib/libs/raylib lib/libs/ffmpeg lib/libs/gl-transitions lib/libs/three dist/joEdit/libs/
+          find dist/joEdit -name __pycache__ -prune -exec rm -rf {} +
+          # Every system unzips to joEdit/: macOS and Linux zips hold a joEdit/ folder; Windows' "Extract All" names
+          # the folder after the zip, so the Windows zip is joEdit.zip with the files at its top.
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            (cd dist/joEdit && 7z a -tzip ../joEdit.zip . > /dev/null)
+            echo "ZIP=joEdit.zip" >> "$GITHUB_ENV"
+          else
+            (cd dist && 7z a -tzip "joEdit-${{ matrix.name }}.zip" joEdit > /dev/null)
+            echo "ZIP=joEdit-${{ matrix.name }}.zip" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: joEdit-${{ matrix.name }}
+          path: dist/${{ env.ZIP }}
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=${{ needs.version.outputs.tag }}
           # The commit message body, without the co-author line, becomes the release notes.
           git log -1 --format=%b | grep -v '^Co-Authored-By:' > notes.md
-          gh release create "$tag" --target "$GITHUB_SHA" --title "joEdit ${tag#v}" --notes-file notes.md --latest
+          gh release create "$tag" dist/*.zip --target "$GITHUB_SHA" --title "joEdit ${tag#v}" --notes-file notes.md --latest

@@ -6,6 +6,7 @@ import os
 
 import bpy
 from mathutils import Vector
+from mathutils.geometry import interpolate_bezier
 
 # Filled in by setup() from the render settings, so scripts can plan their animation.
 FPS = 30
@@ -43,8 +44,18 @@ def clear():
             collection.remove(item)
 
 
+def _luminance(color):
+    return 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2]
+
+
+# The most light a backdrop gives the scene (linear luminance): a white backdrop lights like a pale grey room, so the
+# studio lights still shape the objects and a white product stays visible against it.
+SKY_LIGHT = 0.12
+
+
 def sky(color="#101014", top=None, strength=1.0):
-    """Background color of the world (also lights the scene a little). `top` makes a vertical gradient."""
+    """Background color of the world, seen exactly as given. It also lights the scene a little (a bright backdrop
+    is dimmed for that, so it never floods the scene). `top` makes a vertical gradient."""
     world = bpy.context.scene.world or bpy.data.worlds.new("World")
     bpy.context.scene.world = world
     try:
@@ -54,11 +65,21 @@ def sky(color="#101014", top=None, strength=1.0):
     nodes, links = world.node_tree.nodes, world.node_tree.links
     nodes.clear()
     output = nodes.new("ShaderNodeOutputWorld")
-    background = nodes.new("ShaderNodeBackground")
-    background.inputs["Strength"].default_value = strength
-    links.new(background.outputs["Background"], output.inputs["Surface"])
+    # The camera sees the backdrop color; reflections and light come from a dimmer copy of it.
+    seen = nodes.new("ShaderNodeBackground")
+    seen.inputs["Strength"].default_value = strength
+    lit = nodes.new("ShaderNodeBackground")
+    brightest = max(_luminance(hex_color(color)), _luminance(hex_color(top)) if top else 0.0)
+    lit.inputs["Strength"].default_value = strength * min(1.0, SKY_LIGHT / max(brightest, 1e-6))
+    path = nodes.new("ShaderNodeLightPath")
+    mix = nodes.new("ShaderNodeMixShader")
+    links.new(path.outputs["Is Camera Ray"], mix.inputs["Fac"])
+    links.new(lit.outputs["Background"], mix.inputs[1])
+    links.new(seen.outputs["Background"], mix.inputs[2])
+    links.new(mix.outputs["Shader"], output.inputs["Surface"])
     if top is None:
-        background.inputs["Color"].default_value = hex_color(color)
+        seen.inputs["Color"].default_value = hex_color(color)
+        lit.inputs["Color"].default_value = hex_color(color)
         return world
     # Gradient: mix the two colors by how far up the view points.
     coords = nodes.new("ShaderNodeTexCoord")
@@ -71,7 +92,8 @@ def sky(color="#101014", top=None, strength=1.0):
     ramp.color_ramp.elements[1].position = 0.45
     links.new(coords.outputs["Generated"], separate.inputs["Vector"])
     links.new(separate.outputs["Z"], ramp.inputs["Fac"])
-    links.new(ramp.outputs["Color"], background.inputs["Color"])
+    links.new(ramp.outputs["Color"], seen.inputs["Color"])
+    links.new(ramp.outputs["Color"], lit.inputs["Color"])
     return world
 
 
@@ -131,25 +153,142 @@ def shape(kind="cube", location=(0, 0, 0), size=1.0, rotation=(0, 0, 0), materia
     return _finish(obj, location, rotation, material)
 
 
+def _plain(name):
+    return "".join(c for c in name.lower() if c.isalnum())
+
+
+def font_path(font):
+    """A font file from a .ttf/.otf path or a joEdit font name ("Bebas Neue", "BebasNeue", "inter")."""
+    if os.path.isfile(font):
+        return font
+    wanted = _plain(os.path.splitext(font)[0] if font.lower().endswith((".ttf", ".otf")) else font)
+    names = sorted(os.listdir(FONTS)) if FONTS and os.path.isdir(FONTS) else []
+    for name in names:
+        if name.lower().endswith((".ttf", ".otf")) and _plain(os.path.splitext(name)[0]) == wanted:
+            return os.path.join(FONTS, name)
+    known = ", ".join(os.path.splitext(n)[0] for n in names if n.lower().endswith((".ttf", ".otf")))
+    raise ValueError(f"Unknown font {font!r}. joEdit's fonts: {known}. Or give the path of a .ttf or .otf file.")
+
+
 def text3d(text, size=1.0, depth=0.15, bevel=0.02, font=None, material=None, location=(0, 0, 0), rotation=(90, 0, 0)):
     """Solid 3D letters, centered on `location`, standing up and facing the camera (-Y) by default.
-    font: a .ttf/.otf path, or a joEdit font name like "BebasNeue" or "Montserrat"."""
-    curve = bpy.data.curves.new("text", type="FONT")
-    curve.body = text
-    curve.size = size
+    font: a .ttf/.otf path, or a joEdit font name like "Bebas Neue" or "Montserrat" (an unknown name is an error)."""
+    script = _unshaped_script(text)
+    if script:
+        raise ValueError(
+            f"3D text cannot write {script} letters: Blender does not join them or write right to left, so they would "
+            "come out broken. Make the words with joEdit's graphics title (2D, shaped correctly; a see-through .mov) "
+            "and lay them over the 3D render with video overlay."
+        )
+    letters = bpy.data.curves.new("letters", type="FONT")
+    letters.body = text
+    letters.size = size
+    letters.align_x = "CENTER"
+    letters.align_y = "CENTER"
+    if font:
+        letters.font = bpy.data.fonts.load(font_path(font), check_existing=True)
+    # The letters' outlines, cleaned: fonts have tiny back-and-forth steps and specks in their outlines that a
+    # bevel turns into long spikes (Bebas Neue's "A", hand-drawn fonts). Steps smaller than the bevel are merged.
+    source = bpy.data.objects.new("letters", letters)
+    bpy.context.scene.collection.objects.link(source)
+    curve = bpy.data.curves.new("text", type="CURVE")
+    curve.dimensions = "2D"
+    curve.fill_mode = "BOTH"
+    _clean_outlines(source, curve, tolerance=max(0.004 * size, 0.6 * bevel))
+    bpy.data.objects.remove(source, do_unlink=True)
+    bpy.data.curves.remove(letters)
     curve.extrude = depth / 2
     curve.bevel_depth = bevel
     curve.bevel_resolution = 4
-    curve.align_x = "CENTER"
-    curve.align_y = "CENTER"
-    path = font
-    if font and not os.path.exists(font) and FONTS:
-        path = os.path.join(FONTS, f"{font}.ttf")
-    if path and os.path.exists(path):
-        curve.font = bpy.data.fonts.load(path, check_existing=True)
     obj = bpy.data.objects.new("text", curve)
     bpy.context.scene.collection.objects.link(obj)
     return _finish(obj, location, rotation, material)
+
+
+def _unshaped_script(text):
+    """The writing system Blender's text cannot shape (right-to-left, or letters that join or stack), or None.
+    The same ranges as unshaped_script in 3d.rs."""
+    ranges = [
+        ("Hebrew", 0x0590, 0x05FF), ("Hebrew", 0xFB1D, 0xFB4F),
+        ("Arabic", 0x0600, 0x06FF), ("Arabic", 0x0750, 0x077F), ("Arabic", 0x0870, 0x08FF), ("Arabic", 0xFB50, 0xFDFF), ("Arabic", 0xFE70, 0xFEFF),
+        ("right-to-left", 0x0700, 0x074F), ("right-to-left", 0x0780, 0x086F), ("right-to-left", 0x10800, 0x10FFF), ("right-to-left", 0x1E800, 0x1EFFF),
+        ("Indic", 0x0900, 0x0DFF), ("Thai and Lao", 0x0E00, 0x0EFF),
+        ("Tibetan, Myanmar, Khmer and Mongolian", 0x0F00, 0x109F), ("Tibetan, Myanmar, Khmer and Mongolian", 0x1780, 0x18AF),
+    ]
+    for char in text:
+        for name, low, high in ranges:
+            if low <= ord(char) <= high:
+                return name
+    return None
+
+
+def _clean_outlines(source, curve, tolerance):
+    """Copy the outlines of a text object into `curve` as the lines Blender would draw them with, cleaned for a
+    bevel. Font outlines have tiny back-and-forth steps, curls and specks (Bebas Neue's "A", hand-drawn fonts) and
+    needle-sharp corners, and a bevel turns each into a long spike: points closer than `tolerance` are merged,
+    lines that turn straight back are cut, sharp corners are blunted and specks dropped."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = source.evaluated_get(depsgraph)
+    outlines = evaluated.to_curve(depsgraph)
+    for spline in outlines.splines:
+        given = spline.bezier_points
+        line = []
+        for i, start in enumerate(given):
+            end = given[(i + 1) % len(given)]
+            if start.handle_right_type == "VECTOR" and end.handle_left_type == "VECTOR":
+                line.append(start.co.xy.copy())  # a straight step
+            else:
+                steps = interpolate_bezier(start.co, start.handle_right, end.handle_left, end.co, spline.resolution_u + 1)
+                line.extend(point.xy.copy() for point in steps[:-1])
+        line = _clean_line(line, tolerance)
+        xs, ys = [p.x for p in line], [p.y for p in line]
+        if len(line) < 3 or (max(xs) - min(xs) < 2 * tolerance and max(ys) - min(ys) < 2 * tolerance):
+            continue  # a speck
+        copy = curve.splines.new("POLY")
+        copy.points.add(len(line) - 1)
+        for target, point in zip(copy.points, line):
+            target.co = (point.x, point.y, 0, 1)
+        copy.use_cyclic_u = True
+        copy.use_smooth = spline.use_smooth
+    evaluated.to_curve_clear()
+
+
+def _clean_line(line, tolerance):
+    """A closed outline (a list of 2D points) without points closer than `tolerance` to the one before, without
+    points where it turns straight back, and with sharp corners (turning more than 150 degrees) cut off flat."""
+
+    def turn(i):
+        coming, going = line[i] - line[i - 1], line[(i + 1) % len(line)] - line[i]
+        return coming.angle(going) if coming.length > 1e-12 and going.length > 1e-12 else math.pi
+
+    changed = True
+    while changed and len(line) >= 3:
+        changed = False
+        kept = [line[0]]
+        for point in line[1:]:
+            if (point - kept[-1]).length >= tolerance:
+                kept.append(point)
+        if len(kept) > 1 and (kept[-1] - kept[0]).length < tolerance:
+            kept.pop()
+        changed = len(kept) != len(line)
+        line = kept
+        if len(line) < 3:
+            break
+        straight_back = [i for i in range(len(line)) if turn(i) > math.radians(175)]
+        if straight_back:
+            del line[straight_back[0]]
+            changed = True
+    if len(line) < 3:
+        return line
+    blunted = []
+    for i, point in enumerate(line):
+        if turn(i) < math.radians(150):
+            blunted.append(point)
+            continue
+        before, after = line[i - 1], line[(i + 1) % len(line)]
+        blunted.append(point + (before - point).normalized() * tolerance / 2)
+        blunted.append(point + (after - point).normalized() * tolerance / 2)
+    return blunted
 
 
 def load(path, size=2.0, location=(0, 0, 0)):
@@ -190,11 +329,13 @@ def load(path, size=2.0, location=(0, 0, 0)):
 
 
 def ground(color="#1A1A1F", size=60, reflect=0.0, shadow_only=False):
-    """A floor at height 0. reflect 0..1 makes it glossy. shadow_only shows only shadows (for see-through renders)."""
+    """A floor at height 0. reflect 0..1 makes it glossy. shadow_only shows only shadows (for see-through renders).
+    A light floor glows a little, like a lit studio backdrop, so it still looks its color under the dimmed sky."""
     bpy.ops.mesh.primitive_plane_add(size=size)
     floor = bpy.context.active_object
     floor.name = "ground"
-    floor.data.materials.append(material(color, rough=1 - 0.9 * reflect, name="ground"))
+    glow = 0.95 * max(0.0, 1 - SKY_LIGHT / max(_luminance(hex_color(color)), 1e-6))
+    floor.data.materials.append(material(color, rough=1 - 0.9 * reflect, glow=glow, name="ground"))
     if shadow_only:
         floor.is_shadow_catcher = True
     return floor
@@ -345,3 +486,18 @@ def setup(settings):
             scene.eevee.use_raytracing = True  # real reflections and refraction (glass, chrome, wet floors)
     # Soft motion blur makes movement look filmed rather than computed.
     render.use_motion_blur = settings.get("motion_blur", True)
+    color_view(settings.get("view", "AgX"))
+
+
+def color_view(name="Standard"):
+    """How colors are shown. "Standard": exactly as given ("#FFFFFF" is white, brand colors match 2D graphics).
+    "AgX" (the default for scenes): soft, film-like highlights that never clip, but every color a little duller."""
+    settings = bpy.context.scene.view_settings
+    known = {"standard": "Standard", "agx": "AgX", "filmic": "Filmic", "khronos pbr neutral": "Khronos PBR Neutral"}
+    try:
+        settings.view_transform = known.get(name.lower(), name)
+    except TypeError:
+        raise ValueError(f"Unknown color view {name!r}. Views: Standard, AgX, Filmic, Khronos PBR Neutral") from None
+    settings.look = "None"
+    settings.exposure = 0
+    settings.gamma = 1

@@ -1,0 +1,35 @@
+# The development package: joEdit's tests (tests/) and the `joedit` program built from lib/ for them.
+# lib/ is the library itself (its own Cargo.toml and workspace); this package only depends on it.
+# Run the tests with: cargo test
+[package]
+name = "joedit-dev"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+exclude = ["lib"] # lib/ is its own workspace (it is the library, built on its own too)
+
+# The same program as lib's, so the tests can run it (CARGO_BIN_EXE_joedit).
+[[bin]]
+name = "joedit"
+path = "lib/joedit.rs"
+test = false
+doctest = false
+
+[dependencies]
+joedit = { path = "lib" }
+# What lib/joedit.rs names directly (the same versions as lib/Cargo.toml).
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+sysinfo = "0.39.6"
+
+[dev-dependencies]
+image = "0.25.10"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+# Colour profiles and drawing, to make test pictures (the same versions as lib/Cargo.toml).
+moxcms = "0.8.1"
+skia-safe = { version = "0.158.0", features = ["textlayout"] }
+# Test release and asset zips (the same version as lib/Cargo.toml).
+zip = { version = "2", default-features = false, features = ["deflate"] }

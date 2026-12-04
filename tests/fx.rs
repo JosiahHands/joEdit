@@ -1,0 +1,211 @@
+//! fx: GPU effects, LUTs, the agent's own GLSL, transitions and galleries (raylib in libs/raylib).
+//! Run with: cargo test --test fx
+
+mod common;
+
+use common::*;
+use joedit::areas::fx;
+use std::fs;
+use std::sync::LazyLock;
+
+// A 2 s clip of one color with a tone, another without sound, and a still, to check colors exactly.
+static FX_FILES: LazyLock<()> = LazyLock::new(|| {
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x204080:s=320x180:r=30:d=2", "-f", "lavfi", "-i", "sine=f=440:d=2",
+        "-shortest", "-pix_fmt", "yuv420p", &file("fx-a.mp4"),
+    ]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xE0C020:s=320x180:r=30:d=2", "-pix_fmt", "yuv420p", &file("fx-b.mp4")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x204080:s=64x64", "-frames:v", "1", &file("fx-still.png")]);
+});
+
+fn fx_files() -> bool {
+    if !has_raylib() {
+        skip("no GPU raylib can start (raylib missing, or no display)");
+        return false;
+    }
+    LazyLock::force(&FX_FILES);
+    true
+}
+
+// The red, green and blue of a "srgb(r,g,b)" text.
+fn channels(color: &str) -> Vec<i32> {
+    regex::Regex::new(r"\d+").unwrap().find_iter(color).map(|m| m.as_str().parse().unwrap()).collect()
+}
+
+// A color within 6 of r, g, b.
+fn near_color(actual: &str, r: i32, g: i32, b: i32) {
+    let c = channels(actual);
+    assert!((c[0] - r).abs() <= 6 && (c[1] - g).abs() <= 6 && (c[2] - b).abs() <= 6, "{actual} is not near {r},{g},{b}");
+}
+
+#[test]
+fn raylib_is_included_for_every_system_and_missing_driver_functions_are_explained() {
+    for (platform, arch) in [("darwin", "arm64"), ("win32", "x64"), ("linux", "x64"), ("linux", "arm64")] {
+        assert!(fx::raylib_file(platform, arch).exists(), "{platform} {arch}");
+    }
+    // On Windows the shader functions come from the driver by name; a driver without one says so.
+    for missing in [0isize, 1, 3, -1] {
+        let error = fx::driver_function("glCreateShader", |_| missing as *const std::ffi::c_void).unwrap_err().to_string();
+        assert!(error.contains("graphics driver has no glCreateShader"), "{error}");
+    }
+    assert!(fx::driver_function("glCreateShader", |_| 0x1000 as *const std::ffi::c_void).is_ok());
+}
+
+#[test]
+fn list_names_the_effects_and_about_80_transitions() {
+    if !has_raylib() {
+        return skip("no GPU raylib can start (raylib missing, or no display)");
+    }
+    let all = ok_json(&["fx", "list"]);
+    let (effects, transitions) = (all["count"]["effects"].as_u64().unwrap(), all["count"]["transitions"].as_u64().unwrap());
+    assert!(effects >= 40 && transitions >= 70, "{}", all["count"]);
+    assert!(all["looks"]["bloom"].is_string() && all["particles"]["snow"].is_string());
+    assert!(all["transitions"]["cross-zoom"].is_string() && all["transitions"]["whip-left"].is_string());
+    // Settings read like the TypeScript catalog (whole numbers without ".0", lists with spaces).
+    assert_eq!(all["looks"]["bloom"], "bright parts glow (bright footage: lower strength or raise threshold) (threshold=0.7, radius=16, strength=0.8)");
+    assert_eq!(all["transitions"]["bounce"], "shadow_colour=0 0 0 0.6, shadow_height=0.075, bounces=3");
+}
+
+#[test]
+fn apply_changes_every_frame_and_keeps_the_length_and_sound() {
+    if !fx_files() {
+        return;
+    }
+    let result = ok_json(&["fx", "apply", &file("fx-a.mp4"), &file("fx-inverted.mp4"), "--effect", "invert"]);
+    assert_eq!(result["frames"], 60);
+    assert!((result["made"]["duration"].as_f64().unwrap() - 2.0).abs() < 0.1 && result["made"]["hasAudio"] == true, "{result}");
+    frame_at(&file("fx-inverted.mp4"), 1.0, &file("fx-inverted.png"));
+    near_color(&pixel(&file("fx-inverted.png"), 100, 100), 0xdf, 0xbf, 0x7f);
+    // amount 0.5 is halfway between the original and the effect
+    ok(&["fx", "apply", &file("fx-still.png"), &file("fx-half.png"), "--effect", "invert", "--amount", "0.5"]);
+    near_color(&pixel(&file("fx-half.png"), 10, 10), 128, 128, 128);
+}
+
+#[test]
+fn apply_chains_effects_takes_settings_and_turns_a_picture_into_a_clip() {
+    if !fx_files() {
+        return;
+    }
+    ok(&["fx", "apply", &file("fx-still.png"), &file("fx-tinted.png"), "--effect", "bw,duotone", "--set", "dark=#000000,light=#FF0000"]);
+    let c = channels(&pixel(&file("fx-tinted.png"), 10, 10));
+    assert!(c[0] > 20 && c[0] < 40 && c[1] < 5 && c[2] < 5, "{c:?}"); // dark blue -> gray 0.21 -> red 0.11
+    let clip = ok_json(&["fx", "apply", &file("fx-still.png"), &file("fx-snow.mp4"), "--effect", "snow", "--duration", "1.5"]);
+    assert!((clip["made"]["duration"].as_f64().unwrap() - 1.5).abs() < 0.1, "{clip}");
+    let wrong_setting = cli(&["fx", "apply", &file("fx-still.png"), &file("x.png"), "--effect", "bloom", "--set", "speed=2"]);
+    assert!(wrong_setting.stderr.contains("bloom.radius"), "{}", wrong_setting.stderr);
+    let unknown = cli(&["fx", "apply", &file("fx-still.png"), &file("x.png"), "--effect", "sparkle"]);
+    assert!(unknown.stderr.contains("Unknown effect"), "{}", unknown.stderr);
+}
+
+#[test]
+fn apply_runs_a_cube_lut_and_the_agents_own_glsl_with_line_numbers_on_errors() {
+    if !fx_files() {
+        return;
+    }
+    // A 2x2x2 LUT that swaps red and blue.
+    fs::write(file("swap.cube"), "LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n").unwrap();
+    ok(&["fx", "apply", &file("fx-still.png"), &file("fx-lut.png"), "--effect", "lut", "--lut", &file("swap.cube")]);
+    near_color(&pixel(&file("fx-lut.png"), 10, 10), 0x80, 0x40, 0x20);
+    fs::write(file("green.glsl"), "vec4 effect(vec2 uv) {\n  return vec4(0.0, 1.0, 0.0, 1.0);\n}\n").unwrap();
+    ok(&["fx", "apply", &file("fx-still.png"), &file("fx-green.png"), "--effect", &file("green.glsl")]);
+    near_color(&pixel(&file("fx-green.png"), 10, 10), 0, 255, 0);
+    fs::write(file("broken.glsl"), "vec4 effect(vec2 uv) {\n  return pixel(uv) * nope;\n}\n").unwrap();
+    let broken = cli(&["fx", "apply", &file("fx-still.png"), &file("x.png"), "--effect", &file("broken.glsl")]);
+    assert!(regex::Regex::new(r"line 2.*nope").unwrap().is_match(&broken.stderr), "{}", broken.stderr);
+}
+
+#[test]
+fn transition_overlaps_two_clips_and_crossfades_the_sound() {
+    if !fx_files() {
+        return;
+    }
+    let result = ok_json(&["fx", "transition", &file("fx-a.mp4"), &file("fx-b.mp4"), &file("fx-ab.mp4"), "--name", "fade", "--duration", "1"]);
+    assert!((result["made"]["duration"].as_f64().unwrap() - 3.0).abs() < 0.1 && result["made"]["hasAudio"] == true, "{result}");
+    for (time, [r, g, b]) in [(0.5, [0x20, 0x40, 0x80]), (2.5, [0xe0, 0xc0, 0x20])] {
+        frame_at(&file("fx-ab.mp4"), time, &file("fx-ab.png"));
+        near_color(&pixel(&file("fx-ab.png"), 100, 100), r, g, b);
+    }
+    frame_at(&file("fx-ab.mp4"), 1.5, &file("fx-ab.png")); // halfway: a blend of both
+    near_color(&pixel(&file("fx-ab.png"), 100, 100), 0x80, 0x80, 0x50);
+    let wrong = cli(&["fx", "transition", &file("fx-a.mp4"), &file("fx-b.mp4"), &file("x.mp4"), "--name", "fade", "--set", "nope=1"]);
+    assert!(wrong.stderr.contains("no setting nope"), "{}", wrong.stderr);
+}
+
+#[test]
+fn gallery_shows_every_effect_and_every_transition() {
+    if !fx_files() {
+        return;
+    }
+    assert!(ok_json(&["fx", "gallery", &file("fx-effects.png")])["count"].as_u64().unwrap() >= 40);
+    let transitions = ok_json(&["fx", "gallery", &file("fx-transitions.png"), "--kind", "transitions", "--input", &file("fx-a.mp4")]);
+    assert!(transitions["count"].as_u64().unwrap() >= 70 && transitions["made"]["width"].as_u64().unwrap() > 1000, "{transitions}");
+    // Each transition's three moments sit in a light frame, so the groups stand apart: going down the first tile's
+    // left edge, the first thing below the title is the frame, not a picture.
+    let height = transitions["made"]["height"].as_u64().unwrap() as u32;
+    let edge = rgba(&file("fx-transitions.png"), Some(&format!("1x{height}+9+0")));
+    let below_title = edge.chunks(4).find(|p| p[..3] != [0x20, 0x20, 0x20]).unwrap().to_vec();
+    assert_eq!(below_title, [0x70, 0x70, 0x78, 255]);
+}
+
+#[test]
+fn transitions_refuse_no_length_and_report_the_real_length() {
+    if !fx_files() {
+        return;
+    }
+    let zero = cli(&["fx", "transition", &file("fx-a.mp4"), &file("fx-b.mp4"), &file("x.mp4"), "--name", "fade", "--duration", "0"]);
+    assert!(zero.code == 1 && zero.stderr.contains("more than 0"), "{}", zero.stderr);
+    let result = ok_json(&["fx", "transition", &file("fx-still.png"), &file("fx-a.mp4"), &file("fx-still-a.mp4"), "--name", "cube", "--duration", "0.5"]);
+    near(result["length"].as_f64().unwrap(), result["made"]["duration"].as_f64().unwrap(), 0.1);
+}
+
+#[test]
+fn particles_over_a_see_through_picture_make_an_overlay() {
+    if !fx_files() {
+        return;
+    }
+    paint(&file("fx-clear.png"), 320, 180, |_, _| CLEAR);
+    ok(&["fx", "apply", &file("fx-clear.png"), &file("fx-snow.png"), "--effect", "snow"]);
+    let pixels = rgba(&file("fx-snow.png"), None);
+    let flakes = pixels.chunks(4).filter(|p| p[3] > 200 && p[0] > 200).count();
+    let clear = pixels.chunks(4).filter(|p| p[3] == 0).count();
+    assert!(flakes > 20 && clear > pixels.len() / 8, "flakes {flakes}, clear {clear}");
+    // As video, a .mov keeps the transparency.
+    ok(&["fx", "apply", &file("fx-clear.png"), &file("fx-snow.mov"), "--effect", "snow", "--duration", "0.5"]);
+    let format = joedit::core::shared::probe(&file("fx-snow.mov")).unwrap().streams[0].pix_fmt.clone().unwrap_or_default();
+    assert!(format.starts_with("yuva"), "{format}");
+    // On an opaque picture nothing turns see-through.
+    ok(&["fx", "apply", &file("fx-still.png"), &file("fx-snow-still.png"), "--effect", "snow"]);
+    assert!(rgba(&file("fx-snow-still.png"), None).chunks(4).all(|p| p[3] == 255));
+}
+
+#[test]
+fn svg_pictures_go_through_effects() {
+    if !fx_files() {
+        return;
+    }
+    fs::write(file("fx-square.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#204080"/></svg>"##).unwrap();
+    ok(&["fx", "apply", &file("fx-square.svg"), &file("fx-svg.png"), "--effect", "invert"]);
+    near_color(&pixel(&file("fx-svg.png"), 10, 10), 0xdf, 0xbf, 0x7f);
+}
+
+#[test]
+fn a_clip_goes_through_the_gpu_without_losing_or_reordering_frames() {
+    if !fx_files() {
+        return;
+    }
+    // A clip that gets brighter every frame: frames read ahead, drawn, read back late and written on another
+    // thread must stay in order, and none may be lost.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=3,geq=lum='N*2':cb=128:cr=128", "-pix_fmt", "yuv420p",
+        &file("fx-ramp.mp4"),
+    ]);
+    let result = ok_json(&["fx", "apply", &file("fx-ramp.mp4"), &file("fx-ramp-out.mkv"), "--effect", "invert"]);
+    assert_eq!(result["frames"], 90);
+    let mut last = 300.0;
+    for time in [0.5, 1.5, 2.5] {
+        frame_at(&file("fx-ramp-out.mkv"), time, &file("fx-ramp.png"));
+        let level = mean(&file("fx-ramp.png"), None) * 255.0;
+        assert!(level < last - 20.0, "frames out of order at {time} s: {level} after {last}");
+        last = level;
+    }
+}

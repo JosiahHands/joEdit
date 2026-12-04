@@ -21,7 +21,7 @@ parser.add_argument("--emotion", type=float, default=0.5)  # 0.25 calm ... 1.0 v
 parser.add_argument("--pace", type=float, default=0.5)  # lower = slower, more deliberate
 
 
-# `node joedit.ts install clone` runs this once to add the model; after that every run is offline.
+# `joedit install clone` runs this once to add the model; after that every run is offline.
 def download():
     from huggingface_hub import snapshot_download
 
@@ -48,6 +48,7 @@ def make(models, args, progress):
     model = models["model"]
     progress(phase="speaking")
     speech = model.generate(args.text, audio_prompt_path=args.sample, exaggeration=args.emotion, cfg_weight=args.pace)
+    progress(phase="saving")  # a last check: a job cancelled while it spoke writes nothing
     torchaudio.save(args.output, speech.cpu(), model.sr)
     return {"duration": round(speech.shape[-1] / model.sr, 2), "device": models["device"]}
 
