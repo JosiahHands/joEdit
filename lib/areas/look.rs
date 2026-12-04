@@ -162,10 +162,11 @@ fn frame_tiles(input: &str, times: &[f64], width: u32) -> Result<Vec<Tile>> {
 /// How long a video's picture lasts, in seconds. This can be shorter than the file (its sound may go on after
 /// the picture ends), so frames are taken from here. 0 when unknown.
 pub fn picture_length(input: &str) -> f64 {
-    let output = std::process::Command::new(FFPROBE.as_str())
+    let mut command = std::process::Command::new(FFPROBE.as_str());
+    command
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration:stream_tags=DURATION:format=duration", "-of", "json", input])
-        .stdin(std::process::Stdio::null())
-        .output();
+        .stdin(std::process::Stdio::null());
+    let output = output_safely(&mut command);
     let Ok(output) = output else { return 0.0 };
     let data: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
     let stream = &data["streams"][0];
@@ -1036,10 +1037,10 @@ fn draw_things(canvas: &Canvas, canvas_width: f64, things: &[Thing], scale: f64,
 }
 
 // Frames of a video every `every` seconds, scaled to at most 640 wide (enough for the models),
-// each with how many video pixels one frame pixel is.
+// each with how many video pixels one frame pixel is. Decoded ahead on another thread while the models look.
 fn sample_frames(input: &str, every: f64) -> Result<impl Iterator<Item = Result<(Frame, f64)>>> {
     let width = require_video(input)?.width;
-    let reader = read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(width.min(640)), ..Default::default() })?;
+    let reader = read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(width.min(640)), ..Default::default() })?.ahead(2);
     Ok(reader.map(move |frame| {
         frame.map(|mut frame| {
             frame.time = round_to(frame.time, 3);
@@ -1489,7 +1490,7 @@ pub fn read(input: &str, every: f64, draw: Option<&str>) -> Result<Answer> {
     let mut checked = 0;
     // Reading is slow (about 2 s a frame), so a frame that looks the same as the last one read keeps its lines.
     let mut last_read: Option<(Vec<u8>, Vec<TextLine>)> = None;
-    for frame in read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(details.width.min(1280)), ..Default::default() })? {
+    for frame in read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(details.width.min(1280)), ..Default::default() })?.ahead(2) {
         let frame = frame?;
         checked += 1;
         let scale = f64::from(details.width) / f64::from(frame.width);

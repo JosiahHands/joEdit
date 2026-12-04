@@ -229,7 +229,8 @@ fn speak_says_every_word_of_a_long_sentence_and_no_emoji() {
     ok(&["voice", "speak", &file("long.wav"), "--text", &text]);
     ok(&["listen", "transcribe", &file("long.wav"), &file("long.json"), "--model", "base"]);
     let heard: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file("long.json")).unwrap()).unwrap();
-    let heard = heard["text"].as_str().unwrap().to_lowercase();
+    // Whisper writes British or American spelling as it likes ("harbour" or "harbor"): both count.
+    let heard = heard["text"].as_str().unwrap().to_lowercase().replace("harbour", "harbor");
     assert!(heard.contains("walked home") && heard.matches("harbor").count() >= 18, "{heard}");
     // Emoji are left out (not read as "party popper"), with a warning.
     let result = ok_json(&["voice", "speak", &file("emoji.wav"), "--text", "Hello 🎉 world 😀"]);

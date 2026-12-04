@@ -541,9 +541,10 @@ fn caption_words_never_linger_and_picture_scenes_have_every_frame() {
 
 #[test]
 fn hdr_footage_is_tone_mapped_to_the_movies_colors() {
-    // A clip of the color #b04030 stored as HDR (PQ, BT.2020, 10-bit), like phone and camera footage.
+    // A clip of the color #b04030 stored as HDR (PQ, BT.2020, 10-bit), like phone and camera footage: SDR white at
+    // HDR reference white (203 nits, BT.2408), as cameras record it and as joEdit's HDR_TO_SDR reads it.
     let dir = folder("movie-hdr", &[]);
-    let to_pq = "zscale=tin=bt709:min=bt709:pin=bt709:rin=tv:t=smpte2084:m=bt2020nc:p=bt2020:r=tv:npl=100,format=yuv420p10le";
+    let to_pq = "zscale=tin=bt709:min=bt709:pin=bt709:rin=tv:t=smpte2084:m=bt2020nc:p=bt2020:r=tv:npl=203,format=yuv420p10le";
     run_ffmpeg(&[
         "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xb04030:s=320x180:r=30:d=1", "-vf", to_pq, "-c:v", "libx265",
         "-x265-params", "log-level=error", "-color_trc", "smpte2084", "-color_primaries", "bt2020", "-colorspace", "bt2020nc", &at(&dir, "hdr.mp4"),

@@ -41,19 +41,11 @@ pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
     }
     args.extend(strings!["-vn", "-ac", "2", "-ar", RATE, "-f", "f32le", "-"]);
     // Read as it comes (not all bytes first), so a long sound is in memory once, not twice.
-    let mut child = std::process::Command::new(FFMPEG.as_str())
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    let errors = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
-            text
-        })
-    });
+    // Started with spawn_safely and messages in a file, so no other program can hold this pipe open.
+    let (messages, stderr) = Messages::new()?;
+    let mut command = std::process::Command::new(FFMPEG.as_str());
+    command.args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(stderr);
+    let mut child = spawn_safely(&mut command)?;
     // Room for the whole sound up front (growing a long one would briefly need twice the memory).
     let expected = ((to.unwrap_or(length).min(length) - from).max(0.0) * f64::from(RATE)) as usize + RATE as usize;
     let (mut left, mut right) = (Vec::with_capacity(expected), Vec::with_capacity(expected));
@@ -77,8 +69,7 @@ pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
     }
     let status = child.wait()?;
     if !status.success() {
-        let why = errors.and_then(|e| e.join().ok()).unwrap_or_default();
-        bail!("ffmpeg failed: {}", why.trim());
+        bail!("ffmpeg failed: {}", messages.read().trim());
     }
     Ok(vec![left, right])
 }

@@ -3,7 +3,7 @@
 //! driven over the DevTools protocol (tungstenite WebSocket) with a virtual clock.
 //! joEdit controls the page's clock, so every frame is exact and repeatable.
 
-use crate::areas::{fx, listen, sound};
+use crate::areas::{listen, sound};
 use crate::core::shared::*;
 use rquickjs::loader::ImportAttributes;
 use rquickjs::module::Declared;
@@ -114,7 +114,8 @@ fn tail(text: &str, chars: usize) -> String {
 // Start a hidden Chrome and connect to it with the DevTools protocol (a WebSocket).
 // timeout: how long each later answer may take (a page stuck in an endless loop never answers).
 fn open_chrome(profile: &Path, timeout: Duration) -> Result<Chrome> {
-    let mut process = Process::new(find_chrome()?)
+    let mut command = Process::new(find_chrome()?);
+    command
         .args([
             "--headless=new".to_string(),
             "--remote-debugging-port=0".to_string(),
@@ -128,9 +129,9 @@ fn open_chrome(profile: &Path, timeout: Duration) -> Result<Chrome> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| anyhow!("Could not start Chrome: {error}"))?;
+        .stderr(Stdio::piped());
+    // One program with pipes starts at a time (shared's spawn_safely), so no other program inherits Chrome's pipe.
+    let mut process = spawn_safely(&mut command).map_err(|error| anyhow!("Could not start Chrome: {error}"))?;
     // Chrome prints the address to connect to on stderr. A thread keeps reading it, so Chrome never waits on a full pipe.
     let stderr = process.stderr.take().context("Chrome has no stderr")?;
     let (lines, received) = mpsc::channel::<String>();
@@ -516,21 +517,11 @@ pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn
     }
     args.extend(video_encoder(output, transparent, false));
     args.push(output.to_string());
-    let mut encoder = Process::new(FFMPEG.as_str())
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| anyhow!("ffmpeg failed: {error}"))?;
-    let mut stderr = encoder.stderr.take();
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(stderr) = stderr.as_mut() {
-            let _ = std::io::Read::read_to_string(stderr, &mut text);
-        }
-        text
-    });
+    // Tagged BT.709 like every video joEdit writes (shared's bt709). Its messages go to a file, not a pipe.
+    let (messages, stderr) = Messages::new()?;
+    let mut command = Process::new(FFMPEG.as_str());
+    command.args(bt709(&args)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(stderr);
+    let mut encoder = spawn_safely(&mut command).map_err(|error| anyhow!("ffmpeg failed: {error}"))?;
     let mut stdin = encoder.stdin.take();
 
     let page_options = PageOptions {
@@ -560,10 +551,9 @@ pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn
         let _ = encoder.kill();
     }
     let status = encoder.wait()?;
-    let errors = errors.join().unwrap_or_default();
     let warnings = drawn?;
     if !status.success() {
-        bail!("ffmpeg failed: {}", errors.trim());
+        bail!("ffmpeg failed: {}", messages.read().trim());
     }
     Ok(Drawn { frames, warnings })
 }
@@ -2100,7 +2090,7 @@ fn paint_frames<'a>(output: &str, size: &FrameSize, canvas: &dyn Fn() -> RefMut<
         (canvas.width(), canvas.height())
     };
     let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), transparent: size.transparent, draft: false };
-    let mut writer = fx::FrameWriter::start(output, &options)?;
+    let mut writer = write_video(output, &options)?.behind(3);
     let frames = js_round(size.duration * size.fps).max(1.0) as u32;
     for n in 0..frames {
         paint(f64::from(n) / size.fps)?;

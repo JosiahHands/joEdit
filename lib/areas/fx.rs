@@ -1828,58 +1828,8 @@ pub fn transition_frames<'a>(
 // ---------- Frames in and out on their own threads ----------
 // Decoding, the GPU and encoding each take time. Run one after the other for every frame, each waits on the
 // others; with the decoder and the encoder on their own threads (a few frames queued in between) all three
-// work at once. The GPU stays on its own thread (the OpenGL context lives there).
-
-/// Writes RGBA frames into a video on its own thread, so the next frame is made while the last one is encoded.
-/// `write(pixels)` for every frame, then `finish()`. A few frames wait in between, so memory stays small.
-pub struct FrameWriter {
-    frames: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
-    worker: Option<std::thread::JoinHandle<Result<()>>>,
-}
-
-impl FrameWriter {
-    /// Start writing a video (see `write_video`).
-    pub fn start(output: &str, options: &VideoOptions) -> Result<FrameWriter> {
-        let mut writer = write_video(output, options)?;
-        let (frames, received) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
-        let worker = std::thread::spawn(move || -> Result<()> {
-            for pixels in received {
-                writer.write(&pixels)?;
-            }
-            writer.finish()
-        });
-        Ok(FrameWriter { frames: Some(frames), worker: Some(worker) })
-    }
-
-    /// Add one frame (width * height * 4 bytes of RGBA). Fails when the encoder stopped (its error says why).
-    pub fn write(&mut self, pixels: Vec<u8>) -> Result<()> {
-        let sent = self.frames.as_ref().map(|frames| frames.send(pixels));
-        if matches!(sent, Some(Err(_)) | None) {
-            self.end()?;
-            bail!("The video encoder stopped early.");
-        }
-        Ok(())
-    }
-
-    /// Close the video and wait for the encoder to finish.
-    pub fn finish(mut self) -> Result<()> {
-        self.end()
-    }
-
-    fn end(&mut self) -> Result<()> {
-        self.frames = None;
-        match self.worker.take() {
-            Some(worker) => worker.join().map_err(|_| anyhow!("The video encoder stopped."))?,
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for FrameWriter {
-    fn drop(&mut self) {
-        let _ = self.end();
-    }
-}
+// work at once. The GPU stays on its own thread (the OpenGL context lives there). Encoding uses shared's
+// `VideoWriter::behind`; reading uses read_ahead below (pictures count as stills, so not only FrameReader::ahead).
 
 // The frames of a clip (see clip_frames), read on their own thread a few frames ahead.
 fn read_ahead(input: &str, size: ClipSize, start: Option<f64>, duration: Option<f64>) -> std::sync::mpsc::Receiver<Result<Frame>> {
@@ -1939,7 +1889,7 @@ pub fn apply(input: &str, output: &str, options: &ApplyOptions) -> Result<Answer
     }
     // A see-through picture or video stays see-through in a .mov (ProRes 4444) or .webm (VP9 with alpha).
     let transparent = see_through && has_extension(output, &["mov", "webm"]);
-    let mut writer = FrameWriter::start(output, &VideoOptions { width, height, fps, audio, transparent, ..Default::default() })?;
+    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, transparent, ..Default::default() })?.behind(3);
     let size = ClipSize { width, height, fps };
     let mut frames = 0;
     if is_picture(input) {
@@ -2026,7 +1976,7 @@ pub fn transition(first: &str, second: &str, output: &str, name: &str, duration:
             ffmpeg(&args)?;
             audio = Some(sound);
         }
-        let mut writer = FrameWriter::start(output, &VideoOptions { width, height, fps, audio, ..Default::default() })?;
+        let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, ..Default::default() })?.behind(3);
         let size = ClipSize { width, height, fps };
         let mut frames = 0u64;
         // 1. The first clip until the transition starts.

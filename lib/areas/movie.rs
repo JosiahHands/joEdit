@@ -466,7 +466,7 @@ const BLENDS: &[(&str, BlendMode)] = &[
     ("luminosity", BlendMode::Luminosity),
 ];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 5; // bump to throw away old cached scenes after changing how scenes render
+const CACHE_VERSION: u32 = 6; // bump to throw away old cached scenes after changing how scenes render
 
 // A blend mode by name (TypeScript's BLENDS[name]).
 fn blend(name: &str) -> Option<BlendMode> {
@@ -1230,7 +1230,7 @@ const SILENCE: [&str; 4] = ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"];
 // x264 "faster" at CRF 17 measured as sharp as "medium" at CRF 18 (SSIM 0.9905 vs 0.9895 on 1080p footage) in 57%
 // of the time, with files about 10% bigger.
 fn encoder(ctx: &Ctx, last: bool) -> Vec<String> {
-    let (preset, crf) = if ctx.draft { ("ultrafast", "28") } else if last { ("faster", "17") } else { ("ultrafast", "8") };
+    let (preset, crf) = if ctx.draft { ("ultrafast", "28") } else if last { (FINAL_PRESET, FINAL_CRF) } else { ("ultrafast", "8") };
     strings!["-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"]
 }
 
@@ -1263,13 +1263,9 @@ fn fit_filter(ctx: &Ctx, fit: &str) -> String {
 }
 
 // HDR footage (iPhones film HLG; PQ comes from cameras and screen recordings) tone-mapped to the movie's SDR
-// BT.709, so it is neither washed out nor dark. "" for SDR footage.
+// BT.709 with shared's HDR_TO_SDR, the same as every other joEdit output. "" for SDR footage.
 fn sdr_filter(clip: &str) -> String {
-    let args = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "default=noprint_wrappers=1:nokey=1", clip];
-    match run("ffprobe", &args).unwrap_or_default().trim() {
-        "smpte2084" | "arib-std-b67" => "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,".into(),
-        _ => String::new(),
-    }
+    if is_hdr_file(clip) { format!("{HDR_TO_SDR},") } else { String::new() }
 }
 
 // A color for ffmpeg's color source, read the same way as everywhere else in joEdit ("gold", "#1a2b3c", "rgb(…)").
@@ -1662,9 +1658,6 @@ fn frame_count(length: f64, fps: f64) -> usize {
     js_round(length * fps).max(1.0) as usize
 }
 
-// These pipes start their ffmpeg one at a time: macOS cannot make a pipe and mark it private in one step, so a
-// program started at the same moment on another thread could inherit the pipe and keep it open.
-static STARTING: Mutex<()> = Mutex::new(());
 static LOGS: AtomicUsize = AtomicUsize::new(0);
 
 // A running ffmpeg with a pipe for frames, and the file its messages go to (a file, not a pipe, so nothing ever
@@ -1688,8 +1681,8 @@ impl Running {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        let _one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
-        let child = command.spawn().with_context(|| format!("Could not start ffmpeg. Run: {CLI} doctor"))?;
+        // Started with shared's spawn_safely (one at a time), so no other program inherits this pipe and keeps it open.
+        let child = spawn_safely(&mut command).with_context(|| format!("Could not start ffmpeg. Run: {CLI} doctor"))?;
         Ok(Running { child, log })
     }
 
@@ -1856,8 +1849,8 @@ fn tracked_box(track: &TrackFile, time: f64, ctx: &Ctx, fit: Option<&str>) -> Tr
 // What a layer shows.
 enum Content {
     Picture(skia_safe::Image),
-    // A video: its frames, the frame shown now and how many have been shown.
-    Video { frames: FrameReader, frame: Option<skia_safe::Image>, shown: i64 },
+    // A video: its frames (decoded ahead on their own thread), the frame shown now and how many have been shown.
+    Video { frames: FramesAhead, frame: Option<skia_safe::Image>, shown: i64 },
     // Text, laid out once and recorded (drawing it again only replays the recording).
     Words(skia_safe::Picture),
 }
@@ -1904,7 +1897,7 @@ fn prepare_layer(layer: &Layer, scene_length: f64, ctx: &Ctx) -> Result<Drawer> 
             height: Some(frame_height as u32),
             ..Default::default()
         };
-        (Content::Video { frames: read_frames(&file, &options)?, frame: None, shown: -1 }, (frame_width, frame_height))
+        (Content::Video { frames: read_frames(&file, &options)?.ahead(3), frame: None, shown: -1 }, (frame_width, frame_height))
     } else {
         let mut style = layer.style.clone().unwrap_or_default();
         style.font = style.font.or_else(|| Some(ctx.brand.fonts.heading.clone()));
@@ -1981,6 +1974,7 @@ impl Drawer {
                 let Some(next) = frames.next().transpose()? else { break };
                 let info = skia_safe::ImageInfo::new((next.width as i32, next.height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
                 *frame = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&next.pixels), next.width as usize * 4);
+                frames.recycle(next.pixels);
                 *shown += 1;
             }
         }
@@ -2013,15 +2007,13 @@ impl Drawer {
     }
 }
 
-// Draw the layers that are on screen straight into a video frame. Video frames are opaque, so their pixels are the
-// same premultiplied or not, and Skia can draw on them where they are (no copies).
+// Draw the layers that are on screen straight into a video frame (shared's draw_on_frame: no copies of an opaque frame).
 fn draw_layers(pixels: &mut [u8], drawers: &mut [Drawer], time: f64, ctx: &Ctx, clip: Option<&ClipPlace>) -> Result<()> {
-    let info = skia_safe::ImageInfo::new((ctx.width as i32, ctx.height as i32), ColorType::RGBA8888, AlphaType::Premul, None);
-    let mut surface = skia_safe::surfaces::wrap_pixels(&info, pixels, ctx.width as usize * 4, None).context("A frame has the wrong size.")?;
-    for drawer in drawers.iter_mut() {
-        drawer.draw(surface.canvas(), time, ctx, clip)?;
-    }
-    Ok(())
+    let mut drawn = Ok(());
+    draw_on_frame(pixels, ctx.width, ctx.height, |canvas| {
+        drawn = drawers.iter_mut().try_for_each(|drawer| drawer.draw(canvas, time, ctx, clip));
+    })?;
+    drawn
 }
 
 // Draw layers and run GPU effects on every frame of a source, then encode it with `sound` (a sound file, or none).

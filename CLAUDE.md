@@ -21,7 +21,7 @@ Universal: every change must work on macOS (Apple Silicon), Windows and Linux (W
 * Layout follows who calls whom: lib/joedit.rs (entry; also the library module joedit::cli) → lib/areas/*.rs (the area files above; movie.rs combines the others) → lib/core/shared.rs → lib/packs/ (Python) and lib/libs/ (vendored). lib/lib.rs declares the modules. Areas use each other as `crate::areas::x` and shared as `crate::core::shared::*`; LIB in shared.rs is lib/ ($JOEDIT_HOME, or the folder above the program holding packs/joedit_pack.py).
 
 lib/ is a fully self-contained crate (own Cargo.toml with an empty [workspace], Cargo.lock, build.rs, .gitignore, LICENSE: GPL-3.0-or-later). It must never use anything outside lib/.
-Setup: install Rust (rustup), then `cd lib && cargo build --release` (fetches FFmpeg once; binary at lib/target/release/joedit).
+Setup: install Rust (rustup), then `cd lib && cargo build --release` (fetches FFmpeg once; binary at lib/target/release/joedit). Released programs are built with `cargo build --profile dist` (lib/Cargo.toml: fat LTO, one codegen unit, stripped; 31% smaller, same speed, ~4x slower to build; release.yml uses it), so everyday builds stay --release.
 Run a tool: `lib/target/release/joedit <area> <command> ...` (or `cargo run --manifest-path lib/Cargo.toml -- <area> <command>`).
 Check: `cd lib && cargo clippy --all-targets` (no warnings).
 Run tests: `cargo test` at the repo root (the dev package in /Cargo.toml + /tests/, one file per area; builds into lib/target via .cargo/config.toml; tests that need a model, pack, asset, Chrome, Blender or raylib are skipped when it is missing).

@@ -201,13 +201,9 @@ fn render_with_view(script: &str, output: &str, options: &RenderOptions, view: &
             }),
         )?;
         let run_py = LIB.join("packs").join("blender").join("run.py");
-        let blender = std::process::Command::new(find_blender()?)
-            .args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"])
-            .arg(&run_py)
-            .arg("--")
-            .arg(&settings)
-            .stdin(std::process::Stdio::null())
-            .output()
+        let mut command = std::process::Command::new(find_blender()?);
+        command.args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"]).arg(&run_py).arg("--").arg(&settings).stdin(std::process::Stdio::null());
+        let blender = output_safely(&mut command)
             .map_err(|error| anyhow!("Blender could not start: {error}"))?;
         // What the scene script printed (its print() calls), so the agent can debug with it.
         let printed = std::fs::read_to_string(&printed_file).map(|text| text.trim().to_string()).unwrap_or_default();

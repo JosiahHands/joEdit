@@ -5,7 +5,7 @@
 //! CLI:     joedit video <command> <input> <output> [--flags]
 //! Library: joedit::areas::video::trim(...)
 
-use crate::areas::{fx, graphics, listen, look, picture};
+use crate::areas::{graphics, listen, look, picture};
 use crate::core::shared::*;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -21,10 +21,12 @@ pub struct VideoInfo {
     pub duration: f64, // seconds
     pub width: u32,
     pub height: u32,
-    pub fps: f64, // frames per second, rounded for reading (the exact one is `rate`)
+    #[serde(serialize_with = "rounded")]
+    pub fps: f64, // frames per second (exact; shown rounded); the exact fraction is `rate`
     pub has_audio: bool,
-    pub rate: String,  // the exact frame rate as a fraction ("30000/1001"); filters use this, never the rounded fps
-    pub avg_fps: f64,  // the average frame rate (lower than fps when the rate changes)
+    pub rate: String, // the exact frame rate as a fraction ("30000/1001"); ffmpeg filters use this
+    #[serde(serialize_with = "rounded")]
+    pub avg_fps: f64,  // the average frame rate, exact (lower than fps when the rate changes); shown rounded
     pub vfr: bool,     // the frame rate changes (phone footage): edits make it steady
     pub hdr: bool,     // HDR (HLG or PQ): edits turn it into normal BT.709 colours
     pub codec: String, // e.g. "h264" ("" for a sound file)
@@ -34,6 +36,11 @@ pub struct VideoInfo {
     pub picture_duration: f64, // how long the picture lasts (the sound can be longer); 0 when unknown
 }
 
+// Frame rates are kept exact and only rounded when shown (JSON).
+fn rounded<S: serde::Serializer>(value: &f64, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_f64(round(*value))
+}
+
 // A fraction like "30000/1001" as a number (0 when it is not one).
 fn fraction(text: &str) -> f64 {
     let mut parts = text.split('/').map(js_number);
@@ -41,36 +48,26 @@ fn fraction(text: &str) -> f64 {
     if den != 0.0 && num.is_finite() && num > 0.0 { num / den } else { 0.0 }
 }
 
-/// Duration, size, frame rate and whether there is sound (see `VideoInfo`).
+/// Duration, size, frame rate and whether there is sound (see `VideoInfo`). All from shared's probe.
 pub fn info(input: &str) -> Result<VideoInfo> {
     let data = probe(input)?;
     let video = data.video();
-    // The details joEdit's probe does not keep: the average rate and the colour transfer (HDR).
-    let output = std::process::Command::new(FFPROBE.as_str())
-        .args(["-v", "error", "-show_entries", "stream=codec_type,avg_frame_rate,color_transfer,duration", "-of", "json", input])
-        .stdin(std::process::Stdio::null())
-        .output()?;
-    let extra: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-    let first_video = extra["streams"].as_array().into_iter().flatten().find(|s| s["codec_type"] == "video").cloned().unwrap_or(Value::Null);
     let rate = video.map(|v| v.r_frame_rate.clone()).filter(|r| fraction(r) > 0.0).unwrap_or_else(|| "0/1".to_string());
     let fps = fraction(&rate);
-    let average = fraction(first_video["avg_frame_rate"].as_str().unwrap_or(""));
-    let avg_fps = if average > 0.0 { average } else { fps };
-    let transfer = first_video["color_transfer"].as_str().unwrap_or("");
     Ok(VideoInfo {
         duration: data.duration(),
         width: video.map(|v| v.width).unwrap_or(0),
         height: video.map(|v| v.height).unwrap_or(0),
-        fps: round(fps),
+        fps,
         has_audio: data.audio().is_some(),
-        avg_fps: round(avg_fps),
-        // Phone footage: the fastest rate (rate) and the average differ by more than a little.
-        vfr: fps > 0.0 && (fps - avg_fps).abs() / fps > 0.05,
-        hdr: transfer == "smpte2084" || transfer == "arib-std-b67",
+        avg_fps: video.map(Stream::avg_fps).filter(|a| *a > 0.0).unwrap_or(fps),
+        // Phone footage: the average rate is clearly below the stated one.
+        vfr: video.is_some_and(Stream::is_vfr),
+        hdr: video.is_some_and(Stream::is_hdr),
         codec: video.map(|v| v.codec_name.clone()).unwrap_or_default(),
         pix_fmt: video.and_then(|v| v.pix_fmt.clone()).unwrap_or_default(),
         audio_codec: data.audio().map(|a| a.codec_name.clone()).unwrap_or_default(),
-        picture_duration: first_video["duration"].as_str().map(js_number).filter(|d| d.is_finite()).unwrap_or(0.0),
+        picture_duration: video.and_then(|v| v.duration).unwrap_or(0.0),
         rate,
     })
 }
@@ -78,12 +75,14 @@ pub fn info(input: &str) -> Result<VideoInfo> {
 // ---------- How every video command writes ----------
 // Every video joEdit writes plays everywhere (QuickTime, Safari, phones, TVs, browsers): 8-bit 4:2:0 H.264 with
 // an even width and height (or VP9 in .webm), BT.709 colours (HDR footage is tone-mapped first), the moov atom at
-// the front (+faststart) and CRF 18. Commands that change nothing in the picture copy it when the container allows.
+// the front (+faststart) and shared's final quality (FINAL_PRESET, FINAL_CRF). Commands that change nothing in the
+// picture copy it when the container allows.
 
-// The filters at the start of every picture chain: HDR footage (iPhone HLG, PQ) becomes normal BT.709 colours,
-// so it is not washed out and grey. Empty for normal video. Ends with "," when not empty.
+// The filters at the start of every picture chain: HDR footage (iPhone HLG, PQ) becomes normal BT.709 colours
+// with shared's HDR_TO_SDR (the same tone-map as every other joEdit output), so it is not washed out and grey.
+// Empty for normal video. Ends with "," when not empty.
 fn first_filters(source: &VideoInfo) -> String {
-    if source.hdr { "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,".to_string() } else { String::new() }
+    if source.hdr { format!("{HDR_TO_SDR},") } else { String::new() }
 }
 
 // The filters at the end of every picture chain, for this output: an even size and 8-bit 4:2:0 for videos
@@ -104,9 +103,8 @@ fn picture_chain(source: &VideoInfo, filters: &str, output: &str) -> String {
     format!("{}{middle}{}", first_filters(source), last_filters(output))
 }
 
-// Encoder settings for a video output: shared's video_encoder (H.264 CRF 18 with yuv420p and +faststart,
-// VP9 for .webm), with VP9's fast multi-threaded settings (libvpx's defaults are its slowest).
-// A GIF has its palette in the picture chain and no sound.
+// Encoder settings for a video output: shared's video_encoder (H.264 FINAL_PRESET at FINAL_CRF with yuv420p and
+// +faststart; fast multi-threaded VP9 for .webm). A GIF has its palette in the picture chain and no sound.
 fn encoder_args(output: &str) -> Vec<String> {
     if has_extension(output, &["gif"]) {
         return strings!["-an", "-loop", "0"];
@@ -114,11 +112,7 @@ fn encoder_args(output: &str) -> Vec<String> {
     if has_extension(output, PICTURE_TYPES) {
         return strings!["-frames:v", "1", "-update", "1"];
     }
-    let mut args = video_encoder(output, false, false);
-    if has_extension(output, &["webm"]) && !args.iter().any(|a| a == "-row-mt") {
-        args.extend(strings!["-row-mt", "1", "-cpu-used", "4", "-deadline", "good"]);
-    }
-    args
+    video_encoder(output, false, false)
 }
 
 // Sound settings for a video output. filtered: the sound is changed (it must be encoded); otherwise it is copied
@@ -844,7 +838,7 @@ pub fn remove_silence(input: &str, output: &str, min: f64, db: f64, pad: f64) ->
 pub fn keep_only(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<f64> {
     let source = info(&require_file(input)?)?;
     let has_picture = source.width > 0;
-    let rate = if source.fps > 0.0 { if source.vfr { source.fps.to_string() } else { source.rate.clone() } } else { "30".to_string() };
+    let rate = if source.fps > 0.0 { source.rate.clone() } else { "30".to_string() };
     let step = if has_picture { 1.0 / fraction(&rate) } else { 0.0 };
     let ranges = snap_ranges(keep, source.duration, step);
     if ranges.is_empty() {
@@ -1090,10 +1084,10 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     let (width, height) = (details.width / 2 * 2, details.height / 2 * 2);
     let rate = if details.fps > 0.0 { fraction(&details.rate) } else { 30.0 };
     let audio = details.has_audio.then(|| input.to_string());
-    // The encoder runs on its own thread, so blurring and encoding overlap.
-    let mut writer = fx::FrameWriter::start(output, &VideoOptions { width, height, fps: rate, audio, ..Default::default() })?;
-    let graph = details.hdr.then(|| format!("[0:v]{}null[pre]", first_filters(&details)));
-    let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), graph, ..Default::default() })?;
+    // Decoding and encoding run on their own threads, so decoding, blurring and encoding overlap.
+    // (read_frames tone-maps HDR footage itself.)
+    let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, ..Default::default() })?.behind(3);
+    let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), ..Default::default() })?.ahead(3);
     let mut blurred = 0;
     for frame in frames {
         let mut frame = frame?;
