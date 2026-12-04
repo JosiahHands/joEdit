@@ -1190,6 +1190,7 @@ dependencies = [
  "ort",
  "regex",
  "rquickjs",
+ "rustfft",
  "rustysynth",
  "serde",
  "serde_json",
