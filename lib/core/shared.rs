@@ -1602,6 +1602,10 @@ pub fn describe_made(file: &str) -> Option<Answer> {
 ///
 /// Flags not in the usage are refused (with a suggestion), so a typo never fails silently.
 pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
+    // A background job writes its own process id into its job file as it starts (see start_job).
+    if std::env::var_os("JOEDIT_JOB").is_some() {
+        update_job(Answer::from_iter([("pid".to_string(), json!(std::process::id()))]), &[]);
+    }
     let name = argv.first().map(String::as_str);
     let given = argv.get(1..).unwrap_or_default();
     // --background (anywhere, for any command) runs the command as a job and answers at once with its id.
@@ -1752,8 +1756,13 @@ fn start_job(args: &[String]) -> Result<Answer> {
     let log = fs::File::create(JOBS.join(format!("{id}.log")))?;
     let mut command = Process::new(std::env::current_exe()?);
     command.args(args).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).env("JOEDIT_JOB", &id);
-    let pid = spawn_detached(&mut command)?;
-    write_json_file(job_file(&id), &json!({ "id": id, "command": args.join(" "), "state": "running", "started": iso_now(), "pid": pid }))?;
+    // The job file comes first, so even a command that finishes at once finds it. The job adds its own pid when it
+    // starts (pid 0 until then).
+    write_json_file(job_file(&id), &json!({ "id": id, "command": args.join(" "), "state": "running", "started": iso_now(), "pid": 0 }))?;
+    if let Err(error) = spawn_detached(&mut command) {
+        let _ = fs::remove_file(job_file(&id));
+        return Err(error.into());
+    }
     answer(json!({ "job": id, "state": "running", "next": format!("{CLI} jobs wait {id}") }))
 }
 
@@ -1819,7 +1828,9 @@ pub fn list_jobs() -> Vec<Value> {
         .filter_map(|entry| read_json_quietly(entry.path()))
         .filter(|job| job.is_object())
         .map(|mut job| {
-            if job["state"] == "running" && !is_running(&job["pid"]) {
+            // pid 0: the job's program is still starting (given a minute before it counts as failed).
+            let starting = job["pid"] == 0 && fs::metadata(entry_path(&job)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(60));
+            if job["state"] == "running" && !starting && !is_running(&job["pid"]) {
                 job["state"] = json!("failed");
                 job["error"] = json!("it stopped without finishing (see its .log)");
             }
@@ -1832,6 +1843,11 @@ pub fn list_jobs() -> Vec<Value> {
     };
     jobs.sort_by_key(|job| std::cmp::Reverse(started(job)));
     jobs
+}
+
+// A job's file, from its id.
+fn entry_path(job: &Value) -> PathBuf {
+    job_file(job["id"].as_str().unwrap_or_default())
 }
 
 /// One job by id.
@@ -1895,6 +1911,9 @@ pub fn is_running(pid: &Value) -> bool {
 
 /// Ask a program to stop (SIGTERM; on Windows it is ended). Returns false if it was not found.
 pub fn kill_process(pid: u32) -> bool {
+    if pid == 0 {
+        return false; // not started yet (and 0 would mean "every program in this group")
+    }
     let pid = sysinfo::Pid::from_u32(pid);
     let mut system = sysinfo::System::new();
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);

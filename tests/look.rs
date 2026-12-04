@@ -172,6 +172,13 @@ fn footage(name: &str) -> String {
     folder
 }
 
+// A "#rrggbb" color within 2 steps per channel of another (decoders on other processors round differently).
+fn near_color(found: &serde_json::Value, wanted: &str) {
+    let rgb = |hex: &str| (1..7).step_by(2).map(|i| i64::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect::<Vec<_>>();
+    let text = found.as_str().unwrap_or_default();
+    assert!(text.len() == 7 && rgb(text).iter().zip(rgb(wanted)).all(|(a, b)| (a - b).abs() <= 2), "{text} is not near {wanted}");
+}
+
 // The files logged in an index file.
 fn logged(path: &str) -> serde_json::Value {
     serde_json::from_str::<serde_json::Value>(&fs::read_to_string(path).unwrap()).unwrap()["files"].clone()
@@ -184,7 +191,7 @@ fn index_logs_a_folder_of_footage_and_only_looks_again_at_files_that_changed() {
     assert_eq!([&first["files"], &first["looked"], &first["reused"]], [2, 2, 0]);
     let log = logged(&format!("{folder}/index.json"));
     assert_eq!(log["card.png"]["kind"], "picture");
-    assert_eq!(log["card.png"]["colors"][0], "#334455");
+    near_color(&log["card.png"]["colors"][0], "#334455");
     assert_eq!(log["clip.mp4"]["kind"], "video");
     assert!((log["clip.mp4"]["duration"].as_f64().unwrap() - 2.0).abs() < 0.1 && log["clip.mp4"]["lufs"].as_f64().unwrap() < 0.0);
     let again = ok_json(&["look", "index", &folder]);
@@ -209,7 +216,7 @@ fn index_without_the_listening_parts_logs_a_folder_and_reuses_unchanged_files() 
     let log = logged(&format!("{folder}/index.json"));
     assert_eq!(log["card.png"]["kind"], "picture");
     assert_eq!(log["card.png"]["width"], 640);
-    assert_eq!(log["card.png"]["colors"][0], "#334455");
+    near_color(&log["card.png"]["colors"][0], "#334455");
     assert_eq!(log["clip.mp4"]["kind"], "video");
     assert!((log["clip.mp4"]["duration"].as_f64().unwrap() - 2.0).abs() < 0.1 && log["clip.mp4"]["lufs"].as_f64().unwrap() < 0.0);
     assert_eq!(log["clip.mp4"]["parts"], parts);
