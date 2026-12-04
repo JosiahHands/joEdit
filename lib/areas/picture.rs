@@ -1,14 +1,16 @@
 //! Picture editing: resize, crop, rotate, flip, colors, blur, text, fit, compose (layers of pictures, text and
 //! shapes), batch, animate (Ken Burns), AI generate (image pack), upscale (upscaler asset), cutout and depth
 //! (ONNX models) and parallax (a GPU shader via fx). Pictures are `image::RgbaImage`s (see shared.rs);
-//! drawing is Skia.
-//!
-//! SKELETON: every `todo!()` is to be filled in from areas/picture.ts. Signatures are what the other areas use.
-//! Done already (joedit's tests use them): info, resize, grayscale.
+//! drawing (text, design layers, rotation, blur) is Skia.
+//! CLI:     joedit picture <command> <input> <output> [--flags]
+//! Library: picture::resize, picture::fit, picture::compose ...
 
-use crate::areas::video;
+use crate::areas::{fx, video};
 use crate::core::shared::*;
-use image::imageops::FilterType;
+use image::imageops::{self, FilterType};
+use image::{RgbImage, RgbaImage};
+use skia_safe::{BlendMode, Canvas, ClipOp, Color, Paint, Point, RRect, Rect, SamplingOptions, TileMode, color_filters, image_filters};
+use std::path::Path;
 
 /// Width, height and format of a picture.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -21,6 +23,9 @@ pub struct PictureInfo {
 // Format names for the codecs pictures are stored in.
 const FORMATS: &[(&str, &str)] = &[("png", "PNG"), ("mjpeg", "JPEG"), ("webp", "WEBP"), ("gif", "GIF"), ("tiff", "TIFF"), ("bmp", "BMP"), ("av1", "AVIF"), ("hevc", "HEIC")];
 
+// Files that count as pictures (compose backgrounds, batch folders).
+const PICTURE_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "avif", "gif", "bmp", "tif", "tiff", "heic"];
+
 /// Width, height and format of a picture.
 pub fn info(input: &str) -> Result<PictureInfo> {
     let probed = probe(input)?;
@@ -29,39 +34,126 @@ pub fn info(input: &str) -> Result<PictureInfo> {
     Ok(PictureInfo { width: picture.width, height: picture.height, format })
 }
 
+// ---------- Helpers: resizing and drawing through Skia ----------
+
+// A color value 0..1 as a byte.
+fn byte(value: f32) -> u8 {
+    (value * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Resize to exactly width x height with Lanczos3 (as sharp does). See-through pictures are resized with their
+/// colors multiplied by alpha, so edges don't pick up the color of invisible pixels (dark fringes).
+fn scale_picture(picture: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+    let (width, height) = (width.max(1), height.max(1));
+    if picture.dimensions() == (width, height) {
+        return picture.clone();
+    }
+    if picture.pixels().all(|p| p.0[3] == 255) {
+        return imageops::resize(picture, width, height, FilterType::Lanczos3);
+    }
+    let premultiplied = image::Rgba32FImage::from_fn(picture.width(), picture.height(), |x, y| {
+        let [r, g, b, a] = picture.get_pixel(x, y).0.map(|c| f32::from(c) / 255.0);
+        image::Rgba([r * a, g * a, b * a, a])
+    });
+    let resized = imageops::resize(&premultiplied, width, height, FilterType::Lanczos3);
+    RgbaImage::from_fn(width, height, |x, y| {
+        let [r, g, b, a] = resized.get_pixel(x, y).0;
+        let a = a.clamp(0.0, 1.0);
+        if a <= 0.0 { image::Rgba([0, 0, 0, 0]) } else { image::Rgba([byte(r / a), byte(g / a), byte(b / a), byte(a)]) }
+    })
+}
+
+/// Shrink to fit inside width x height (keeping the shape; never enlarged). None = no limit that way.
+fn shrink_inside(picture: RgbaImage, width: Option<f64>, height: Option<f64>) -> RgbaImage {
+    let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
+    let scale = width.map_or(f64::INFINITY, |limit| limit / w).min(height.map_or(f64::INFINITY, |limit| limit / h));
+    if scale >= 1.0 || !scale.is_finite() {
+        return picture;
+    }
+    scale_picture(&picture, js_round(w * scale) as u32, js_round(h * scale) as u32)
+}
+
+// Draw on a new see-through Skia canvas of this size and read the result back as a picture.
+fn skia_draw(width: u32, height: u32, draw: impl FnOnce(&Canvas) -> Result<()>) -> Result<RgbaImage> {
+    let mut surface = new_surface(width, height)?;
+    draw(surface.canvas())?;
+    RgbaImage::from_raw(width, height, surface_pixels(&mut surface)).context("Could not read the canvas.")
+}
+
+// Smooth sampling for drawing pictures smaller or bigger (mipmaps keep shrunk pictures from shimmering).
+fn smooth() -> SamplingOptions {
+    SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear)
+}
+
+// ---------- Simple edits ----------
+
 /// Resize. Give width, height, or both (0 = not given). With one, the aspect ratio is kept.
 pub fn resize(input: &str, output: &str, width: f64, height: f64) -> Result<()> {
     if width == 0.0 && height == 0.0 {
         bail!("Give --width, --height, or both.");
     }
     let picture = open_picture(input)?;
-    let (w, h) = (picture.width() as f64, picture.height() as f64);
+    let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
     // Both sizes: stretch to exactly that. One size: the other follows the picture's shape.
     let (new_w, new_h) = match (width, height) {
         (w2, h2) if w2 != 0.0 && h2 != 0.0 => (w2, h2),
         (w2, _) if w2 != 0.0 => (w2, js_round(h * w2 / w)),
         (_, h2) => (js_round(w * h2 / h), h2),
     };
-    let resized = image::imageops::resize(&picture, (new_w as u32).max(1), (new_h as u32).max(1), FilterType::Lanczos3);
-    save_picture(&resized, output, 0)
+    save_picture(&scale_picture(&picture, new_w as u32, new_h as u32), output, 0)
 }
 
 /// Cut out a rectangle starting at (x, y). Parts outside the picture are left out.
 pub fn crop(input: &str, output: &str, x: f64, y: f64, width: f64, height: f64) -> Result<()> {
-    let _ = (input, output, x, y, width, height);
-    todo!("picture::crop")
+    let picture = open_picture(input)?;
+    let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
+    let left = x.min(w - 1.0).max(0.0);
+    let top = y.min(h - 1.0).max(0.0);
+    let (width, height) = (width.min(w - left), height.min(h - top));
+    if width.is_nan() || height.is_nan() || width < 1.0 || height < 1.0 {
+        bail!("The crop needs a --width and --height of at least 1 pixel.");
+    }
+    let cut = imageops::crop_imm(&picture, left as u32, top as u32, width as u32, height as u32).to_image();
+    save_picture(&cut, output, 0)
 }
 
-/// Turn the picture (any angle; corners become see-through).
+/// Turn the picture clockwise by any number of degrees (corners that open up are see-through; white in a jpg).
 pub fn rotate(input: &str, output: &str, degrees: f64) -> Result<()> {
-    let _ = (input, output, degrees);
-    todo!("picture::rotate")
+    let picture = open_picture(input)?;
+    // Quarter turns move pixels exactly; other angles are drawn turned, on a canvas big enough to hold them.
+    let turned = match degrees.rem_euclid(360.0) {
+        0.0 => picture,
+        90.0 => imageops::rotate90(&picture),
+        180.0 => imageops::rotate180(&picture),
+        270.0 => imageops::rotate270(&picture),
+        _ => {
+            let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
+            let angle = degrees.to_radians();
+            let (sin, cos) = (angle.sin().abs(), angle.cos().abs());
+            let (new_w, new_h) = (js_round(w * cos + h * sin).max(1.0) as u32, js_round(w * sin + h * cos).max(1.0) as u32);
+            let image = skia_image(&picture)?;
+            skia_draw(new_w, new_h, |canvas| {
+                canvas.translate((new_w as f32 / 2.0, new_h as f32 / 2.0));
+                canvas.rotate(degrees as f32, None);
+                let mut paint = Paint::default();
+                paint.set_anti_alias(true);
+                let at = Rect::from_xywh(-w as f32 / 2.0, -h as f32 / 2.0, w as f32, h as f32);
+                canvas.draw_image_rect_with_sampling_options(&image, None, at, smooth(), &paint);
+                Ok(())
+            })?
+        }
+    };
+    save_picture(&turned, output, 0)
 }
 
-/// Mirror the picture: "horizontal" or "vertical".
+/// Mirror the picture: "horizontal" (left-right) or "vertical" (top-bottom).
 pub fn flip(input: &str, output: &str, direction: &str) -> Result<()> {
-    let _ = (input, output, direction);
-    todo!("picture::flip")
+    let flipped = match direction {
+        "horizontal" => imageops::flip_horizontal(&open_picture(input)?),
+        "vertical" => imageops::flip_vertical(&open_picture(input)?),
+        _ => bail!("--direction must be \"horizontal\" or \"vertical\"."),
+    };
+    save_picture(&flipped, output, 0)
 }
 
 /// Make the picture black and white (see-through parts stay see-through).
@@ -76,33 +168,67 @@ pub fn grayscale(input: &str, output: &str) -> Result<()> {
     save_picture(&picture, output, 0)
 }
 
+// red, green and blue become slope * value + offset (alpha stays), like sharp's linear().
+fn linear(input: &str, output: &str, slope: f64, offset: f64) -> Result<()> {
+    let mut picture = open_picture(input)?;
+    for pixel in picture.pixels_mut() {
+        for c in 0..3 {
+            pixel.0[c] = js_round(slope * f64::from(pixel.0[c]) + offset).clamp(0.0, 255.0) as u8;
+        }
+    }
+    save_picture(&picture, output, 0)
+}
+
 /// Change brightness. amount: -100 (darker) to 100 (brighter).
 pub fn brightness(input: &str, output: &str, amount: f64) -> Result<()> {
-    let _ = (input, output, amount);
-    todo!("picture::brightness")
+    linear(input, output, 1.0, amount / 100.0 * 255.0)
 }
 
-/// Change contrast. amount: -100 (flat) to 100 (punchy).
+/// Change contrast. amount: -100 (flat gray) to 100 (more), around middle gray.
 pub fn contrast(input: &str, output: &str, amount: f64) -> Result<()> {
-    let _ = (input, output, amount);
-    todo!("picture::contrast")
+    let slope = (std::f64::consts::PI * (amount / 100.0 + 1.0) / 4.0).tan().max(0.0);
+    linear(input, output, slope, 127.5 * (1.0 - slope))
 }
 
-/// Gaussian blur of `radius` pixels.
+/// Gaussian blur; radius is the blur's sigma in pixels (bigger = more blur). Under 0.3 the picture is only re-saved.
 pub fn blur(input: &str, output: &str, radius: f64) -> Result<()> {
-    let _ = (input, output, radius);
-    todo!("picture::blur")
+    let picture = open_picture(input)?;
+    if radius.is_nan() || radius < 0.3 {
+        return save_picture(&picture, output, 0);
+    }
+    let image = skia_image(&picture)?;
+    // Clamp: the edges are blurred with copies of the edge pixels, so they don't fade out.
+    let blurred = skia_draw(picture.width(), picture.height(), |canvas| {
+        let mut paint = Paint::default();
+        paint.set_image_filter(image_filters::blur((radius as f32, radius as f32), TileMode::Clamp, None, None));
+        canvas.draw_image(&image, (0, 0), Some(&paint));
+        Ok(())
+    })?;
+    save_picture(&blurred, output, 0)
 }
 
-/// Write text on a picture. (x, y) is the top of the text. Returns the text block's size (rounded).
+/// Write text on a picture. (x, y) is the top of the text, and its left edge (or centre / right edge with align).
+/// Any font family, color emoji, outline (stroke), shadow, a box behind it, and wrapping at max_width.
+/// Returns the text block's size (rounded). The size defaults to 32.
 pub fn text(input: &str, output: &str, words: &str, x: f64, y: f64, style: &TextStyle) -> Result<Size> {
-    let _ = (input, output, words, x, y, style);
-    todo!("picture::text")
+    let mut surface = picture_canvas(input)?;
+    let style = TextStyle { size: Some(style.size.unwrap_or(32.0)), ..style.clone() };
+    let size = draw_text(surface.canvas(), words, x, y, &style)?;
+    save_canvas(&mut surface, output, 0)?;
+    Ok(Size { width: js_round(size.width), height: js_round(size.height) })
 }
 
-/// Parse "9:16" or "1.78" into a number (width / height).
+// ---------- Fit: an exact shape without stretching ----------
+
+/// Parse "9:16" (or "1.5") into a width / height ratio.
 pub fn parse_aspect(aspect: &str) -> Result<f64> {
-    video::parse_aspect(aspect)
+    let parts: Vec<f64> = aspect.split(':').map(js_number).collect();
+    let (w, h) = (parts[0], parts.get(1).copied().unwrap_or(f64::NAN));
+    let ratio = if h != 0.0 && !h.is_nan() { w / h } else { w };
+    if ratio.is_nan() || ratio <= 0.0 {
+        bail!("--aspect must look like 9:16 or 1.5, not \"{aspect}\".");
+    }
+    Ok(ratio)
 }
 
 /// Where `fit` keeps the picture when it crops.
@@ -117,13 +243,94 @@ pub struct FitOptions {
     pub focus: Option<String>,
 }
 
-/// Crop and resize to a shape or size, keeping the interesting part. Answers { width, height, focus }.
+/// Crop and resize to an exact shape without stretching: 9:16 for phones, 1:1 for posts, 16:9 for YouTube.
+/// focus "smart" keeps the most interesting part (detail, skin tones, strong color); others keep that side.
+/// Answers { width, height, focus }.
 pub fn fit(input: &str, output: &str, options: &FitOptions) -> Result<Answer> {
-    let _ = (input, output, options);
-    todo!("picture::fit")
+    let focus = options.focus.as_deref().unwrap_or("smart");
+    if !FOCUS.contains(&focus) {
+        bail!("--focus must be one of: {}", FOCUS.join(", "));
+    }
+    let picture = open_picture(input)?;
+    let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
+    // 0 (or nothing) counts as not given.
+    let given = |value: Option<f64>| value.filter(|v| *v != 0.0 && !v.is_nan());
+    let (mut width, mut height) = (given(options.width), given(options.height));
+    if let Some(aspect) = options.aspect.as_deref().filter(|a| !a.is_empty()) {
+        let ratio = parse_aspect(aspect)?;
+        match (width, height) {
+            (Some(known), None) => height = Some(js_round(known / ratio)),
+            (None, Some(known)) => width = Some(js_round(known * ratio)),
+            // No size given: the biggest part of the picture with that shape.
+            (None, None) => (width, height) = (Some(w.min(js_round(h * ratio))), Some(h.min(js_round(w / ratio)))),
+            _ => {}
+        }
+    }
+    let (Some(width), Some(height)) = (given(width), given(height)) else { bail!("Give --aspect (e.g. 9:16), or both --width and --height.") };
+    let (target_w, target_h) = ((js_round(width).max(1.0)) as u32, (js_round(height).max(1.0)) as u32);
+    // "cover": scale so the shape is filled, then cut off what sticks out on the side that focus does not keep.
+    let scale = (f64::from(target_w) / w).max(f64::from(target_h) / h);
+    let (big_w, big_h) = ((js_round(w * scale) as u32).max(target_w), (js_round(h * scale) as u32).max(target_h));
+    let big = scale_picture(&picture, big_w, big_h);
+    let (spare_x, spare_y) = (big_w - target_w, big_h - target_h);
+    let (left, top) = match focus {
+        "smart" => attention_crop(&big, target_w, target_h),
+        "top" => (spare_x / 2, 0),
+        "bottom" => (spare_x / 2, spare_y),
+        "left" => (0, spare_y / 2),
+        "right" => (spare_x, spare_y / 2),
+        _ => (spare_x / 2, spare_y / 2),
+    };
+    save_picture(&imageops::crop_imm(&big, left, top, target_w, target_h).to_image(), output, 0)?;
+    answer(json!({ "width": width, "height": height, "focus": focus }))
 }
 
-/// One layer of a design: a picture, text (with a TextStyle) or a shape.
+// Where to crop for focus "smart", the idea of libvips' "attention": on a small copy, every pixel scores for
+// edges (detail), skin tones and strong colors; the scores are blurred and the crop is centred on the hottest
+// spot (kept inside the picture). A picture where nothing stands out is cropped in the middle.
+fn attention_crop(picture: &RgbaImage, width: u32, height: u32) -> (u32, u32) {
+    let (w, h) = picture.dimensions();
+    let (small_w, small_h) = ((w / 8).max(1), (h / 8).max(1));
+    let small = imageops::resize(picture, small_w, small_h, FilterType::Triangle);
+    let luma = |x: u32, y: u32| {
+        let [r, g, b, _] = small.get_pixel(x.min(small_w - 1), y.min(small_h - 1)).0.map(f32::from);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let mut score = image::ImageBuffer::<image::Luma<f32>, Vec<f32>>::new(small_w, small_h);
+    for (x, y, value) in score.enumerate_pixels_mut() {
+        let [r, g, b, a] = small.get_pixel(x, y).0.map(f32::from);
+        // Edges: how different a pixel is from its four neighbours (a Laplacian of the brightness).
+        let around = luma(x.saturating_sub(1), y) + luma(x + 1, y) + luma(x, y.saturating_sub(1)) + luma(x, y + 1);
+        let edges = (4.0 * luma(x, y) - around).abs().min(255.0);
+        // Skin: colors pointing the way of a skin tone (from smartcrop.js), not too dark.
+        let length = (r * r + g * g + b * b).sqrt().max(1.0);
+        let distance = ((r / length - 0.78).powi(2) + (g / length - 0.57).powi(2) + (b / length - 0.44).powi(2)).sqrt();
+        let skin = if 1.0 - distance > 0.8 && luma(x, y) > 50.0 { (0.2 - distance) / 0.2 * 255.0 } else { 0.0 };
+        // Strong colors.
+        let chroma = r.max(g).max(b) - r.min(g).min(b);
+        let saturated = if chroma >= 140.0 { 255.0 } else { 0.0 };
+        *value = image::Luma([(edges + skin + saturated) * a / 255.0]);
+    }
+    let score = imageops::blur(&score, (small_w.min(small_h) as f32 / 10.0).max(1.0));
+    // The hottest spot; among equal ones the one nearest the middle.
+    let mut best = (0.0f32, small_w / 2, small_h / 2);
+    for (x, y, value) in score.enumerate_pixels() {
+        let off_centre = (x as f32 - small_w as f32 / 2.0).abs() / small_w as f32 + (y as f32 - small_h as f32 / 2.0).abs() / small_h as f32;
+        let value = value.0[0] - off_centre * 1e-3;
+        if value > best.0 {
+            best = (value, x, y);
+        }
+    }
+    let centre_x = (f64::from(best.1) + 0.5) * f64::from(w) / f64::from(small_w);
+    let centre_y = (f64::from(best.2) + 0.5) * f64::from(h) / f64::from(small_h);
+    let place = |centre: f64, size: u32, total: u32| (centre - f64::from(size) / 2.0).round().clamp(0.0, f64::from(total - size)) as u32;
+    (place(centre_x, width, w), place(centre_y, height, h))
+}
+
+// ---------- Compose: a designed picture from layers (thumbnails, posters, slides) ----------
+
+/// One layer of a design. Exactly one of image, text or color says what it is (color alone = a rectangle).
+/// x, y: top-left in pixels (for text: the anchor point, see align). width/height: the box to fill.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
@@ -175,23 +382,226 @@ pub struct Design {
     pub layers: Vec<Layer>,
 }
 
-/// Load a picture file as a Skia image for drawing on a canvas.
+// How a layer mixes with what is under it.
+const BLENDS: &[(&str, BlendMode)] = &[
+    ("normal", BlendMode::SrcOver),
+    ("multiply", BlendMode::Multiply),
+    ("screen", BlendMode::Screen),
+    ("overlay", BlendMode::Overlay),
+    ("darken", BlendMode::Darken),
+    ("lighten", BlendMode::Lighten),
+    ("color-dodge", BlendMode::ColorDodge),
+    ("color-burn", BlendMode::ColorBurn),
+    ("hard-light", BlendMode::HardLight),
+    ("soft-light", BlendMode::SoftLight),
+    ("difference", BlendMode::Difference),
+    ("exclusion", BlendMode::Exclusion),
+    ("hue", BlendMode::Hue),
+    ("saturation", BlendMode::Saturation),
+    ("color", BlendMode::Color),
+    ("luminosity", BlendMode::Luminosity),
+];
+
+// Brand names ("primary", "accent", "text", "background", "heading", "body") turn into the brand's colors and fonts.
+fn branded(value: Option<&str>, brand: Option<&Brand>) -> Option<String> {
+    let value = value?;
+    let Some(brand) = brand else { return Some(value.to_string()) };
+    let (colors, fonts) = (&brand.colors, &brand.fonts);
+    Some(
+        match value {
+            "background" => &colors.background,
+            "text" => &colors.text,
+            "primary" => &colors.primary,
+            "accent" => &colors.accent,
+            "heading" => &fonts.heading,
+            "body" => &fonts.body,
+            other => other,
+        }
+        .to_string(),
+    )
+}
+
+// A path from a design: relative paths start at the design's folder.
+fn resolve(folder: &str, path: &str) -> String {
+    path_string(Path::new(folder).join(path))
+}
+
+/// Load a picture file (any format `open_picture` reads, turned upright) as a Skia image for drawing on a canvas.
 pub fn load_picture(path: &str) -> Result<skia_safe::Image> {
-    let _ = path;
-    todo!("picture::load_picture")
+    load_image(&require_file(path)?)
+}
+
+// Paint that draws a soft canvas-style shadow under what it draws (canvas blur ≈ 2 × sigma).
+fn shadow_paint(color: Color, blur: f64, offset_y: f64) -> Paint {
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true);
+    paint.set_image_filter(image_filters::drop_shadow((0.0, offset_y as f32), ((blur / 2.0) as f32, (blur / 2.0) as f32), color, None, None, None));
+    paint
 }
 
 /// Draw one layer. `folder` is where relative image paths start from; brand names (primary, heading ...) work as values.
-pub fn draw_layer(canvas: &skia_safe::Canvas, layer: &Layer, folder: &str, brand: Option<&Brand>) -> Result<()> {
-    let _ = (canvas, layer, folder, brand);
-    todo!("picture::draw_layer")
+pub fn draw_layer(canvas: &Canvas, layer: &Layer, folder: &str, brand: Option<&Brand>) -> Result<()> {
+    let blend_name = layer.blend.as_deref().unwrap_or("normal");
+    let Some((_, blend)) = BLENDS.iter().find(|(name, _)| *name == blend_name) else {
+        bail!("Unknown blend \"{blend_name}\". Blends: {}", BLENDS.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", "));
+    };
+    for (key, value) in [("shadow", layer.style.shadow), ("glow", layer.glow), ("outline", layer.outline)] {
+        if let Some(value) = value
+            && (value.is_nan() || value < 0.0)
+        {
+            bail!("A layer's \"{key}\" is a size in pixels (0 or more), got {}.", json_text(&value));
+        }
+    }
+    // The layer is drawn on its own and then mixed in with its opacity and blend, in one step.
+    let mut mix = Paint::default();
+    mix.set_alpha_f(layer.opacity.unwrap_or(1.0).clamp(0.0, 1.0) as f32);
+    mix.set_blend_mode(*blend);
+    canvas.save_layer(&skia_safe::canvas::SaveLayerRec::default().paint(&mix));
+    let drawn = draw_layer_content(canvas, layer, folder, brand);
+    canvas.restore();
+    drawn
 }
 
-/// Make a picture from a design.json. Answers { width, height, layers }.
-pub fn compose(design_file: &str, output: &str, brand_file: Option<&str>) -> Result<Answer> {
-    let _ = (design_file, output, brand_file);
-    todo!("picture::compose")
+fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Option<&Brand>) -> Result<()> {
+    let (x, y) = (layer.x.unwrap_or(0.0), layer.y.unwrap_or(0.0));
+    let style = TextStyle {
+        color: branded(layer.style.color.as_deref(), brand),
+        stroke: branded(layer.style.stroke.as_deref(), brand),
+        box_color: branded(layer.style.box_color.as_deref(), brand),
+        font: branded(layer.style.font.as_deref(), brand),
+        max_width: layer.style.max_width.or(layer.width),
+        ..layer.style.clone()
+    };
+
+    // The layer's box, for rotation and shadows: x, y, width, height.
+    let mut area = (x, y, layer.width.unwrap_or(0.0), layer.height.unwrap_or(0.0));
+    let mut picture = None;
+    if let Some(text) = &layer.text {
+        let size = measure_text(text, &style);
+        let left = match style.align.as_deref() {
+            Some("center") => x - size.width / 2.0,
+            Some("right") => x - size.width,
+            _ => x,
+        };
+        area = (left, y, size.width, size.height);
+    } else if let Some(image) = layer.image.as_deref().filter(|image| !image.is_empty()) {
+        let found = load_picture(&resolve(folder, image))?;
+        let (pw, ph) = (f64::from(found.width()), f64::from(found.height()));
+        // A missing width or height keeps the picture's shape.
+        let width = layer.width.unwrap_or(match layer.height {
+            Some(height) if height != 0.0 && !height.is_nan() => pw * height / ph,
+            _ => pw,
+        });
+        let height = layer.height.unwrap_or(ph * width / pw);
+        area = (x, y, width, height);
+        picture = Some(found);
+    }
+    if let Some(degrees) = layer.rotate.filter(|d| *d != 0.0 && !d.is_nan()) {
+        let centre = Point::new((area.0 + area.2 / 2.0) as f32, (area.1 + area.3 / 2.0) as f32);
+        canvas.rotate(degrees as f32, Some(centre));
+    }
+
+    if let Some(text) = &layer.text {
+        draw_text(canvas, text, x, y, &style)?;
+    } else if let Some(picture) = picture {
+        draw_picture_layer(canvas, layer, &picture, area, brand)?;
+    } else if let Some(color) = &style.color {
+        // A rectangle. Its shadow is drawn from its shape, so it also works with rounded corners.
+        let mut paint = match layer.style.shadow.filter(|s| *s > 0.0) {
+            Some(shadow) => shadow_paint(parse_color(&branded(layer.style.shadow_color.as_deref(), brand).unwrap_or("rgba(0,0,0,0.5)".into()))?, shadow, shadow / 4.0),
+            None => Paint::default(),
+        };
+        paint.set_anti_alias(true).set_color(parse_color(color)?);
+        let radius = layer.radius.unwrap_or(0.0) as f32;
+        let rect = Rect::from_xywh(area.0 as f32, area.1 as f32, area.2 as f32, area.3 as f32);
+        canvas.draw_rrect(RRect::new_rect_xy(rect, radius, radius), &paint);
+    } else {
+        bail!("Every layer needs an image, a text or a color.");
+    }
+    Ok(())
 }
+
+// A picture layer: the fitted picture is drawn once on its own canvas (the sprite), which is then used for the
+// shadow, glow, outline and the picture itself, so all of them follow the picture's own shape.
+fn draw_picture_layer(canvas: &Canvas, layer: &Layer, picture: &skia_safe::Image, (x, y, width, height): (f64, f64, f64, f64), brand: Option<&Brand>) -> Result<()> {
+    let mut sprite = new_surface((width.ceil() as u32).max(1), (height.ceil() as u32).max(1))?;
+    {
+        let s = sprite.canvas();
+        let radius = layer.radius.unwrap_or(0.0) as f32;
+        s.clip_rrect(RRect::new_rect_xy(Rect::from_xywh(0.0, 0.0, width as f32, height as f32), radius, radius), ClipOp::Intersect, true);
+        let (pw, ph) = (f64::from(picture.width()), f64::from(picture.height()));
+        // cover: crop the picture to the box's shape. contain: show all of it inside the box. fill: stretch.
+        let fit_mode = layer.fit.as_deref().unwrap_or("cover");
+        let scale = if fit_mode == "contain" { (width / pw).min(height / ph) } else { (width / pw).max(height / ph) };
+        let place = if fit_mode == "fill" {
+            Rect::from_xywh(0.0, 0.0, width as f32, height as f32)
+        } else {
+            Rect::from_xywh(((width - pw * scale) / 2.0) as f32, ((height - ph * scale) / 2.0) as f32, (pw * scale) as f32, (ph * scale) as f32)
+        };
+        s.draw_image_rect_with_sampling_options(picture, None, place, smooth(), &Paint::default());
+    }
+    let sprite = sprite.image_snapshot();
+    let at = (x as f32, y as f32);
+    let color_of = |value: &Option<String>, fallback: &str| parse_color(&branded(value.as_deref(), brand).unwrap_or(fallback.to_string()));
+    if let Some(shadow) = layer.style.shadow.filter(|s| *s > 0.0) {
+        canvas.draw_image(&sprite, at, Some(&shadow_paint(color_of(&layer.style.shadow_color, "rgba(0,0,0,0.5)")?, shadow, shadow / 4.0)));
+    }
+    if let Some(glow) = layer.glow.filter(|g| *g > 0.0) {
+        // Two passes make the glow visible around thin shapes too.
+        let paint = shadow_paint(color_of(&layer.glow_color, "#FFFFFF")?, glow, 0.0);
+        canvas.draw_image(&sprite, at, Some(&paint));
+        canvas.draw_image(&sprite, at, Some(&paint));
+    }
+    if let Some(outline) = layer.outline.filter(|o| *o > 0.0) {
+        // The picture's shape in one color, drawn in a ring around the picture, makes an outline that follows its edge.
+        let mut paint = Paint::default();
+        paint.set_color_filter(color_filters::blend(color_of(&layer.outline_color, "#FFFFFF")?, BlendMode::SrcIn));
+        let steps = (outline * 4.0).ceil().max(16.0) as usize;
+        for i in 0..steps {
+            let angle = i as f64 / steps as f64 * std::f64::consts::TAU;
+            canvas.draw_image(&sprite, ((x + angle.cos() * outline) as f32, (y + angle.sin() * outline) as f32), Some(&paint));
+        }
+    }
+    canvas.draw_image(&sprite, at, None);
+    Ok(())
+}
+
+/// Make a picture from a design (JSON): a background and layers of pictures, text and shapes.
+/// Answers { width, height, layers }.
+pub fn compose(design_file: &str, output: &str, brand_file: Option<&str>) -> Result<Answer> {
+    let data = read_json(design_file)?;
+    if !data["layers"].is_array() {
+        bail!("A design needs \"layers\": [ ... ].");
+    }
+    let design: Design = serde_json::from_value(data).map_err(|error| anyhow!("{design_file}: {error}"))?;
+    let brand = load_brand(brand_file)?; // the default brand when no file is given
+    let folder = std::path::absolute(design_file)?.parent().map(path_string).unwrap_or_else(|| ".".into());
+    let background = branded(design.background.as_deref(), Some(&brand)).unwrap_or_else(|| "#000000".into());
+    // The size comes from the design, else from a background picture, else 1920x1080.
+    let background_picture = if has_extension(&background, PICTURE_FILES) { Some(resolve(&folder, &background)) } else { None };
+    let background_size = match &background_picture {
+        Some(path) => Some(load_picture(path)?.dimensions()),
+        None => None,
+    };
+    let width = design.width.or(background_size.map(|size| f64::from(size.width))).unwrap_or(1920.0);
+    let height = design.height.or(background_size.map(|size| f64::from(size.height))).unwrap_or(1080.0);
+    let mut surface = new_surface((width as u32).max(1), (height as u32).max(1))?;
+    let canvas = surface.canvas();
+    if let Some(path) = background_picture {
+        draw_layer(canvas, &Layer { image: Some(path), width: Some(width), height: Some(height), ..Default::default() }, ".", None)?;
+    } else if background != "none" {
+        let mut paint = Paint::default();
+        paint.set_color(parse_color(&background)?);
+        canvas.draw_rect(Rect::from_xywh(0.0, 0.0, width as f32, height as f32), &paint);
+    }
+    for layer in &design.layers {
+        draw_layer(canvas, layer, &folder, Some(&brand))?;
+    }
+    save_canvas(&mut surface, output, 0)?;
+    answer(json!({ "width": width, "height": height, "layers": design.layers.len() }))
+}
+
+// ---------- Batch ----------
 
 /// Options for `batch`.
 #[derive(Debug, Clone, Default)]
@@ -203,11 +613,45 @@ pub struct BatchOptions {
     pub quality: Option<f64>,
 }
 
-/// Resize/fit/convert every picture in a folder. Answers { count, folder }.
+/// Do the same thing to every picture in a folder: fit a shape, resize (never bigger), change format.
+/// Answers { count, folder }.
 pub fn batch(folder: &str, out_folder: &str, options: &BatchOptions) -> Result<Answer> {
-    let _ = (folder, out_folder, options);
-    todo!("picture::batch")
+    require_file(folder)?;
+    let mut files: Vec<String> = std::fs::read_dir(folder)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| has_extension(name, PICTURE_FILES)).collect();
+    files.sort();
+    if files.is_empty() {
+        bail!("No pictures in this folder.");
+    }
+    std::fs::create_dir_all(out_folder)?;
+    let given = |value: Option<f64>| value.filter(|v| *v != 0.0 && !v.is_nan());
+    let one = |name: &String| -> Result<()> {
+        let input = file_in(folder, name);
+        let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let original = Path::new(name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        let output = file_in(out_folder, &format!("{stem}.{}", options.format.as_deref().unwrap_or(&original)));
+        if let Some(aspect) = options.aspect.as_deref().filter(|a| !a.is_empty()) {
+            fit(&input, &output, &FitOptions { aspect: Some(aspect.to_string()), width: options.width, height: options.height, focus: None })?;
+        } else {
+            let picture = shrink_inside(open_picture(&input)?, given(options.width), given(options.height));
+            save_picture(&picture, &output, options.quality.unwrap_or(0.0).max(0.0) as u32)?;
+        }
+        Ok(())
+    };
+    // A few at a time: each picture already keeps a core busy.
+    for group in files.chunks(4) {
+        std::thread::scope(|scope| -> Result<()> {
+            let one = &one;
+            let jobs: Vec<_> = group.iter().map(|name| scope.spawn(move || one(name))).collect();
+            for job in jobs {
+                job.join().map_err(|_| anyhow!("A picture could not be processed."))??;
+            }
+            Ok(())
+        })?;
+    }
+    answer(json!({ "count": files.len(), "folder": out_folder }))
 }
+
+// ---------- Animate: a camera move over a still picture ----------
 
 /// Camera moves over a still picture.
 pub const MOTIONS: &[&str] = &["zoom-in", "zoom-out", "pan-left", "pan-right", "pan-up", "pan-down", "none"];
@@ -229,13 +673,15 @@ pub struct Frames {
     pub frames: u32,
 }
 
-/// A still picture as a video with a slow camera move (Ken Burns).
+/// Turn a still picture into a video with a slow camera move (the "Ken Burns" effect).
+/// amount: how far it zooms or pans (0.15 = 15%). The picture is cropped to fill width x height.
 pub fn animate(input: &str, output: &str, options: &AnimateOptions) -> Result<Frames> {
-    let _ = (input, output, options);
-    todo!("picture::animate")
+    let AnimateArgs { args, frames } = animate_args(input, output, options)?;
+    ffmpeg(&args)?;
+    Ok(Frames { frames })
 }
 
-/// The ffmpeg arguments `animate` runs (movie runs them itself, in the background).
+/// The ffmpeg arguments `animate` runs (movie runs them itself, in the background, several scenes at once).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimateArgs {
     pub args: Vec<String>,
@@ -243,9 +689,40 @@ pub struct AnimateArgs {
 }
 
 pub fn animate_args(input: &str, output: &str, options: &AnimateOptions) -> Result<AnimateArgs> {
-    let _ = (input, output, options);
-    todo!("picture::animate_args")
+    require_file(input)?;
+    let duration = options.duration.unwrap_or(5.0);
+    let motion = options.motion.as_deref().unwrap_or("zoom-in");
+    let (width, height) = (options.width.unwrap_or(1920.0), options.height.unwrap_or(1080.0));
+    let (fps, amount) = (options.fps.unwrap_or(30.0), options.amount.unwrap_or(0.15));
+    let frames = js_round(duration * fps).max(1.0) as u32;
+    // p goes from 0 to 1, starting and ending gently (ease in and out).
+    let p = format!("(0.5-0.5*cos(PI*on/{}))", frames.saturating_sub(1).max(1));
+    let zoomed = format!("{}", 1.0 + amount);
+    let (centre_x, centre_y) = ("(iw-iw/zoom)/2".to_string(), "(ih-ih/zoom)/2".to_string());
+    let (z, x, y) = match motion {
+        "zoom-in" => (format!("1+{amount}*{p}"), centre_x, centre_y),
+        "zoom-out" => (format!("1+{amount}*(1-{p})"), centre_x, centre_y),
+        "pan-left" => (zoomed, format!("(iw-iw/zoom)*(1-{p})"), centre_y),
+        "pan-right" => (zoomed, format!("(iw-iw/zoom)*{p}"), centre_y),
+        "pan-up" => (zoomed, centre_x, format!("(ih-ih/zoom)*(1-{p})")),
+        "pan-down" => (zoomed, centre_x, format!("(ih-ih/zoom)*{p}")),
+        "none" => ("1".to_string(), "0".to_string(), "0".to_string()),
+        _ => bail!("Unknown motion \"{motion}\". Motions: {}", MOTIONS.join(", ")),
+    };
+    // Work at 4x size so the slow movement is smooth (no 1-pixel jumps).
+    let (big_w, big_h) = (width * 4.0, height * 4.0);
+    let big = format!("scale={big_w}:{big_h}:force_original_aspect_ratio=increase,crop={big_w}:{big_h},setsar=1");
+    let zoompan = format!("zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={width}x{height}:fps={fps}");
+    // A .gif's encoder brings its own filter (the palette): it joins the camera move's filter, as one -vf.
+    let mut encoder = video_encoder(output, false, false);
+    let own = if encoder.first().map(String::as_str) == Some("-vf") { encoder.drain(0..2).nth(1).unwrap_or_default() } else { "format=yuv420p".to_string() };
+    let mut args = strings!["-i", input, "-vf", format!("{big},{zoompan},{own}"), "-frames:v", frames];
+    args.extend(encoder);
+    args.push(output.to_string());
+    Ok(AnimateArgs { args, frames })
 }
+
+// ---------- AI: make, enlarge, cut out, measure depth ----------
 
 /// Options for `generate`. Defaults: 1024x1024, 9 steps.
 #[derive(Debug, Clone, Default)]
@@ -256,19 +733,89 @@ pub struct GenerateOptions {
     pub seed: Option<f64>,
 }
 
-/// Make a picture from a description (image pack). Answers the pack's result (bench reads seconds, loadSeconds, ramGb, vramGb).
+/// Make a picture from a description (image pack: Z-Image Turbo). Same seed + prompt = same picture.
+/// Answers the pack's result (bench reads seconds, loadSeconds, ramGb, vramGb).
 pub fn generate(output: &str, prompt: &str, options: &GenerateOptions) -> Result<Answer> {
-    let _ = (output, prompt, options);
-    todo!("picture::generate")
+    if prompt.trim().is_empty() {
+        bail!("Describe the picture with --prompt, e.g. --prompt \"a lighthouse at dawn, film photo\".");
+    }
+    with_temp_dir(|folder| {
+        let made = file_in(folder, "made.png");
+        let mut args = strings![
+            made, "--prompt", prompt, "--width", options.width.unwrap_or(1024.0), "--height", options.height.unwrap_or(1024.0), "--steps", options.steps.unwrap_or(9.0)
+        ];
+        if let Some(seed) = options.seed {
+            args.extend(strings!["--seed", seed]);
+        }
+        let result = run_pack("image", &args)?;
+        convert(&made, output, 0)?;
+        answer(result)
+    })
 }
 
-/// Make a picture bigger with AI-restored detail (upscaler asset). scale 2-4; style photo | art. Answers { width, height, model }.
+/// Make a picture bigger with AI-restored detail (upscaler asset, Real-ESRGAN). scale: 2, 3 or 4.
+/// style: "photo" for real-world pictures, "art" for drawings, anime and graphics. Answers { width, height, model }.
 pub fn upscale(input: &str, output: &str, scale: f64, style: &str) -> Result<Answer> {
-    let _ = (input, output, scale, style);
-    todo!("picture::upscale")
+    require_file(input)?;
+    let folder = ASSETS.join("upscaler");
+    let program = folder.join(exe_name("realesrgan-ncnn-vulkan"));
+    if !program.exists() {
+        bail!("Upscaling needs the upscaler. Run: {CLI} install upscaler");
+    }
+    if ![2.0, 3.0, 4.0].contains(&scale) {
+        bail!("--scale must be 2, 3 or 4.");
+    }
+    let model = if style == "art" { "realesrgan-x4plus-anime" } else { "realesrgan-x4plus" };
+    // The upright picture as a PNG for the upscaler.
+    let picture = open_picture(input)?;
+    let (width, height) = (f64::from(picture.width()) * scale, f64::from(picture.height()) * scale);
+    with_temp_dir(|temp| {
+        let (source, big) = (file_in(temp, "in.png"), file_in(temp, "big.png"));
+        save_picture(&picture, &source, 0)?;
+        // The models make 4x; smaller scales are resized down from that, which keeps the restored detail.
+        run(&path_string(&program), &strings!["-i", source, "-o", big, "-n", model, "-s", "4", "-m", path_string(folder.join("models"))])?;
+        resize(&big, output, width, height)
+    })?;
+    answer(json!({ "width": width, "height": height, "model": model }))
 }
 
-/// The subject's mask (cutout model): one byte per pixel, 255 = subject.
+// A picture's pixels, upright, as RGB (see-through parts keep their color; alpha is dropped).
+fn rgb_pixels(input: &str) -> Result<RgbImage> {
+    Ok(image::DynamicImage::ImageRgba8(open_picture(&require_file(input)?)?).to_rgb8())
+}
+
+// A model's onnx/model.onnx, loaded once per run, on the CPU (as onnxruntime-node did). ONNX Runtime would
+// otherwise pick CoreML on macOS, which can hang for minutes compiling a big model for the Neural Engine.
+// (shared::onnx_model has the same default; once it chooses the CPU this can use it instead.)
+fn cpu_model(name: &str) -> Result<std::sync::Arc<std::sync::Mutex<ort::session::Session>>> {
+    let path = require_model(name)?.join("onnx").join("model.onnx");
+    load_model(&format!("cpu-onnx:{}", path.display()), || {
+        let session = ort::session::Session::builder(&onnx_environment()?)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+            .map_err(|e| anyhow!("{e}"))?
+            .commit_from_file(&path)
+            .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
+        Ok(std::sync::Mutex::new(session))
+    })
+}
+
+// Run an ONNX model with one picture-shaped input (1 x 3 x height x width); answers its first output's numbers.
+fn run_model(name: &str, pixels: Vec<f32>, width: u32, height: u32) -> Result<Vec<f32>> {
+    let model = cpu_model(name)?;
+    let mut session = model.lock().unwrap_or_else(|e| e.into_inner());
+    let tensor = ort::value::Tensor::from_array((vec![1i64, 3, i64::from(height), i64::from(width)], pixels)).map_err(|e| anyhow!("{e}"))?;
+    let input = session.inputs()[0].name().to_string();
+    let outputs = session.run(ort::inputs![input => tensor]).map_err(|e| anyhow!("The {name} model failed: {e}"))?;
+    let (_, numbers) = outputs[0].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
+    Ok(numbers.to_vec())
+}
+
+// The ImageNet averages and spreads that both models were trained with.
+const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const SPREAD: [f32; 3] = [0.229, 0.224, 0.225];
+
+/// The subject's mask (cutout model): one byte per pixel, 255 = subject, 0 = background, soft in between.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mask {
     pub mask: Vec<u8>,
@@ -276,22 +823,119 @@ pub struct Mask {
     pub height: u32,
 }
 
+/// Where the subject is. Uses BiRefNet (the cutout model), prepared the same way rembg does it.
 pub fn subject_mask(input: &str) -> Result<Mask> {
-    let _ = input;
-    todo!("picture::subject_mask")
+    const SIZE: u32 = 1024;
+    let picture = rgb_pixels(input)?;
+    let (width, height) = picture.dimensions();
+    require_model("cutout")?;
+    // The model sees 1024x1024, scaled by the brightest value, minus the ImageNet averages, as planes of R, G and B.
+    let small = imageops::resize(&picture, SIZE, SIZE, FilterType::Lanczos3);
+    let brightest = f32::from(small.as_raw().iter().copied().max().unwrap_or(0).max(1));
+    let plane = (SIZE * SIZE) as usize;
+    let mut pixels = vec![0f32; 3 * plane];
+    for (i, pixel) in small.pixels().enumerate() {
+        for c in 0..3 {
+            pixels[c * plane + i] = (f32::from(pixel.0[c]) / brightest - MEAN[c]) / SPREAD[c];
+        }
+    }
+    let scores = run_model("cutout", pixels, SIZE, SIZE)?;
+    // Scores become 0..1 (sigmoid), stretched to the full range, then sized back to the picture.
+    let chance: Vec<f32> = scores.iter().take(plane).map(|s| 1.0 / (1.0 + (-s).exp())).collect();
+    let low = chance.iter().copied().fold(f32::INFINITY, f32::min);
+    let high = chance.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let bytes: Vec<u8> = chance.iter().map(|c| ((c - low) / (high - low).max(1e-6) * 255.0).round() as u8).collect();
+    let small_mask = image::GrayImage::from_raw(SIZE, SIZE, bytes).context("The cutout model gave a wrong-sized mask.")?;
+    let mask = imageops::resize(&small_mask, width, height, FilterType::Lanczos3);
+    Ok(Mask { mask: mask.into_raw(), width, height })
 }
 
-/// Remove the background (or save only the mask). Answers { model, width, height }.
+/// Remove the background. Output is a PNG with a see-through background, or with mask = true a black and white
+/// picture (white = the subject). Answers { model, width, height }.
 pub fn cutout(input: &str, output: &str, mask: bool) -> Result<Answer> {
-    let _ = (input, output, mask);
-    todo!("picture::cutout")
+    require_file(input)?;
+    if !has_extension(output, &["png", "webp"]) && !mask {
+        bail!("Use a .png (or .webp) output so the background can be see-through.");
+    }
+    let Mask { mask: alpha, width, height } = subject_mask(input)?;
+    let picture = if mask {
+        RgbaImage::from_fn(width, height, |x, y| {
+            let v = alpha[(y * width + x) as usize];
+            image::Rgba([v, v, v, 255])
+        })
+    } else {
+        let colors = rgb_pixels(input)?;
+        RgbaImage::from_fn(width, height, |x, y| {
+            let [r, g, b] = colors.get_pixel(x, y).0;
+            image::Rgba([r, g, b, alpha[(y * width + x) as usize]])
+        })
+    };
+    save_picture(&picture, output, 0)?;
+    answer(json!({ "model": "cutout (BiRefNet lite)", "width": width, "height": height }))
 }
 
-/// Depth map: near = white, far = black. Answers { width, height }.
-pub fn depth(input: &str, output: &str) -> Result<Answer> {
-    let _ = (input, output);
-    todo!("picture::depth")
+// Grow or shrink a grid of numbers smoothly (bilinear, pixel centres lined up, like PyTorch's interpolate).
+fn bilinear(values: &[f32], width: u32, height: u32, new_width: u32, new_height: u32) -> Vec<f32> {
+    let sample = |n: u32, from: u32, to: u32| {
+        let at = ((n as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, (from - 1) as f32);
+        let low = at.floor() as usize;
+        (low, (low + 1).min(from as usize - 1), at - low as f32)
+    };
+    let mut out = Vec::with_capacity((new_width * new_height) as usize);
+    for y in 0..new_height {
+        let (y0, y1, fy) = sample(y, height, new_height);
+        for x in 0..new_width {
+            let (x0, x1, fx) = sample(x, width, new_width);
+            let at = |xx: usize, yy: usize| values[yy * width as usize + xx];
+            let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+            let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+            out.push(top * (1.0 - fy) + bottom * fy);
+        }
+    }
+    out
 }
+
+/// Depth map (Depth Anything V2): near = white, far = black. Useful for parallax, fog, focus effects and masks.
+/// Answers { width, height }.
+pub fn depth(input: &str, output: &str) -> Result<Answer> {
+    require_model("depth")?;
+    let picture = rgb_pixels(input)?;
+    let (width, height) = picture.dimensions();
+    // Prepared like the model's processor (DPT): the side closest to 518 px decides the scale, both sides
+    // a multiple of 14, bicubic, then 0..1 minus the ImageNet averages.
+    let (mut scale_w, mut scale_h) = (518.0 / f64::from(width), 518.0 / f64::from(height));
+    if (1.0 - scale_w).abs() < (1.0 - scale_h).abs() {
+        scale_h = scale_w;
+    } else {
+        scale_w = scale_h;
+    }
+    let multiple = |value: f64| ((value / 14.0).round_ties_even() * 14.0).max(14.0) as u32;
+    let (model_w, model_h) = (multiple(scale_w * f64::from(width)), multiple(scale_h * f64::from(height)));
+    let small = imageops::resize(&picture, model_w, model_h, FilterType::CatmullRom);
+    let plane = (model_w * model_h) as usize;
+    let mut pixels = vec![0f32; 3 * plane];
+    for (i, pixel) in small.pixels().enumerate() {
+        for c in 0..3 {
+            pixels[c * plane + i] = (f32::from(pixel.0[c]) / 255.0 - MEAN[c]) / SPREAD[c];
+        }
+    }
+    let predicted = run_model("depth", pixels, model_w, model_h)?;
+    if predicted.len() < plane {
+        bail!("The depth model gave a wrong-sized answer.");
+    }
+    // Sized back to the picture, then stretched so the nearest point is white and the farthest black.
+    let map = bilinear(&predicted[..plane], model_w, model_h, width, height);
+    let low = map.iter().copied().fold(f32::INFINITY, f32::min);
+    let high = map.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let picture = RgbaImage::from_fn(width, height, |x, y| {
+        let v = ((map[(y * width + x) as usize] - low) / (high - low).max(1e-6) * 255.0).clamp(0.0, 255.0) as u8;
+        image::Rgba([v, v, v, 255])
+    });
+    save_picture(&picture, output, 0)?;
+    answer(json!({ "width": width, "height": height }))
+}
+
+// ---------- Parallax: a 3D camera move from a depth map ----------
 
 /// Camera moves for parallax.
 pub const PARALLAX_MOTIONS: &[&str] = &["dolly", "orbit", "pan-left", "pan-right", "rise", "fall"];
@@ -308,16 +952,90 @@ pub struct ParallaxOptions {
     pub depth_map: Option<String>,
 }
 
-/// A 3D camera move from a depth map, rendered on the GPU (fx::shader_frame). Answers { frames, motion }.
+/// 2.5D camera move: the picture is split into layers by its depth map and the "camera" moves, so near things
+/// move more than far things. Rendered on the GPU (fx::shader_frame, raylib). Answers { frames, motion }.
 pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<Answer> {
-    let _ = (input, output, options);
-    todo!("picture::parallax")
+    require_file(input)?;
+    let (duration, amount) = (options.duration.unwrap_or(5.0), options.amount.unwrap_or(1.0));
+    let motion = options.motion.as_deref().unwrap_or("dolly");
+    let (width, height, fps) = (options.width.unwrap_or(1920.0) as u32, options.height.unwrap_or(1080.0) as u32, options.fps.unwrap_or(30.0));
+    if !PARALLAX_MOTIONS.contains(&motion) {
+        bail!("Unknown motion \"{motion}\". Motions: {}", PARALLAX_MOTIONS.join(", "));
+    }
+    with_temp_dir(|folder| {
+        let map = match &options.depth_map {
+            Some(map) => map.clone(),
+            None => {
+                let map = file_in(folder, "depth.png");
+                depth(input, &map)?;
+                map
+            }
+        };
+        // The picture and its depth map on the GPU (at most 2560 px), drawn by the parallax shader for every frame.
+        let load = |file: &str| -> Result<RgbaImage> { Ok(shrink_inside(open_picture(file)?, Some(2560.0), Some(2560.0))) };
+        let picture = load(input)?;
+        let depth_picture = load(&map)?; // grey: the shader reads its red
+        // "cover": show the middle of the picture at the frame's shape.
+        let frame_shape = f64::from(width) / f64::from(height);
+        let picture_shape = f64::from(picture.width()) / f64::from(picture.height());
+        let cover = if frame_shape > picture_shape { vec![1.0, picture_shape / frame_shape] } else { vec![frame_shape / picture_shape, 1.0] };
+        let textures = [
+            ("image", fx::Pixels { pixels: picture.as_raw(), width: picture.width(), height: picture.height() }),
+            ("depth", fx::Pixels { pixels: depth_picture.as_raw(), width: depth_picture.width(), height: depth_picture.height() }),
+        ];
+        let mut writer = write_video(output, &VideoOptions { width, height, fps, ..Default::default() })?;
+        let frames = js_round(duration * fps).max(1.0) as u32;
+        for n in 0..frames {
+            let t = (f64::from(n) / fps / duration).min(1.0);
+            let ease = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
+            let (mut ox, mut oy, mut zoom, mut focus) = (0.0, 0.0, 0.06 * amount, 0.5); // a little zoom hides the picture's edges
+            match motion {
+                "dolly" => (zoom, focus) = (0.06 * amount + 0.16 * amount * ease, 0.2),
+                "orbit" => (ox, oy) = (0.03 * amount * (std::f64::consts::TAU * t).sin(), 0.015 * amount * (std::f64::consts::TAU * t).cos()),
+                "pan-left" => ox = 0.035 * amount * (1.0 - 2.0 * ease),
+                "pan-right" => ox = -0.035 * amount * (1.0 - 2.0 * ease),
+                "rise" => oy = 0.03 * amount * (1.0 - 2.0 * ease),
+                _ => oy = -0.03 * amount * (1.0 - 2.0 * ease), // fall
+            }
+            let uniforms = fx::Uniforms::from([
+                ("offset".to_string(), fx::UniformValue::List(vec![ox, oy])),
+                ("cover".to_string(), fx::UniformValue::List(cover.clone())),
+                ("zoom".to_string(), fx::UniformValue::Number(zoom)),
+                ("focus".to_string(), fx::UniformValue::Number(focus)),
+            ]);
+            writer.write(&fx::shader_frame(PARALLAX_SHADER, width, height, &uniforms, &textures)?)?;
+        }
+        writer.finish()?;
+        answer(json!({ "frames": frames, "motion": motion }))
+    })
 }
 
-/// Change format by the output's extension. quality 1..100 (0 = the format's default).
+// For every pixel, find which part of the picture lands there after the camera moves
+// (a few refinement steps), so near and far parts move by different amounts.
+const PARALLAX_SHADER: &str = "#version 330
+out vec4 finalColor;
+uniform sampler2D image;
+uniform sampler2D depth;
+uniform vec2 resolution;
+uniform vec2 offset;
+uniform vec2 cover;
+uniform float zoom;
+uniform float focus;
+void main() {
+  vec2 uv = gl_FragCoord.xy / resolution;
+  vec2 screen = 0.5 + (uv - 0.5) * cover;       // fill the frame, keeping the picture's shape
+  vec2 s = screen;
+  for (int k = 0; k < 8; k++) {
+    float d = texture(depth, s).r;               // 1 = near, 0 = far
+    float z = 1.0 + zoom * (0.25 + 0.75 * d);    // near things grow more when the camera moves in
+    s = 0.5 + (screen - 0.5) / z - offset * (d - focus);
+  }
+  finalColor = vec4(texture(image, clamp(s, 0.001, 0.999)).rgb, 1.0);
+}";
+
+/// Change format based on the output file extension (e.g. .png -> .jpg, .webp, .avif). quality 1..100 (0 = the format's default).
 pub fn convert(input: &str, output: &str, quality: u32) -> Result<()> {
-    let _ = (input, output, quality);
-    todo!("picture::convert")
+    save_picture(&open_picture(input)?, output, quality)
 }
 
 // ---------- Commands ----------

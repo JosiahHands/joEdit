@@ -1,0 +1,398 @@
+//! The picture area: sizes, colors, text, fit, compose, batch, animate, and the AI commands (generate, upscale,
+//! cutout, depth, parallax). Run with: cargo test --test picture
+
+mod common;
+
+use common::*;
+use joedit::areas::{picture, video};
+use serde_json::json;
+use std::fs;
+use std::sync::LazyLock;
+
+// The details of a picture made by a test.
+fn info(path: &str) -> picture::PictureInfo {
+    picture::info(path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+// The same as { width, height, format } in the TypeScript tests.
+fn picture_info(width: u32, height: u32, format: &str) -> picture::PictureInfo {
+    picture::PictureInfo { width, height, format: format.to_string() }
+}
+
+// The numbers in a color text like "srgb(1,2,3)".
+fn channels(color: &str) -> Vec<f64> {
+    regex::Regex::new(r"[\d.]+").unwrap().find_iter(color).map(|m| m.as_str().parse().unwrap()).collect()
+}
+
+// A red ball (radius 70) on white, for the AI tests (made once).
+static SUBJECT: LazyLock<String> = LazyLock::new(|| {
+    let path = file("subject.png");
+    paint(&path, 320, 240, |x, y| if in_circle(x, y, 160.0, 120.0, 70.0) { RED } else { WHITE });
+    path
+});
+
+fn subject() -> String {
+    SUBJECT.clone()
+}
+
+#[test]
+fn info_reports_size_and_format() {
+    setup();
+    let result = ok_json(&["picture", "info", &file("in.png")]);
+    assert_eq!(result, json!({ "ok": true, "width": 400, "height": 300, "format": "PNG" }));
+}
+
+#[test]
+fn resize_keeps_aspect_ratio_with_only_width() {
+    setup();
+    ok(&["picture", "resize", &file("in.png"), &file("resize.png"), "--width", "200"]);
+    assert_eq!(info(&file("resize.png")), picture_info(200, 150, "PNG"));
+}
+
+#[test]
+fn resize_to_exact_size() {
+    setup();
+    ok(&["picture", "resize", &file("in.png"), &file("resize2.png"), "--width", "100", "--height", "100"]);
+    assert_eq!(info(&file("resize2.png")).width, 100);
+    assert_eq!(info(&file("resize2.png")).height, 100);
+}
+
+#[test]
+fn crop() {
+    setup();
+    ok(&["picture", "crop", &file("in.png"), &file("crop.png"), "--x", "10", "--y", "10", "--width", "50", "--height", "40"]);
+    let result = info(&file("crop.png"));
+    assert_eq!((result.width, result.height), (50, 40));
+}
+
+#[test]
+fn rotate_90_swaps_width_and_height() {
+    setup();
+    ok(&["picture", "rotate", &file("in.png"), &file("rotate.png"), "--degrees", "90"]);
+    let result = info(&file("rotate.png"));
+    assert_eq!((result.width, result.height), (300, 400));
+    // Any other angle makes room for the turned picture, with see-through corners.
+    ok(&["picture", "rotate", &file("in.png"), &file("rotate45.png"), "--degrees", "45"]);
+    let turned = info(&file("rotate45.png"));
+    assert_eq!((turned.width, turned.height), (495, 495));
+    assert_eq!(rgba(&file("rotate45.png"), Some("1x1+2+2"))[3], 0);
+}
+
+#[test]
+fn flip_horizontal_moves_blue_corner_to_the_left() {
+    setup();
+    ok(&["picture", "flip", &file("in.png"), &file("flipH.png"), "--direction", "horizontal"]);
+    assert!(pixel(&file("flipH.png"), 10, 10).contains("(0,0,255)"));
+}
+
+#[test]
+fn flip_vertical_moves_blue_corner_to_the_bottom() {
+    setup();
+    ok(&["picture", "flip", &file("in.png"), &file("flipV.png"), "--direction", "vertical"]);
+    assert!(pixel(&file("flipV.png"), 390, 290).contains("(0,0,255)"));
+}
+
+#[test]
+fn grayscale() {
+    setup();
+    ok(&["picture", "grayscale", &file("in.png"), &file("gray.png")]);
+    // In a gray picture red, green and blue are equal.
+    let c = channels(&pixel(&file("gray.png"), 10, 10));
+    assert!(c[0] == c[1] && c[1] == c[2], "not gray: {c:?}");
+}
+
+#[test]
+fn brightness_makes_it_brighter() {
+    setup();
+    ok(&["picture", "brightness", &file("in.png"), &file("bright.png"), "--amount", "40"]);
+    assert!(mean(&file("bright.png"), None) > mean(&file("in.png"), None));
+}
+
+#[test]
+fn contrast() {
+    setup();
+    ok(&["picture", "contrast", &file("in.png"), &file("contrast.png"), "--amount", "-50"]);
+    assert!(fs::metadata(file("contrast.png")).is_ok());
+    // Less contrast pulls red towards middle gray.
+    let c = channels(&pixel(&file("contrast.png"), 10, 290));
+    assert!(c[0] < 255.0 && c[1] > 0.0, "{c:?}");
+}
+
+#[test]
+fn blur() {
+    setup();
+    ok(&["picture", "blur", &file("in.png"), &file("blur.png"), "--radius", "5"]);
+    // The sharp edge between red and blue becomes a mix.
+    let edge = pixel(&file("blur.png"), 200, 50);
+    assert!(!edge.contains("(255,0,0)") && !edge.contains("(0,0,255)"), "{edge}");
+}
+
+#[test]
+fn text_changes_the_picture() {
+    setup();
+    ok(&["picture", "text", &file("in.png"), &file("text.png"), "--text", "Hello", "--x", "20", "--y", "200", "--size", "40", "--color", "yellow"]);
+    assert_ne!(mean(&file("text.png"), None), mean(&file("in.png"), None));
+}
+
+#[test]
+fn convert_to_jpg() {
+    setup();
+    ok(&["picture", "convert", &file("in.png"), &file("out.jpg"), "--quality", "80"]);
+    assert_eq!(info(&file("out.jpg")).format, "JPEG");
+}
+
+#[test]
+fn grade_noir_makes_a_red_picture_gray() {
+    setup();
+    ok(&["picture", "grade", &file("in.png"), &file("noir.png"), "--look", "noir"]);
+    let c = channels(&pixel(&file("noir.png"), 10, 290));
+    assert!((c[0] - c[1]).abs() < 3.0 && (c[1] - c[2]).abs() < 3.0, "not gray: {c:?}");
+    assert_eq!(cli(&["picture", "grade", &file("in.png"), &file("x.png"), "--look", "disco"]).code, 1);
+}
+
+#[test]
+fn effects_letterbox_bars_and_vignette_corners() {
+    setup();
+    ok(&["picture", "effects", &file("in.png"), &file("fx.png"), "--letterbox", "2.39", "--vignette", "0.8"]);
+    assert_eq!(info(&file("fx.png")), picture_info(400, 300, "PNG"));
+    // 400 wide at 2.39:1 is 167 tall, so the bars are about 66 pixels each.
+    assert_eq!(pixel(&file("fx.png"), 200, 10), "srgb(0,0,0)");
+    assert_eq!(pixel(&file("fx.png"), 200, 290), "srgb(0,0,0)");
+    assert!(mean(&file("fx.png"), None) < mean(&file("in.png"), None));
+    assert_eq!(cli(&["picture", "effects", &file("in.png"), &file("x.png")]).code, 1);
+}
+
+#[test]
+fn animate_turns_a_picture_into_a_video_with_a_camera_move() {
+    setup();
+    let result = ok_json(&["picture", "animate", &file("in.png"), &file("kb.mp4"), "--duration", "2", "--motion", "pan-right", "--width", "320", "--height", "180", "--amount", "0.5"]);
+    assert_eq!(result["frames"], 60);
+    let details = video::info(&file("kb.mp4")).unwrap();
+    assert_eq!((details.width, details.height), (320, 180));
+    // Panning moves the edge between red and blue, so the start and end frames differ.
+    frame_at(&file("kb.mp4"), 0.0, &file("kb-start.png"));
+    frame_at(&file("kb.mp4"), 1.95, &file("kb-end.png"));
+    assert!(region_diff(&file("kb-start.png"), &file("kb-end.png"), "320x180+0+0") > 0.05);
+    assert_eq!(cli(&["picture", "animate", &file("in.png"), &file("x.mp4"), "--motion", "spin"]).code, 1);
+}
+
+#[test]
+fn animate_args_merge_a_gif_palette_into_the_camera_filter() {
+    setup();
+    let options = picture::AnimateOptions { duration: Some(1.0), fps: Some(10.0), width: Some(160.0), height: Some(90.0), ..Default::default() };
+    let gif = picture::animate_args(&file("in.png"), &file("kb.gif"), &options).unwrap();
+    assert_eq!(gif.frames, 10);
+    let filter = &gif.args[3];
+    assert!(filter.starts_with("scale=640:360:") && filter.contains("zoompan=z='1+0.15*(0.5-0.5*cos(PI*on/9))'") && filter.ends_with("paletteuse"), "{filter}");
+    assert_eq!(gif.args.iter().filter(|a| *a == "-vf").count(), 1);
+    // The same arguments the TypeScript animateArgs gave.
+    let pan = picture::AnimateOptions { motion: Some("pan-right".into()), amount: Some(0.5), width: Some(320.0), height: Some(180.0), duration: Some(2.0), ..Default::default() };
+    let input = file("in.png");
+    let expected = [
+        "-i", &input, "-vf",
+        "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1,zoompan=z='1.5':x='(iw-iw/zoom)*(0.5-0.5*cos(PI*on/59))':y='(ih-ih/zoom)/2':d=60:s=320x180:fps=30,format=yuv420p",
+        "-frames:v", "60", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-crf", "18", "-movflags", "+faststart", "x.mp4",
+    ];
+    assert_eq!(picture::animate_args(&input, "x.mp4", &pan).unwrap().args, expected);
+}
+
+#[test]
+fn generate_makes_a_picture_from_a_description() {
+    if !has_pack("image") {
+        return skip("image pack not installed");
+    }
+    setup();
+    let result = ok_json(&["picture", "generate", &file("made.jpg"), "--prompt", "a red apple on a white table", "--width", "512", "--height", "384", "--steps", "4", "--seed", "1"]);
+    assert_eq!(result["seed"], 1);
+    assert_eq!(info(&file("made.jpg")), picture_info(512, 384, "JPEG"));
+    assert_eq!(cli(&["picture", "generate", &file("x.png")]).code, 1); // no --prompt
+}
+
+#[test]
+fn upscale_makes_a_picture_bigger() {
+    if !has_asset("upscaler") {
+        return skip("upscaler asset not installed");
+    }
+    setup();
+    ok(&["picture", "resize", &file("in.png"), &file("small.png"), "--width", "100"]);
+    let result = ok_json(&["picture", "upscale", &file("small.png"), &file("big.png"), "--scale", "3"]);
+    assert_eq!((result["width"].as_f64(), result["height"].as_f64()), (Some(300.0), Some(225.0)));
+    assert_eq!(info(&file("big.png")), picture_info(300, 225, "PNG"));
+    assert_eq!(cli(&["picture", "upscale", &file("small.png"), &file("x.png"), "--scale", "5"]).code, 1);
+}
+
+#[test]
+fn cutout_removes_the_background() {
+    if !has_model("cutout") {
+        return skip("cutout model not installed");
+    }
+    setup();
+    ok(&["picture", "cutout", &subject(), &file("cut.png")]);
+    // The ball stays, the white around it becomes see-through.
+    let middle = pixel(&file("cut.png"), 160, 120);
+    assert!(regex::Regex::new(r"^srgba?\(25\d,").unwrap().is_match(&middle), "{middle}");
+    assert_eq!(rgba(&file("cut.png"), Some("1x1+5+5"))[3], 0);
+    ok(&["picture", "cutout", &subject(), &file("mask.png"), "--mask"]);
+    let covered = mean(&file("mask.png"), None);
+    assert!(covered > 0.1 && covered < 0.5, "{covered}");
+    // A see-through result needs a format that keeps it.
+    assert_eq!(cli(&["picture", "cutout", &subject(), &file("x.jpg")]).code, 1);
+}
+
+#[test]
+fn depth_makes_a_near_white_far_black_map() {
+    if !has_model("depth") {
+        return skip("depth model not installed");
+    }
+    setup();
+    let result = ok_json(&["picture", "depth", &subject(), &file("depth.png")]);
+    assert_eq!((result["width"].as_u64(), result["height"].as_u64()), (Some(320), Some(240)));
+    assert_eq!(info(&file("depth.png")), picture_info(320, 240, "PNG"));
+}
+
+#[test]
+fn parallax_moves_near_parts_more_than_far_parts() {
+    if !has_raylib() {
+        return skip("raylib not found");
+    }
+    setup();
+    // A hand-made depth map: the top half is near (white), the bottom half far (black).
+    paint(&file("halves-depth.png"), 400, 300, |_, y| if y < 150 { WHITE } else { BLACK });
+    paint(&file("checks.png"), 400, 300, |x, y| if (x / 32 + y / 32) % 2 == 1 { WHITE } else { [128, 128, 128, 255] });
+    let result = ok_json(&[
+        "picture", "parallax", &file("checks.png"), &file("parallax.mp4"), "--depth", &file("halves-depth.png"),
+        "--motion", "pan-right", "--duration", "1", "--width", "320", "--height", "240",
+    ]);
+    assert_eq!(result["frames"], 30);
+    frame_at(&file("parallax.mp4"), 0.0, &file("px-start.png"));
+    frame_at(&file("parallax.mp4"), 0.95, &file("px-end.png"));
+    let near_move = region_diff(&file("px-start.png"), &file("px-end.png"), "320x80+0+20");
+    let far_move = region_diff(&file("px-start.png"), &file("px-end.png"), "320x80+0+140");
+    assert!(near_move > far_move, "near {near_move} should move more than far {far_move}");
+    assert_eq!(cli(&["picture", "parallax", &file("checks.png"), &file("x.mp4"), "--motion", "spin"]).code, 1);
+}
+
+#[test]
+fn fit_crops_to_a_shape_without_stretching() {
+    setup();
+    ok(&["picture", "fit", &file("in.png"), &file("fit.png"), "--aspect", "9:16", "--focus", "right"]);
+    assert_eq!(info(&file("fit.png")), picture_info(169, 300, "PNG"));
+    // Keeping the right side keeps the blue corner.
+    assert_eq!(pixel(&file("fit.png"), 160, 10), "srgb(0,0,255)");
+    ok(&["picture", "fit", &file("in.png"), &file("fit-square.jpg"), "--aspect", "1:1", "--width", "100"]);
+    assert_eq!(info(&file("fit-square.jpg")), picture_info(100, 100, "JPEG"));
+    assert_eq!(cli(&["picture", "fit", &file("in.png"), &file("x.png")]).code, 1); // no shape
+}
+
+#[test]
+fn fit_smart_keeps_what_stands_out() {
+    setup();
+    // A detailed checkered patch on the right of a plain gray picture.
+    paint(&file("busy-right.png"), 400, 200, |x, y| if x >= 300 && (x / 4 + y / 4) % 2 == 1 { WHITE } else if x >= 300 { BLACK } else { [128, 128, 128, 255] });
+    let result = ok_json(&["picture", "fit", &file("busy-right.png"), &file("smart.png"), "--aspect", "1:1"]);
+    assert_eq!(result["focus"], "smart");
+    assert_eq!(info(&file("smart.png")), picture_info(200, 200, "PNG"));
+    let c = channels(&pixel(&file("smart.png"), 190, 100));
+    assert!(c[0] != 128.0, "the crop missed the detail: {c:?}");
+}
+
+#[test]
+fn text_with_stroke_box_and_wrapping() {
+    setup();
+    let result = ok_json(&[
+        "picture", "text", &file("in.png"), &file("styled.png"), "--text", "one two three four", "--max-width", "120",
+        "--box", "#000000", "--x", "200", "--y", "20", "--align", "center", "--stroke", "white",
+    ]);
+    assert!(result["height"].as_f64().unwrap() > 60.0, "wrapped onto lines: {}", result["height"]);
+    assert_eq!(pixel(&file("styled.png"), 200, 22), "srgb(0,0,0)"); // inside the box
+}
+
+#[test]
+fn compose_draws_a_design_from_layers() {
+    setup();
+    let design = json!({
+        "width": 300, "height": 200, "background": "#FFFFFF",
+        "layers": [
+            { "image": "in.png", "x": 0, "y": 0, "width": 150, "height": 100 },
+            { "color": "primary", "x": 200, "y": 150, "width": 50, "height": 30 },
+            { "text": "Hi", "x": 150, "y": 120, "size": 30, "color": "#000000", "align": "center" },
+        ],
+    });
+    fs::write(file("design.json"), design.to_string()).unwrap();
+    let result = ok_json(&["picture", "compose", &file("design.json"), &file("design.png")]);
+    assert_eq!((result["width"].as_u64(), result["height"].as_u64(), result["layers"].as_u64()), (Some(300), Some(200), Some(3)));
+    assert_eq!(pixel(&file("design.png"), 10, 90), "srgb(255,0,0)"); // the picture
+    assert_eq!(pixel(&file("design.png"), 250, 10), "srgb(255,255,255)"); // background
+    assert_eq!(pixel(&file("design.png"), 225, 165), "srgb(124,92,255)"); // brand primary color
+    fs::write(file("bad-design.json"), json!({ "layers": [{ "x": 1 }] }).to_string()).unwrap();
+    assert!(cli(&["picture", "compose", &file("bad-design.json"), &file("x.png")]).stderr.contains("needs an image, a text or a color"));
+}
+
+#[test]
+fn compose_outline_and_glow_follow_a_cutouts_shape_not_its_box() {
+    setup();
+    // A red circle (radius 30) on a see-through 100x100 picture.
+    paint(&file("dot.png"), 100, 100, |x, y| if in_circle(x, y, 50.0, 50.0, 30.0) { RED } else { CLEAR });
+    let design = json!({
+        "width": 400, "height": 200, "background": "#000000",
+        "layers": [
+            { "image": "dot.png", "x": 50, "y": 50, "outline": 6, "outlineColor": "#FFFFFF" },
+            { "image": "dot.png", "x": 250, "y": 50, "glow": 20, "glowColor": "#0000FF" },
+        ],
+    });
+    fs::write(file("sticker.json"), design.to_string()).unwrap();
+    ok(&["picture", "compose", &file("sticker.json"), &file("sticker.png")]);
+    assert_eq!(pixel(&file("sticker.png"), 100, 100), "srgb(255,0,0)"); // the circle itself
+    assert_eq!(pixel(&file("sticker.png"), 133, 100), "srgb(255,255,255)"); // outline just outside the circle
+    assert_eq!(pixel(&file("sticker.png"), 56, 56), "srgb(0,0,0)"); // the box corner stays empty
+    let c = channels(&pixel(&file("sticker.png"), 336, 100));
+    assert!(c[2] > 20.0 && c[0] < 20.0, "no blue glow beside the circle: {c:?}");
+}
+
+#[test]
+fn compose_blends_rotates_and_rejects_bad_layers() {
+    setup();
+    let design = json!({
+        "width": 200, "height": 100, "background": "#808080",
+        "layers": [
+            { "color": "#FF0000", "x": 0, "y": 0, "width": 100, "height": 100, "blend": "multiply" },
+            { "color": "#FFFFFF", "x": 100, "y": 0, "width": 100, "height": 100, "opacity": 0.5 },
+            { "color": "#0000FF", "x": 40, "y": 40, "width": 20, "height": 20, "rotate": 45 },
+        ],
+    });
+    fs::write(file("blends.json"), design.to_string()).unwrap();
+    ok(&["picture", "compose", &file("blends.json"), &file("blends.png")]);
+    let multiplied = channels(&pixel(&file("blends.png"), 10, 10));
+    assert!((multiplied[0] - 128.0).abs() <= 2.0 && multiplied[1] == 0.0, "{multiplied:?}");
+    let half = channels(&pixel(&file("blends.png"), 150, 50));
+    assert!((half[0] - 192.0).abs() <= 2.0, "{half:?}");
+    assert_eq!(pixel(&file("blends.png"), 50, 50), "srgb(0,0,255)"); // the turned square's middle
+    fs::write(file("bad-blend.json"), json!({ "layers": [{ "color": "red", "blend": "glitter" }] }).to_string()).unwrap();
+    assert!(cli(&["picture", "compose", &file("bad-blend.json"), &file("x.png")]).stderr.contains("Unknown blend"));
+    fs::write(file("no-layers.json"), json!({ "width": 10 }).to_string()).unwrap();
+    assert!(cli(&["picture", "compose", &file("no-layers.json"), &file("x.png")]).stderr.contains("needs \"layers\""));
+}
+
+#[test]
+fn batch_converts_a_folder_of_pictures() {
+    setup();
+    fs::create_dir_all(file("batch-in")).unwrap();
+    paint(&file("batch-in/a.png"), 400, 200, |_, _| RED);
+    paint(&file("batch-in/b.png"), 200, 400, |_, _| BLUE);
+    let result = ok_json(&["picture", "batch", &file("batch-in"), &file("batch-out"), "--width", "100", "--format", "webp"]);
+    assert_eq!(result["count"], 2);
+    assert_eq!(info(&file("batch-out/a.webp")), picture_info(100, 50, "WEBP"));
+    assert_eq!(info(&file("batch-out/b.webp")), picture_info(100, 200, "WEBP"));
+    // With a shape every picture is fitted to it.
+    ok(&["picture", "batch", &file("batch-in"), &file("batch-square"), "--aspect", "1:1", "--width", "64"]);
+    assert_eq!(info(&file("batch-square/b.png")), picture_info(64, 64, "PNG"));
+}
+
+#[test]
+fn errors_missing_file_missing_flag_unknown_command() {
+    setup();
+    assert_eq!(cli(&["picture", "resize", &file("nope.png"), &file("x.png"), "--width", "10"]).code, 1);
+    assert_eq!(cli(&["picture", "crop", &file("in.png"), &file("x.png"), "--x", "1"]).code, 1);
+    assert_eq!(cli(&["picture", "dance"]).code, 1);
+    assert_eq!(cli(&["picture", "help"]).code, 0);
+}
