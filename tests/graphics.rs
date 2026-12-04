@@ -377,3 +377,229 @@ fn typography_settings_change_drawing_and_measuring() {
     let ink_after = mean(&out, Some("40x40+110+5"));
     assert!(ink_between < 0.01 && ink_after > 0.02, "word spacing not drawn: between {ink_between}, after {ink_after}");
 }
+
+// ---------- v3: speed, text layout, layout options, captions, timeouts ----------
+
+// The box (left, top, right, bottom) around the bright pixels of a picture (text on a dark background, or on
+// a see-through one), or None when there are none.
+fn ink_box(path: &str, width: u32) -> Option<(u32, u32, u32, u32)> {
+    let pixels = rgba(path, None);
+    let mut found: Option<(u32, u32, u32, u32)> = None;
+    for (i, p) in pixels.chunks(4).enumerate() {
+        if p[3] > 128 && p.iter().take(3).any(|c| *c > 100) {
+            let (x, y) = (i as u32 % width, i as u32 / width);
+            found = Some(found.map_or((x, y, x, y), |(l, t, r, b)| (l.min(x), t.min(y), r.max(x), b.max(y))));
+        }
+    }
+    found
+}
+
+#[test]
+fn shadows_are_fast_and_still_land_where_they_should() {
+    // Twelve shadowed shapes and a shadowed title on a full HD frame: each used to blur the whole frame.
+    fs::write(
+        file("shadows.mjs"),
+        r##"export default function draw(ctx, t, info) {
+  ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, info.width, info.height);
+  ctx.shadowColor = "rgba(0,0,0,1)"; ctx.shadowBlur = 20; ctx.shadowOffsetX = 40; ctx.shadowOffsetY = 40;
+  ctx.fillStyle = "#ff0000";
+  for (let i = 0; i < 12; i++) ctx.fillRect(100 + i * 140, 600, 80, 200);
+  ctx.font = "bold 96px Inter"; ctx.fillText("Shadowed title", 100, 200);
+  // A shadow with a filter goes through a layer: it must still reach outside the shape.
+  ctx.filter = "blur(1px)"; ctx.fillStyle = "#0000ff"; ctx.fillRect(100, 300, 100, 100);
+}"##,
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let result = ok_json(&["graphics", "canvas", &file("shadows.mjs"), &file("shadows.mp4"), "--duration", "1", "--fps", "10"]);
+    assert_eq!(result["frames"], 10);
+    assert!(started.elapsed().as_secs_f64() < 20.0, "10 shadowed full HD frames took {:?}", started.elapsed());
+    ok(&["graphics", "canvas", &file("shadows.mjs"), &file("shadows.png")]);
+    let out = file("shadows.png");
+    assert_eq!(pixel(&out, 140, 700), "srgb(255,0,0)"); // the shape
+    assert!(mean(&out, Some("10x10+195+815")) < 0.2, "no shadow 40 px down and right of the bar"); // its shadow
+    assert!(mean(&out, Some("10x10+215+425")) < 0.3, "no shadow outside the filtered (layered) shape");
+    assert!(mean(&out, Some("10x10+600+500")) > 0.95, "shadow where there should be none");
+}
+
+#[test]
+fn titles_fit_the_frame_wrap_cjk_and_long_words_and_read_right_to_left() {
+    // A long title, a long Japanese title and one word longer than a phone frame all stay inside the frame.
+    let cases: [(&str, &[&str], u32); 3] = [
+        (
+            "fit-long.png",
+            &[
+                "--text",
+                "The Quick Brown Fox Jumps Over The Lazy Dog While The Cat Watches From The Windowsill Quietly Tonight",
+                "--subtitle",
+                "A subtitle that is long enough to need two lines when it is set in the frame",
+            ],
+            1920,
+        ),
+        ("fit-cjk.png", &["--text", "新しいビデオへようこそ、今日は編集について話します"], 1920),
+        ("fit-word.png", &["--text", "Supercalifragilisticexpialidocious", "--width", "1080", "--height", "1920"], 1080),
+    ];
+    for (name, args, width) in cases {
+        ok(&[&["graphics", "title", &file(name)], args].concat());
+        let (left, top, right, bottom) = ink_box(&file(name), width).expect("no text drawn");
+        let height = if width == 1080 { 1920 } else { 1080 };
+        assert!(left > 20 && right < width - 20 && top > 20 && bottom < height - 20, "{name}: text at {left},{top}..{right},{bottom}");
+    }
+    // The Japanese title breaks into lines (it used to be one line wider than the frame).
+    let (_, top, _, bottom) = ink_box(&file("fit-cjk.png"), 1920).unwrap();
+    assert!(bottom - top > 250, "the Japanese title is one line");
+    // The still of a long title shows every word: the same as the title without animation.
+    let long = "The Quick Brown Fox Jumps Over The Lazy Dog While The Cat Watches";
+    ok(&["graphics", "title", &file("still-none.png"), "--text", long, "--animation", "none"]);
+    ok(&["graphics", "title", &file("still-rise.png"), "--text", long]);
+    assert!(region_diff(&file("still-none.png"), &file("still-rise.png"), "1920x1080+0+0") < 0.01, "the still misses words");
+    // Arabic reads right to left: the first word comes in first, on the right.
+    assert!(joedit::areas::graphics::right_to_left("مرحبا بكم") && !joedit::areas::graphics::right_to_left("Hello مرحبا"));
+    ok(&["graphics", "title", &file("rtl.mp4"), "--text", "مرحبا بكم في العرض الجديد", "--width", "640", "--height", "360", "--duration", "3"]);
+    frame_at(&file("rtl.mp4"), 0.3, &file("rtl-early.png"));
+    let (left, _, right, _) = ink_box(&file("rtl-early.png"), 640).expect("no word in yet");
+    assert!(left > 320 && right > 560, "the first Arabic words are not on the right: {left}..{right}");
+}
+
+#[test]
+fn templates_scale_for_phones_and_take_layout_options() {
+    // On a phone frame the title is as big as on a 1920x1080 frame (it used to be half the size).
+    ok(&["graphics", "title", &file("wide.png"), "--text", "Summer"]);
+    ok(&["graphics", "title", &file("phone.png"), "--text", "Summer", "--width", "1080", "--height", "1920"]);
+    let height = |name: &str, width: u32| ink_box(&file(name), width).map(|(_, t, _, b)| b - t).unwrap();
+    let (wide, phone) = (height("wide.png", 1920), height("phone.png", 1080));
+    assert!(phone as f64 > wide as f64 * 0.9, "phone title {phone} px tall, wide {wide} px");
+    // Align and position move it; size sets it.
+    ok(&["graphics", "title", &file("left.png"), "--text", "Left aligned", "--align", "left", "--position", "top", "--size", "100"]);
+    ok(&["graphics", "title", &file("left2.png"), "--text", "Left aligned", "--align", "left", "--position", "top", "--size", "200"]);
+    let (left, top, right, _) = ink_box(&file("left.png"), 1920).unwrap();
+    let (_, _, right2, _) = ink_box(&file("left2.png"), 1920).unwrap();
+    assert!(left < 300 && top < 300, "left/top title at {left},{top}");
+    assert!(f64::from(right2 - left) > f64::from(right - left) * 1.7, "--size 200 is not twice --size 100: {} and {}", right2 - left, right - left);
+    let wrong = cli(&["graphics", "title", &file("x.png"), "--text", "x", "--animation", "spin"]);
+    assert!(wrong.code == 1 && wrong.stderr.contains("rise, fade, pop, slide, type, none"), "{}", wrong.stderr);
+    // A size that does not fit is made smaller, and says so.
+    let big = ok_json(&["graphics", "title", &file("big.png"), "--text", "Far too big", "--size", "900"]);
+    assert!(big["warnings"][0].as_str().unwrap().contains("made smaller"), "{big}");
+    // Every animation renders.
+    for animation in ["rise", "fade", "pop", "slide", "type", "none"] {
+        ok(&["graphics", "title", &file("anim.mp4"), "--text", "Two words", "--animation", animation, "--width", "320", "--height", "180", "--duration", "1"]);
+    }
+    // A lower third with a long name wraps inside the frame; a right-to-left name sits on the right.
+    ok(&[
+        "graphics",
+        "lower-third",
+        &file("lt-long.png"),
+        "--text",
+        "Maximilian Alexander von Habsburg-Lothringen the Third of Austria",
+        "--subtitle",
+        "Director of International Partnerships and Strategic Initiatives",
+    ]);
+    let (_, _, right, _) = ink_box(&file("lt-long.png"), 1920).unwrap();
+    assert!(right < 1900, "the lower third runs off the frame ({right})");
+    ok(&["graphics", "lower-third", &file("lt-rtl.png"), "--text", "داود الأحمد", "--subtitle", "مهندس"]);
+    let (left, _, _, _) = ink_box(&file("lt-rtl.png"), 1920).unwrap();
+    assert!(left > 960, "the Arabic lower third is not on the right ({left})");
+    // An unknown brand font is named in a warning.
+    fs::write(file("brand-font.json"), r#"{"fonts": {"heading": "Comic Sansz"}}"#).unwrap();
+    let warned = ok_json(&["graphics", "title", &file("x.png"), "--text", "x", "--brand", &file("brand-font.json")]);
+    assert!(warned["warnings"][0].as_str().unwrap().contains("Comic Sansz"), "{warned}");
+}
+
+#[test]
+fn counters_land_on_the_exact_final_value() {
+    for (args, shows) in [
+        (vec!["--to", "99.95", "--suffix", "%"], "99.95%"),
+        (vec!["--to", "1.25", "--prefix", "$"], "$1.25"),
+        (vec!["--to", "0.005", "--suffix", " s"], "0.005 s"),
+        (vec!["--to", "1234567"], "1,234,567"),
+        (vec!["--to", "2", "--decimals", "1"], "2.0"),
+    ] {
+        let result = ok_json(&[&["graphics", "counter", &file("count.png")], &args[..]].concat());
+        assert_eq!(result["shows"], shows, "{args:?}");
+    }
+}
+
+#[test]
+fn see_through_jpgs_are_refused_and_pictures_keep_their_exact_size() {
+    let run = cli(&["graphics", "title", &file("t.jpg"), "--text", "x", "--transparent"]);
+    assert!(run.code == 1 && run.stderr.contains("cannot be see-through"), "{}", run.stderr);
+    let run = cli(&["graphics", "lower-third", &file("lt.jpg"), "--text", "x"]);
+    assert!(run.code == 1 && run.stderr.contains(".jpg cannot be"), "{}", run.stderr);
+    let made = ok_json(&["graphics", "title", &file("odd.png"), "--text", "Odd", "--width", "641", "--height", "361"]);
+    assert_eq!((made["made"]["width"].clone(), made["made"]["height"].clone()), (641.into(), 361.into()));
+}
+
+#[test]
+fn a_drawing_that_never_finishes_is_stopped_with_its_line() {
+    fs::write(file("loop.mjs"), "export default function draw(ctx, t) {\n  if (t > 0.05) {\n    while (true) {}\n  }\n}\n").unwrap();
+    let started = std::time::Instant::now();
+    let run = cli(&["graphics", "canvas", &file("loop.mjs"), &file("loop.mp4"), "--duration", "1", "--fps", "10", "--timeout", "1"]);
+    assert!(run.code == 1 && run.stderr.contains("did not finish within 1 s") && run.stderr.contains("loop.mjs line"), "{}", run.stderr);
+    assert!(started.elapsed().as_secs_f64() < 15.0, "took {:?}", started.elapsed());
+}
+
+#[test]
+fn canvas_audio_takes_short_sounds_without_a_beat() {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=1", &file("beep.wav")]);
+    fs::write(
+        file("beep.mjs"),
+        r##"export default function draw(ctx, t, info) {
+  if (info.audio.bpm !== null || info.audio.beats.length !== 0 || info.audio.levels.length === 0) throw new Error(JSON.stringify(info.audio).slice(0, 80));
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, 10, 10);
+}"##,
+    )
+    .unwrap();
+    ok(&["graphics", "canvas", &file("beep.mjs"), &file("beep.mp4"), "--duration", "1", "--fps", "10", "--width", "64", "--height", "64", "--audio", &file("beep.wav")]);
+    assert!(video_info(&file("beep.mp4")).3, "the sound is not in the video");
+}
+
+// A transcript: words 0.3 s apart, the last one claiming a long silence.
+fn caption_words() -> String {
+    let text = "so today we are going to talk about how to make a video look great. with simple tools and a little patience";
+    let mut words: Vec<serde_json::Value> =
+        text.split(' ').enumerate().map(|(i, w)| serde_json::json!({"word": w, "start": 0.3 + i as f64 * 0.3, "end": 0.55 + i as f64 * 0.3})).collect();
+    let last = words.len() - 1;
+    words[last]["end"] = serde_json::json!(30.0);
+    let path = file("caption-words.json");
+    fs::write(&path, serde_json::json!({ "words": words }).to_string()).unwrap();
+    path
+}
+
+#[test]
+fn captions_have_layout_options_style_aware_groups_and_never_linger() {
+    let words = caption_words();
+    // Subtitles (minimal) hold a whole phrase; the word-by-word styles hold a few words, fewer on a phone.
+    let groups = |extra: &[&str]| ok_json(&[&["graphics", "captions", &words, &file("cap.png"), "--time", "1"], extra].concat())["groups"].as_u64().unwrap();
+    let (minimal, pop, phone) = (groups(&["--style", "minimal"]), groups(&["--style", "pop"]), groups(&["--style", "pop", "--width", "1080", "--height", "1920"]));
+    assert!(minimal < pop && pop <= phone, "groups: minimal {minimal}, pop {pop}, phone {phone}");
+    // Layout options: a top caption in a box.
+    ok(&["graphics", "captions", &words, &file("cap-top.png"), "--time", "1", "--position", "top", "--box", "rgba(0,0,255,1)", "--size", "60", "--highlight", "#00ff00"]);
+    let (_, top, _, bottom) = ink_box(&file("cap-top.png"), 1920).unwrap();
+    assert!(top < 300 && bottom < 400, "top caption at {top}..{bottom}");
+    assert!(rgba(&file("cap-top.png"), None).chunks(4).any(|p| p == [0, 0, 255, 255]), "no box");
+    // The last word does not stay on screen through the 30 s it claims.
+    ok(&["graphics", "captions", &words, &file("cap-late.png"), "--time", "15"]);
+    assert!(ink_box(&file("cap-late.png"), 1920).is_none(), "a caption is still up 8 s after the last word");
+    // A video overlay with an entrance animation.
+    let made = ok_json(&["graphics", "captions", &words, &file("cap.mov"), "--animation", "pop", "--width", "640", "--height", "360", "--duration", "4"]);
+    assert!(made["groups"].as_u64().unwrap() > 1);
+    let wrong = cli(&["graphics", "captions", &words, &file("cap.png"), "--animation", "spin"]);
+    assert!(wrong.code == 1 && wrong.stderr.contains("none, fade, pop"), "{}", wrong.stderr);
+}
+
+#[test]
+fn a_page_that_never_finishes_is_stopped_and_page_errors_are_reported() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    fs::write(file("hang.html"), "<!doctype html><body><script>window.joedit.render = (t) => { if (t > 0.5) while (true) {} };</script></body>").unwrap();
+    let started = std::time::Instant::now();
+    let run = cli(&["graphics", "still", &file("hang.html"), &file("hang.png"), "--time", "1", "--width", "64", "--height", "64", "--timeout", "2"]);
+    assert!(run.code == 1 && run.stderr.contains("did not answer within 2 s"), "{}", run.stderr);
+    assert!(started.elapsed().as_secs_f64() < 60.0, "took {:?}", started.elapsed());
+    fs::write(file("bad.html"), "<!doctype html><body><script>console.error('oops here'); nope();</script></body>").unwrap();
+    let result = ok_json(&["graphics", "still", &file("bad.html"), &file("bad.png"), "--time", "0", "--width", "64", "--height", "64"]);
+    let warnings = result["warnings"].to_string();
+    assert!(warnings.contains("oops here") && warnings.contains("nope"), "{result}");
+}
