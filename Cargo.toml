@@ -28,3 +28,8 @@ sysinfo = "0.39.6"
 [dev-dependencies]
 image = "0.25.10"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+# Colour profiles and drawing, to make test pictures (the same versions as lib/Cargo.toml).
+moxcms = "0.8.1"
+skia-safe = { version = "0.158.0", features = ["textlayout"] }
+# Test release and asset zips (the same version as lib/Cargo.toml).
+zip = { version = "2", default-features = false, features = ["deflate"] }

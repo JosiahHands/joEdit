@@ -272,11 +272,37 @@ pub fn check(file: &str, moments: Option<PictureMoments>) -> Result<Report> {
     let mut notes = Vec::new();
     let span = |start: f64, end: f64| Some(format!("{}-{}", format_time(start), format_time(end)));
 
+    // The picture and the sound are read at the same time (each is a full pass over the file).
+    let (moments, sound) = std::thread::scope(|scope| {
+        let picture = scope.spawn(|| match moments {
+            Some(moments) => Ok(moments),
+            None if has_video => picture_moments(file),
+            None => Ok(PictureMoments::default()),
+        });
+        let sound = has_audio.then(|| -> Result<_> {
+            let level = listen::loudness(file)?;
+            // Long silences, unless the whole sound is silent (already reported by loudness).
+            let gaps = if level.lufs > -60.0 { listen::silences(file, -50.0, 2.0)?.silences } else { Vec::new() };
+            Ok((level, gaps))
+        });
+        (picture.join().unwrap_or_else(|_| Err(anyhow!("the picture check crashed"))), sound)
+    });
+
+    // Picture and sound that end far apart: usually a cut that kept more of one than the other, so they drift.
+    let lengths = |kind: &str| data.streams.iter().find(|s| s.codec_type == kind && s.disposition.attached_pic != 1).and_then(|s| s.duration);
+    if let (Some(picture), Some(sound)) = (lengths("video"), lengths("audio"))
+        && (picture - sound).abs() > 0.3
+    {
+        let shorter = picture.min(sound);
+        problems.push(Problem {
+            problem: format!("the picture ({}s) and the sound ({}s) end {}s apart", round(picture), round(sound), round((picture - sound).abs())),
+            at: span(shorter, picture.max(sound)),
+            fix: format!("cut both to the shorter one: {CLI} video trim {} fixed.mp4 --start 0 --end {}", json_text(&file), round(shorter)),
+        });
+    }
+
     if has_video {
-        let PictureMoments { black, frozen } = match moments {
-            Some(moments) => moments,
-            None => picture_moments(file)?,
-        };
+        let PictureMoments { black, frozen } = moments?;
         for [start, end] in black {
             problems.push(Problem { problem: "black picture".into(), at: span(start, end), fix: cut_fix(file, start, end, duration) });
         }
@@ -285,8 +311,8 @@ pub fn check(file: &str, moments: Option<PictureMoments>) -> Result<Report> {
         }
     }
 
-    if has_audio {
-        let level = listen::loudness(file)?;
+    if let Some(sound) = sound {
+        let (level, gaps) = sound?;
         for issue in &level.issues {
             // For a video, the fixed sound also has to be put back into the video.
             let put_back = format!(", then: {CLI} video add-audio {} fixed.mp4 --audio fixed-sound.wav", json_text(&file));
@@ -294,16 +320,13 @@ pub fn check(file: &str, moments: Option<PictureMoments>) -> Result<Report> {
             problems.push(Problem { problem: issue.problem.clone(), at: None, fix });
         }
         notes.push(format!("loudness {} LUFS, peak {} dB", level.lufs, level.peak));
-        // Long silences, unless the whole sound is silent (already reported above).
-        if level.lufs > -60.0 {
-            for gap in listen::silences(file, -50.0, 2.0)?.silences {
-                let fix = if has_video {
-                    cut_fix(file, gap.start, gap.end, duration)
-                } else {
-                    format!("{CLI} sound trim to remove {}s-{}s", round(gap.start), round(gap.end))
-                };
-                problems.push(Problem { problem: format!("{}s of silence", gap.duration), at: span(gap.start, gap.end), fix });
-            }
+        for gap in gaps {
+            let fix = if has_video {
+                cut_fix(file, gap.start, gap.end, duration)
+            } else {
+                format!("{CLI} sound trim to remove {}s-{}s", round(gap.start), round(gap.end))
+            };
+            problems.push(Problem { problem: format!("{}s of silence", gap.duration), at: span(gap.start, gap.end), fix });
         }
     } else if has_video {
         notes.push(format!("no sound track (add one with: {CLI} video add-audio)"));

@@ -49,15 +49,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
-        run: cargo build --release --manifest-path lib/Cargo.toml
+        # The dist profile (lib/Cargo.toml): link-time optimized and stripped, for a smaller program.
+        run: cargo build --profile dist --manifest-path lib/Cargo.toml
       - name: Pack the joEdit folder
         shell: bash
         run: |
           mkdir -p dist/joEdit
-          cp lib/target/release/joedit* dist/joEdit/ 2>/dev/null || true
+          cp lib/target/dist/joedit* dist/joEdit/ 2>/dev/null || true
           rm -f dist/joEdit/*.d dist/joEdit/*.pdb
           # Libraries the program loads from its own folder (ONNX Runtime's DirectML.dll on Windows).
-          cp lib/target/release/*.dll lib/target/release/*.so lib/target/release/*.dylib dist/joEdit/ 2>/dev/null || true
+          cp lib/target/dist/*.dll lib/target/dist/*.so lib/target/dist/*.dylib dist/joEdit/ 2>/dev/null || true
           cp -r lib/AGENTS.md lib/LICENSE lib/packs dist/joEdit/
           mkdir -p dist/joEdit/libs
           cp -r lib/libs/fonts lib/libs/raylib lib/libs/ffmpeg lib/libs/gl-transitions lib/libs/three dist/joEdit/libs/

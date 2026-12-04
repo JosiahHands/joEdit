@@ -1338,7 +1338,9 @@ dependencies = [
  "hex",
  "image",
  "indexmap",
+ "libc",
  "libloading 0.9.1",
+ "moxcms",
  "ndarray",
  "ort",
  "regex",
@@ -1357,6 +1359,7 @@ dependencies = [
  "ureq",
  "web-audio-api",
  "webp",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

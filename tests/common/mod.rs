@@ -263,3 +263,101 @@ static FIXTURES: LazyLock<()> = LazyLock::new(|| {
 pub fn setup() {
     LazyLock::force(&FIXTURES);
 }
+
+// ---------- A joEdit home of its own (JOEDIT_HOME), for tests that change installs, packs or jobs ----------
+
+/// A fresh joEdit folder: joEdit's own packs/joedit_pack.py and nothing installed. The real lib/ is never touched.
+pub fn fake_home(name: &str) -> PathBuf {
+    let home = DIR.join(name);
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("packs")).expect("fake home");
+    std::fs::copy(lib().join("packs").join("joedit_pack.py"), home.join("packs").join("joedit_pack.py")).expect("joedit_pack.py");
+    home
+}
+
+/// Run joEdit with another home folder, in a working folder (cwd), with extra environment variables.
+pub fn cli_in(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
+    let output = Command::new(env!("CARGO_BIN_EXE_joedit")).args(args).current_dir(cwd).env("JOEDIT_HOME", home).envs(env.iter().copied()).output().expect("run joedit");
+    Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
+}
+
+/// A stand-in "image" pack in a fake home: a real Python environment made by uv (no libraries) and a run.py that
+/// writes a 1x1 PNG with joedit_pack's worker plumbing, reporting progress `--steps` times, 0.1 s apart.
+/// It also notes where it ran (seen-from.txt, written to a relative path) and the file it was asked to make
+/// (asked-for.txt, in the home). None when uv cannot make an environment here.
+pub fn fake_image_pack(home: &Path) -> Option<()> {
+    let recipe = home.join("packs").join("image");
+    std::fs::create_dir_all(&recipe).ok()?;
+    let toml = "[project]\nname = \"fake-image\"\nversion = \"0.1.0\"\ndescription = \"A stand-in image pack for tests.\"\nrequires-python = \">=3.8\"\ndependencies = []\n";
+    std::fs::write(recipe.join("pyproject.toml"), toml).ok()?;
+    std::fs::write(recipe.join("run.py"), FAKE_IMAGE_RUN).ok()?;
+    let environment = home.join(".packs").join("image");
+    let made = Command::new("uv").args(["venv", "--quiet"]).arg(&environment).output().ok()?;
+    if !made.status.success() {
+        return None;
+    }
+    std::fs::write(environment.join("models-ready"), "test").ok()?;
+    Some(())
+}
+
+const FAKE_IMAGE_RUN: &str = r#"import argparse, os, struct, sys, time, zlib
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import joedit_pack
+
+parser = argparse.ArgumentParser()
+parser.add_argument("output")
+parser.add_argument("--prompt", required=True)
+parser.add_argument("--width", type=int, default=1)
+parser.add_argument("--height", type=int, default=1)
+parser.add_argument("--steps", type=int, default=1)
+parser.add_argument("--seed", type=int, default=-1)
+
+
+def png():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00\xff")) + chunk(b"IEND", b"")
+
+
+def make(models, args, progress):
+    with open(os.path.join(joedit_pack.LIB, "asked-for.txt"), "w") as file:
+        file.write(os.path.abspath(args.output))
+    with open("seen-from.txt", "w") as file:  # relative: lands in the folder of whoever asked
+        file.write(os.getcwd())
+    for step in range(args.steps):
+        progress(step + 1, args.steps)
+        time.sleep(0.1)
+    with open(args.output, "wb") as file:
+        file.write(png())
+    return {"seed": 1, "width": 1, "height": 1}
+
+
+joedit_pack.main("image", parser, lambda: {}, lambda: {}, make)
+"#;
+
+/// Programs running now whose command line contains this text (their process ids).
+pub fn processes_with(text: &str) -> Vec<u32> {
+    let mut system = sysinfo::System::new();
+    let what = sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
+    system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, what);
+    system
+        .processes()
+        .iter()
+        .filter(|(_, p)| !matches!(p.status(), sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead))
+        .filter(|(_, p)| p.cmd().iter().any(|part| part.to_string_lossy().contains(text)))
+        .map(|(pid, _)| pid.as_u32())
+        .collect()
+}
+
+/// Wait up to `seconds` until `done` is true; returns whether it became true.
+pub fn wait_until(seconds: f64, mut done: impl FnMut() -> bool) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+    while std::time::Instant::now() < until {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    done()
+}

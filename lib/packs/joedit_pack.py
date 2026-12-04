@@ -14,12 +14,16 @@
 #                                   idle for 10 minutes (JOEDIT_WORKER_IDLE seconds), so later jobs skip the loading
 #
 # Jobs are files in .packs/queue/, written by run_pack in shared.rs:
-#   <id>.json           the request {"pack", "args"}; renamed to <id>.running when a worker takes it
+#   <id>.json           the request {"pack", "args", "cwd"}; renamed to <id>.running when a worker takes it.
+#                       The job runs in "cwd" (the folder of the joEdit that asked), so relative paths work.
+#                       <id> is "<time>-<process id of that joEdit>-<random>": requests of a joEdit that is gone are dropped.
 #   <id>.progress.json  {"phase", "step", "total", "eta"}, written by the worker
 #   <id>.result.json    {"ok": true, "result": {...}} or {"ok": false, "error": "..."}
 #   <id>.cancel         written by joEdit to stop the job
 # A worker holds .packs/gpu.lock while its models are loaded, so only one pack's models use the GPU at a time.
 # An idle worker leaves as soon as another pack has a job waiting, which frees the GPU for it.
+# A worker holds .packs/<pack>/worker.lock for as long as it runs, so there is never more than one per pack, even when
+# many joEdits start one at the same moment (the extra ones leave at once). Its process id is in worker.pid too.
 import json
 import os
 import sys
@@ -268,13 +272,33 @@ def _requests():
     return [(path, request) for _, path, request in sorted(found)]
 
 
+def _take_worker_lock(pack):
+    """The pack's worker lock, or None if another worker of this pack has it (joEdit may look at it for a moment, so
+    try for a second before giving up)."""
+    file = open(os.path.join(PACKS, pack, "worker.lock"), "a+")
+    for _ in range(20):
+        if _lock(file):
+            return file
+        time.sleep(0.05)
+    file.close()
+    return None
+
+
+def _requester_gone(path):
+    """True if the joEdit that asked for this job is no longer running (stopped by force): nobody waits for it."""
+    parts = os.path.basename(path).split("-")
+    return len(parts) > 2 and parts[1].isdigit() and not alive(int(parts[1]))
+
+
 def _serve(pack, parser, load, make):
     os.makedirs(QUEUE, exist_ok=True)
     me = os.path.join(PACKS, pack, "worker.json")
-    # One worker per pack. (While this one starts, joEdit's file names only the "starter".)
-    other = (_read_json(me) or {}).get("pid")
-    if other != os.getpid() and alive(other):
+    # One worker per pack: the one that holds worker.lock. (While this one starts, joEdit's file names only the "starter".)
+    worker_lock = _take_worker_lock(pack)
+    if worker_lock is None:
         return
+    with open(os.path.join(PACKS, pack, "worker.pid"), "w") as file:
+        file.write(str(os.getpid()))
 
     def status(state, **extra):
         _write_json(me, {"pid": os.getpid(), "state": state, **extra})
@@ -292,6 +316,9 @@ def _serve(pack, parser, load, make):
         first = True
         while True:
             mine = [(path, request) for path, request in _requests() if request.get("pack") == pack]
+            for path, _ in [job for job in mine if _requester_gone(job[0])]:
+                _remove(path)
+                mine = [job for job in mine if job[0] != path]
             if mine:
                 path, request = mine[0]
                 base = path[:-5]
@@ -318,6 +345,9 @@ def _serve(pack, parser, load, make):
         _free_gpu()
         if (_read_json(me) or {}).get("pid") == os.getpid():
             _remove(me)
+        _remove(os.path.join(PACKS, pack, "worker.pid"))
+        _lock(worker_lock, take=False)
+        worker_lock.close()
 
 
 def _do(make, models, parser, request, base, load_seconds):
@@ -325,21 +355,27 @@ def _do(make, models, parser, request, base, load_seconds):
     cancel = base + ".cancel"
     progress = _Progress(base + ".progress.json", cancel)
     broken = False
+    home = os.getcwd()
     try:
+        if request.get("cwd"):
+            os.chdir(request["cwd"])  # the asking joEdit's folder: relative paths in the arguments mean the same
         args = parser.parse_args(request.get("args", []))
         result = _measured(make, models, args, progress)
         if load_seconds is not None:
             result["loadSeconds"] = load_seconds  # the first job after starting also waited for the models to load
         outcome = {"ok": True, "result": result}
     except Cancelled:
-        outcome = {"ok": False, "error": "cancelled", "cancelled": True}
+        outcome = None  # whoever asked has stopped waiting: no answer to leave behind
     except SystemExit as error:  # run.py stops with a message, or argparse rejects the arguments
         outcome = {"ok": False, "error": str(error) if not isinstance(error.code, int) else "the pack refused its arguments (see .packs/worker.log)"}
     except BaseException as error:
         traceback.print_exc()
         outcome = {"ok": False, "error": f"{type(error).__name__}: {error}"}
         broken = True
-    _write_json(base + ".result.json", outcome)
+    finally:
+        os.chdir(home)
+    if outcome is not None and not _requester_gone(base):
+        _write_json(base + ".result.json", outcome)
     for leftover in (base + ".running", cancel, base + ".progress.json"):
         _remove(leftover)
     return broken

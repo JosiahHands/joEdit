@@ -21,51 +21,77 @@ if [ -f "$dir/Cargo.toml" ]; then
   exit 1
 fi
 
-# Download the newest release into a temporary folder.
-url="${JOEDIT_URL:-https://github.com/JosiahHands/joEdit/releases/latest/download/joEdit-$platform.zip}"
+# The new release is unpacked next to the installation (stage) and the parts that were there are kept aside (keep)
+# until the end. Whatever stops the installer before it is done (an error, Ctrl+C, a closed terminal, an agent
+# cancelling it) puts the old parts back, so joEdit is never left half installed.
+mkdir -p "$dir"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+stage="$dir/.joedit-new-$$"
+keep="$dir/.joedit-old-$$"
+parts="joedit libs packs AGENTS.md LICENSE"
+done_installing=0
+finish() {
+  code=$?
+  trap - EXIT INT TERM HUP
+  kept_safe=1
+  if [ "$done_installing" != 1 ]; then
+    for part in $parts; do
+      if [ -e "$keep/$part" ]; then
+        rm -rf "${dir:?}/$part"
+        mv "$keep/$part" "$dir/$part" || kept_safe=0
+      fi
+    done
+    if [ "$kept_safe" = 1 ]; then
+      echo "joEdit was not changed (the installer stopped before it was done)." >&2
+    else
+      echo "Could not put every old part back: they are in $keep" >&2
+    fi
+  fi
+  rm -rf "$stage" "$tmp"
+  if [ "$kept_safe" = 1 ]; then rm -rf "$keep"; fi
+  if [ "$code" = 0 ] && [ "$done_installing" != 1 ]; then code=1; fi
+  exit "$code"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+
+# Download the newest release.
+url="${JOEDIT_URL:-https://github.com/JosiahHands/joEdit/releases/latest/download/joEdit-$platform.zip}"
 echo "Downloading $url"
 curl -fL --progress-bar -o "$tmp/joEdit.zip" "$url"
 
 # Unpack it (unzip, or bsdtar, or Python when unzip is missing).
+mkdir -p "$stage"
 if command -v unzip > /dev/null; then
-  unzip -q "$tmp/joEdit.zip" -d "$tmp"
+  unzip -q "$tmp/joEdit.zip" -d "$stage"
 elif command -v bsdtar > /dev/null; then
-  bsdtar -xf "$tmp/joEdit.zip" -C "$tmp"
+  bsdtar -xf "$tmp/joEdit.zip" -C "$stage"
 else
-  python3 -m zipfile -e "$tmp/joEdit.zip" "$tmp"
+  python3 -m zipfile -e "$tmp/joEdit.zip" "$stage"
 fi
 
 # Check the download before touching anything. (Python's unzip drops the "can run" mark, so set it first.)
-new="$tmp/joEdit"
+new="$stage/joEdit"
 chmod +x "$new/joedit" "$new"/libs/ffmpeg/* 2> /dev/null || true
 if [ ! -x "$new/joedit" ] || [ ! -d "$new/libs" ] || [ ! -f "$new/packs/joedit_pack.py" ]; then
   echo "The download is not a complete joEdit release: nothing was changed." >&2
   exit 1
 fi
 
-# Put it in place. The program's own parts are swapped whole (the old ones are kept until the new ones are in,
-# and put back if anything fails), so no old files stay behind. Everything else in the folder (installed models,
-# assets, packs, jobs) is left alone.
+# Put it in place: each part of the program is swapped whole (renamed, so no old files stay behind). Everything
+# else in the folder (installed models, assets, packs, jobs) is left alone.
 if [ -x "$dir/joedit" ]; then action=Updated; else action=Installed; fi
-mkdir -p "$dir" "$tmp/old"
-parts="joedit libs packs AGENTS.md LICENSE"
 for lib in "$new"/*.so "$new"/*.dylib; do # libraries the program loads from its folder, if any
   if [ -e "$lib" ]; then parts="$parts $(basename "$lib")"; fi
 done
-restore() {
-  for part in $parts; do
-    if [ -e "$tmp/old/$part" ]; then rm -rf "${dir:?}/$part"; mv "$tmp/old/$part" "$dir/$part"; fi
-  done
-  echo "The update failed: the joEdit that was there is back." >&2
-  exit 1
-}
+mkdir -p "$keep"
 for part in $parts; do
-  if [ -e "$dir/$part" ]; then mv "$dir/$part" "$tmp/old/$part" || restore; fi
-  if [ -e "$new/$part" ]; then cp -R "$new/$part" "$dir/$part" || restore; fi
+  if [ ! -e "$new/$part" ]; then continue; fi
+  if [ -e "$dir/$part" ]; then mv "$dir/$part" "$keep/$part"; fi
+  mv "$new/$part" "$dir/$part"
 done
 chmod +x "$dir/joedit" "$dir"/libs/ffmpeg/* 2> /dev/null || true
+done_installing=1
 
 echo "$action joEdit in $dir"
 echo "Next: tell your AI agent to read $dir/AGENTS.md, then run \`$dir/joedit doctor\`."

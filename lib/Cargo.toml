@@ -31,6 +31,8 @@ hex = "0.4.3"
 image = "0.25.10"
 indexmap = { version = "2.14.2", features = ["serde"] }
 libloading = "0.9.1"
+# Colour profiles (ICC): Display P3 / Adobe RGB photos are converted to sRGB as they are opened (also used by image).
+moxcms = "0.8.1"
 ndarray = "0.17.2"
 ort = "2.0.0-rc.15"
 regex = "1.13.2"
@@ -54,9 +56,28 @@ web-audio-api = { version = "1.8.0", default-features = false }
 webp = { version = "0.3.1", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+[target.'cfg(unix)'.dependencies]
+# Stopping a background job together with the programs it started (its process group).
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+# The file number behind a path (hard links), for safe in-place edits.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 # build.rs fetches the pinned FFmpeg 8 (ffmpeg + ffprobe) into libs/ffmpeg/.
 [build-dependencies]
 hex = "0.4.3"
 sha2 = "0.11.3"
 ureq = "3.5.2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# The builds that ship (release.yml: cargo build --profile dist): link-time optimization across all crates in one
+# code unit, symbols stripped. Measured against plain --release: a 31% smaller program (68 to 47 MB), the same
+# speed within 3% (the heavy work is in FFmpeg, Skia and ONNX Runtime, which come prebuilt), and about 4 times
+# slower to rebuild, which is why everyday --release builds stay as they are. panic stays "unwind": a crash in a
+# command becomes an ordinary error (run_command).
+[profile.dist]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+strip = "symbols"

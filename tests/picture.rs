@@ -208,7 +208,7 @@ fn animate_args_merge_a_gif_palette_into_the_camera_filter() {
     let expected = [
         "-i", &input, "-vf",
         "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1,zoompan=z='1.5':x='(iw-iw/zoom)*(0.5-0.5*cos(PI*on/59))':y='(ih-ih/zoom)/2':d=60:s=320x180:fps=30,format=yuv420p",
-        "-frames:v", "60", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-crf", "18", "-movflags", "+faststart", "x.mp4",
+        "-frames:v", "60", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "faster", "-crf", "17", "-movflags", "+faststart", "x.mp4",
     ];
     assert_eq!(picture::animate_args(&input, "x.mp4", &pan).unwrap().args, expected);
 }
