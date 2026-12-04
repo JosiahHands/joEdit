@@ -1892,8 +1892,14 @@ pub fn list_jobs() -> Vec<Value> {
             // pid 0: the job's program is still starting (given a minute before it counts as failed).
             let starting = job["pid"] == 0 && fs::metadata(entry_path(&job)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(60));
             if job["state"] == "running" && !starting && !is_running(&job["pid"]) {
-                job["state"] = json!("failed");
-                job["error"] = json!("it stopped without finishing (see its .log)");
+                // It may have finished between reading its file and looking for its program: read it once more.
+                match read_json_quietly(entry_path(&job)) {
+                    Some(done) if done["state"] != "running" => job = done,
+                    _ => {
+                        job["state"] = json!("failed");
+                        job["error"] = json!("it stopped without finishing (see its .log)");
+                    }
+                }
             }
             job
         })
