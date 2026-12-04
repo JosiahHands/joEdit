@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use joedit::areas::graphics;
 use joedit::core::shared::probe;
 use std::fs;
 
@@ -602,4 +603,97 @@ fn a_page_that_never_finishes_is_stopped_and_page_errors_are_reported() {
     let result = ok_json(&["graphics", "still", &file("bad.html"), &file("bad.png"), "--time", "0", "--width", "64", "--height", "64"]);
     let warnings = result["warnings"].to_string();
     assert!(warnings.contains("oops here") && warnings.contains("nope"), "{result}");
+}
+
+// ---------- Final round: captions in Chinese and Japanese, caption groups, brand names and fonts ----------
+
+// Caption words from (word, start, end).
+fn timed(words: &[(&str, f64, f64)]) -> Vec<graphics::CaptionWord> {
+    let list: Vec<serde_json::Value> = words.iter().map(|(word, start, end)| serde_json::json!({ "word": word, "start": start, "end": end })).collect();
+    serde_json::from_value(serde_json::Value::Array(list)).unwrap()
+}
+
+fn texts(groups: &[Vec<graphics::CaptionWord>]) -> Vec<String> {
+    groups.iter().map(|g| g.iter().map(|w| w.word.trim()).collect::<Vec<_>>().join(" ")).collect()
+}
+
+#[test]
+fn captions_break_at_pauses_and_split_long_phrases_into_even_parts() {
+    // A pause of 0.3 s ends a caption even with no punctuation.
+    let paused = timed(&[("we", 0.0, 0.2), ("start", 0.25, 0.5), ("here", 0.55, 0.8), ("then", 1.1, 1.3), ("go", 1.35, 1.5)]);
+    assert_eq!(texts(&graphics::caption_groups(&paused, 40)), ["we start here", "then go"]);
+    // A phrase a little too long for one caption becomes two even halves, never a full caption and one word.
+    let said = ["seven", "short", "words", "spoken", "without", "any", "break"];
+    let words: Vec<(&str, f64, f64)> = said.iter().enumerate().map(|(i, w)| (*w, i as f64 * 0.3, i as f64 * 0.3 + 0.25)).collect();
+    let groups = texts(&graphics::caption_groups(&timed(&words), 36));
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    assert!(groups.iter().all(|g| g.split(' ').count() >= 3), "a word left alone: {groups:?}");
+    // Japanese words have no spaces between them, so they count (and fit) without them.
+    let japanese = timed(&[("今日", 0.0, 0.3), ("は", 0.35, 0.5), ("とても", 0.55, 0.9), ("いい", 0.95, 1.2), ("天気", 1.25, 1.5)]);
+    assert_eq!(graphics::caption_groups(&japanese, 11).len(), 1);
+    assert!(graphics::joined_words("今日", "は") && !graphics::joined_words("today", "は") && !graphics::joined_words("안녕", "하세요"));
+}
+
+#[test]
+fn japanese_captions_have_no_spaces_between_words() {
+    // Whisper gives Japanese as words ("今日 / は / とても …"); on screen they are one run of text, as wide as the
+    // same sentence given as one word.
+    let words = [("今日", 0.0, 0.3), ("は", 0.35, 0.5), ("とても", 0.55, 0.9), ("いい", 0.95, 1.2), ("天気", 1.25, 1.5), ("です", 1.55, 1.8), ("ね。", 1.85, 2.1)];
+    let list: Vec<serde_json::Value> = words.iter().map(|(word, start, end)| serde_json::json!({ "word": word, "start": start, "end": end })).collect();
+    fs::write(file("ja-words.json"), serde_json::json!({ "words": list }).to_string()).unwrap();
+    fs::write(file("ja-one.json"), serde_json::json!({ "words": [{ "word": "今日はとてもいい天気ですね。", "start": 0.0, "end": 2.1 }] }).to_string()).unwrap();
+    for name in ["ja-words", "ja-one"] {
+        ok(&["graphics", "captions", &file(&format!("{name}.json")), &file(&format!("{name}.png")), "--time", "1.0", "--style", "minimal", "--width", "960", "--height", "540"]);
+    }
+    let (left, _, right, _) = ink_box(&file("ja-words.png"), 960).unwrap();
+    let (one_left, _, one_right, _) = ink_box(&file("ja-one.png"), 960).unwrap();
+    assert!((right - left).abs_diff(one_right - one_left) <= 6, "words {} px wide, one run {} px", right - left, one_right - one_left);
+}
+
+#[test]
+fn canvas_text_takes_brand_font_and_color_names() {
+    // info.text with font "heading" and color "primary" draws in the brand's heading font and primary color.
+    fs::write(file("brand-text.json"), r##"{"colors": {"primary": "#FF0000"}, "fonts": {"heading": "Playfair Display"}}"##).unwrap();
+    for (name, style) in [("named", r#"{ size: 60, font: "heading", color: "primary" }"#), ("direct", r##"{ size: 60, font: "Playfair Display", color: "#FF0000" }"##)] {
+        let code = format!("export default function draw(ctx, t, info) {{ ctx.fillStyle = \"#fff\"; ctx.fillRect(0, 0, info.width, info.height); info.text(ctx, \"Quality\", 10, 10, {style}); }}");
+        fs::write(file(&format!("brand-{name}.mjs")), code).unwrap();
+        let (module, picture) = (file(&format!("brand-{name}.mjs")), file(&format!("brand-{name}.png")));
+        ok(&["graphics", "canvas", &module, &picture, "--time", "0", "--width", "320", "--height", "100", "--brand", &file("brand-text.json")]);
+    }
+    assert!(region_diff(&file("brand-named.png"), &file("brand-direct.png"), "320x100+0+0") < 0.001);
+    assert!(rgba(&file("brand-named.png"), None).chunks(4).any(|p| p[0] > 240 && p[1] < 30 && p[2] < 30), "not in the brand's red");
+}
+
+#[test]
+fn templates_take_a_font_warn_when_much_smaller_and_check_the_brand() {
+    let size = ["--width", "640", "--height", "360"];
+    ok(&[&["graphics", "title", &file("font-bebas.png"), "--text", "Hello", "--font", "Bebas Neue"], &size[..]].concat());
+    ok(&[&["graphics", "title", &file("font-play.png"), "--text", "Hello", "--font", "Playfair Display"], &size[..]].concat());
+    assert!(region_diff(&file("font-bebas.png"), &file("font-play.png"), "640x360+0+0") > 0.002, "--font changed nothing");
+    let long = "A very long title that cannot fit on one single line of this frame at any readable size";
+    let small = ok_json(&[&["graphics", "title", &file("one-line.png"), "--text", long, "--max-lines", "1"], &size[..]].concat());
+    assert!(small["warnings"].to_string().contains("much smaller"), "{small}");
+    fs::write(file("bad-brand.json"), r##"{"colors": {"primary": "#GGGGGG"}}"##).unwrap();
+    let bad = cli(&[&["graphics", "title", &file("x.png"), "--text", "Hi", "--brand", &file("bad-brand.json")], &size[..]].concat());
+    assert!(bad.code == 1 && bad.stderr.contains("colors.primary"), "{}", bad.stderr);
+    fs::write(file("typo-brand.json"), r##"{"colours": {"primary": "#FF0000"}}"##).unwrap();
+    let typo = ok_json(&[&["graphics", "title", &file("x.png"), "--text", "Hi", "--brand", &file("typo-brand.json")], &size[..]].concat());
+    assert!(typo["warnings"].to_string().contains("colors"), "{typo}");
+}
+
+#[test]
+fn a_page_font_used_only_on_a_canvas_is_ready_on_the_first_frame() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    // Inter is used only by the canvas (no text on the page uses it): frame 0 is drawn in Inter, the same as on a
+    // page whose text uses Inter too (off screen), not in a fallback font.
+    let page = r##"<!doctype html><body style="margin:0;background:#fff"><canvas id="c" width="400" height="100"></canvas>EXTRA<script>
+        window.joedit.render = () => { const ctx = document.getElementById("c").getContext("2d"); ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, 400, 100);
+          ctx.fillStyle = "#000"; ctx.font = "bold 56px Inter"; ctx.fillText("Quality", 10, 70); };</script></body>"##;
+    fs::write(file("canvas-font.html"), page.replace("EXTRA", "")).unwrap();
+    fs::write(file("dom-font.html"), page.replace("EXTRA", r#"<div style="position:absolute;left:-999px;font:bold 56px Inter">Quality</div>"#)).unwrap();
+    ok(&["graphics", "still", &file("canvas-font.html"), &file("font-canvas.png"), "--time", "0", "--width", "400", "--height", "100"]);
+    ok(&["graphics", "still", &file("dom-font.html"), &file("font-dom.png"), "--time", "0", "--width", "400", "--height", "100"]);
+    assert!(region_diff(&file("font-canvas.png"), &file("font-dom.png"), "400x100+0+0") < 0.001, "the first frame is not in Inter");
 }

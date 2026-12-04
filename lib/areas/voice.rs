@@ -758,12 +758,15 @@ pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64
         Ok(made)
     })?;
     let name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // The command line hands this command a temporary output name (".joedit-k3x9q2-clone.wav") that becomes the
+    // real name when it worked: the record names the real file.
+    let output_name = name(&final_output(output));
     let record = [
         "joEdit voice clone record".to_string(),
         format!("date: {}", iso_now()),
         format!("consent: {consent}"),
         format!("voice sample: {} (sha256 {})", name(sample), hex::encode(Sha256::digest(std::fs::read(sample)?))),
-        format!("output: {} (watermarked by Chatterbox/Perth)", name(output)),
+        format!("output: {output_name} (watermarked by Chatterbox/Perth)"),
         format!("text: {text}"),
     ]
     .join("\n");

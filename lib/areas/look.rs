@@ -223,7 +223,9 @@ pub fn sheet(input: &str, output: &str, count: usize, width: u32) -> Result<Time
     let span = last + if details.fps > 0.0 { 1.0 / details.fps } else { 0.04 };
     let times: Vec<f64> = (0..count).map(|n| ((n as f64 + 0.5) * span / count as f64).min(last)).collect();
     let columns = (count as f64).sqrt().ceil() as usize;
-    let title = format!("{}   {}   {}x{}", base_name(input), format_time(details.duration), details.width, details.height);
+    // The header names the picture's real file (a movie's sheet is made while it still has its temporary name) and
+    // the picture's length (not the sound's, which may go on longer).
+    let title = format!("{}   {}   {}x{}", base_name(&final_output(input)), format_time(span), details.width, details.height);
     frame_grid(input, output, &times, columns, width, &title)?;
     Ok(Times { times: times.into_iter().map(round).collect() })
 }
@@ -710,7 +712,7 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
         }
         match video_candidates(file, every, &cache_root) {
             Ok(found) => candidates.extend(found),
-            Err(error) if is_folder => skipped.push(json!({ "file": base_name(file), "error": error.to_string().lines().next().unwrap_or("") })),
+            Err(error) if is_folder => skipped.push(json!({ "file": file, "error": error.to_string().lines().next().unwrap_or("") })),
             Err(error) => return Err(error),
         }
     }
@@ -723,7 +725,7 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
         bail!("{error}");
     }
     for (n, error) in &failed {
-        skipped.push(json!({ "file": base_name(&candidates[*n].file), "error": error }));
+        skipped.push(json!({ "file": candidates[*n].file, "error": error }));
     }
     let words = words_vector(query)?;
     // A picture that could not be read scores -1, so it is never a match.
@@ -844,7 +846,7 @@ pub fn object_labels() -> Result<Vec<String>> {
         let names = config["id2label"].as_object().context("The objects model's config.json has no labels.")?;
         let mut labels: Vec<(u64, String)> = names.iter().map(|(id, name)| (id.parse().unwrap_or(0), name.as_str().unwrap_or("").to_string())).collect();
         labels.sort_by_key(|(id, _)| *id);
-        Ok(labels.into_iter().map(|(_, name)| name).collect::<Vec<String>>())
+        Ok(labels.into_iter().map(|(_, name)| plain_label(&name)).collect::<Vec<String>>())
     })?;
     Ok(labels.as_ref().clone())
 }
@@ -880,7 +882,7 @@ fn detect_objects(rgb: &[u8], width: u32, height: u32, min: f64, what: Option<&[
             continue;
         }
         let label = labels.get(best).cloned().unwrap_or_default();
-        if what.is_some_and(|what| !what.contains(&label)) {
+        if what.is_some_and(|what| !what.iter().any(|w| plain_label(w) == label)) {
             continue;
         }
         let b = &boxes[q * 4..q * 4 + 4];
@@ -971,6 +973,14 @@ fn detect(rgb: &[u8], width: u32, height: u32, what: &[String], min: Option<f64>
     detect_objects(rgb, width, height, min.unwrap_or(0.5), (!what.is_empty()).then_some(what))
 }
 
+// The model's old-style COCO names ("diningtable", "tvmonitor") as people write them ("dining table", "tv").
+// The old names still work in --what.
+fn plain_label(name: &str) -> String {
+    const NAMES: &[(&str, &str)] =
+        &[("diningtable", "dining table"), ("pottedplant", "potted plant"), ("tvmonitor", "tv"), ("motorbike", "motorcycle"), ("aeroplane", "airplane"), ("sofa", "couch")];
+    NAMES.iter().find(|(old, _)| *old == name).map_or(name, |(_, new)| new).to_string()
+}
+
 // Check that every name in --what is something the models know.
 fn check_what(what: &[String]) -> Result<()> {
     if what.iter().any(|w| w == "face") {
@@ -981,7 +991,7 @@ fn check_what(what: &[String]) -> Result<()> {
     }
     let known = object_labels()?;
     for name in what {
-        if !known.contains(name) {
+        if !known.contains(&plain_label(name)) {
             bail!("\"{name}\" is not something the objects model knows. It knows: face, {}", known.join(", "));
         }
     }
@@ -989,7 +999,7 @@ fn check_what(what: &[String]) -> Result<()> {
 }
 
 // Draw labelled boxes on a canvas `canvas_width` wide. scale: canvas pixels per original pixel. show_score: add "87%".
-fn draw_things(canvas: &Canvas, canvas_width: f64, things: &[Thing], scale: f64, show_score: bool) -> Result<()> {
+fn draw_things(canvas: &Canvas, (canvas_width, canvas_height): (f64, f64), things: &[Thing], scale: f64, show_score: bool) -> Result<()> {
     const COLORS: [&str; 5] = ["#FFD400", "#00E5FF", "#FF4FD8", "#7CFF4F", "#FF8A00"];
     let mut kinds: Vec<&str> = Vec::new();
     for thing in things {
@@ -1030,6 +1040,9 @@ fn draw_things(canvas: &Canvas, canvas_width: f64, things: &[Thing], scale: f64,
             }
             y += block.height + 2.0;
         }
+        // Always inside the picture (a label pushed past the bottom or right edge comes back in).
+        let x = x.min(canvas_width - block.width).max(0.0);
+        let y = y.min(canvas_height - block.height).max(0.0);
         placed.push((x, y, block.width, block.height));
         draw_text(canvas, &label, x, y, &style)?;
     }
@@ -1064,7 +1077,7 @@ fn scale_thing(thing: &Thing, scale: f64) -> Thing {
 // A drawing of things on RGBA pixels, as a picture.
 fn drawn_picture(pixels: &[u8], width: u32, height: u32, things: &[Thing], scale: f64, show_score: bool) -> Result<RgbaImage> {
     let mut surface = surface_from_pixels(pixels, width, height)?;
-    draw_things(surface.canvas(), f64::from(width), things, scale, show_score)?;
+    draw_things(surface.canvas(), (f64::from(width), f64::from(height)), things, scale, show_score)?;
     RgbaImage::from_raw(width, height, surface_pixels(&mut surface)).context("Could not read the drawing.")
 }
 

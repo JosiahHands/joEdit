@@ -132,6 +132,9 @@ fn clone_with_consent_writes_the_voice_and_a_consent_record() {
     let record = std::fs::read_to_string(file("cloned.wav.consent.txt")).unwrap();
     assert!(record.contains(consent));
     assert!(regex::Regex::new(r"sha256 [0-9a-f]{64}").unwrap().is_match(&record));
+    // The record names the file that was made, not the temporary name it had while it was written.
+    assert!(record.contains("output: cloned.wav (watermarked"), "{record}");
+    assert!(!record.contains(".joedit-"), "{record}");
 }
 
 #[test]

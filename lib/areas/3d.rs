@@ -138,8 +138,30 @@ pub fn font_file(name: &str) -> Result<String> {
     bail!("Unknown font \"{name}\". joEdit's fonts: {}. Or give the path of a .ttf or .otf file, or an installed font's file name.", ours.join(", "))
 }
 
-// Refuse text the font has no letters for (Arabic or Chinese in a Latin font would render as empty boxes).
+/// The writing systems Blender's 3D text cannot draw: right-to-left scripts (Hebrew, Arabic, Syriac, Thaana, N'Ko …)
+/// and scripts whose letters join or stack (Indic, Thai, Lao, Tibetan, Myanmar, Khmer, Mongolian). Blender does no
+/// shaping, so they come out unjoined and in left-to-right order. Answers the script's name.
+pub fn unshaped_script(text: &str) -> Option<&'static str> {
+    text.chars().find_map(|c| match c as u32 {
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => Some("Hebrew"),
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x0870..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => Some("Arabic"),
+        0x0700..=0x074F | 0x0780..=0x086F | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF => Some("right-to-left"),
+        0x0900..=0x0DFF => Some("Indic"),
+        0x0E00..=0x0EFF => Some("Thai and Lao"),
+        0x0F00..=0x109F | 0x1780..=0x18AF => Some("Tibetan, Myanmar, Khmer and Mongolian"),
+        _ => None,
+    })
+}
+
+// Refuse text Blender cannot shape, and text the font has no letters for (Chinese in a Latin font would render as
+// empty boxes).
 fn check_glyphs(text: &str, font: &str) -> Result<()> {
+    if let Some(script) = unshaped_script(text) {
+        bail!(
+            "3D text cannot write {script} letters: Blender does not join them or write right to left, so they would come out broken. \
+             Make this title with graphics title (2D, shaped correctly; --transparent .mov to lay it over the 3D render with video overlay)."
+        );
+    }
     let bytes = std::fs::read(font).with_context(|| format!("Could not read the font {font}."))?;
     let Some(typeface) = skia_safe::FontMgr::new().new_from_data(skia_safe::Data::new_copy(&bytes), None) else { bail!("{font} is not a font file.") };
     let missing: String = text.chars().filter(|c| !c.is_whitespace() && typeface.unichar_to_glyph(*c as i32) == 0).collect();
@@ -260,11 +282,11 @@ fn python_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_default()
 }
 
-/// A model (.glb, .obj, .fbx, .stl) turning on a stand. background default "#15151A", turns default 1.
-/// For products, characters, generated models.
+/// A model (.glb, .obj, .fbx, .stl) turning on a stand. background default "#0B0B0F" (the brand background, like
+/// the 3D title), turns default 1. For products, characters, generated models.
 pub fn turntable(model: &str, output: &str, options: &RenderOptions, background: Option<&str>, turns: f64) -> Result<Answer> {
     require_file(model)?;
-    let [r, g, b, _] = color_rgba(background.unwrap_or("#15151A"))?;
+    let [r, g, b, _] = color_rgba(background.unwrap_or(&default_brand().colors.background))?;
     let background = python_string(&format!("#{r:02X}{g:02X}{b:02X}"));
     let model = python_string(&path_string(std::path::absolute(model)?));
     let degrees = 360.0 * turns;
@@ -299,7 +321,7 @@ pub fn title(output: &str, options: &RenderOptions, title: &TitleOptions) -> Res
     if title.text.trim().is_empty() {
         bail!("Give the title with --text \"...\".");
     }
-    let brand = load_brand(title.brand.as_deref())?;
+    let brand = crate::areas::graphics::checked_brand(title.brand.as_deref())?;
     // Colors as hex (brand files and flags may use names or rgb(); Blender's kit reads "#RRGGBB").
     let hex = |value: &str| -> Result<String> {
         let [r, g, b, _] = color_rgba(value)?;
@@ -407,7 +429,7 @@ pub fn commands() -> Commands {
         ),
         (
             "turntable",
-            Command::new(format!("turntable <model.glb|.obj|.fbx|.stl> <output.mp4> [--duration 6] [--turns 1] [--background \"#15151A\"] {RENDER_FLAGS}"), |a| {
+            Command::new(format!("turntable <model.glb|.gltf|.obj|.fbx|.stl|.ply> <output.mp4|.mov|.webm|.png> [--duration 6] [--turns 1] [--background \"#0B0B0F\"] {RENDER_FLAGS}"), |a| {
                 let (input, output) = in_out(a)?;
                 turntable(&input, &output, &render_flags(a, 6.0)?, a.flag("background"), optional_number_flag(a, "turns", 1.0)?)
             }),

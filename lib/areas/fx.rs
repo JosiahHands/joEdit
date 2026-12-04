@@ -2035,20 +2035,21 @@ pub fn gallery(output: &str, kind: Option<&str>, input: Option<&str>) -> Result<
         // Each transition at a quarter, half and three quarters of the way, side by side: many look like a plain
         // color or one of the two pictures at any single moment.
         let second = card(1.0)?;
-        let gap = 4u32;
-        let tile_width = width * 3 + gap * 2;
+        // The three moments of one transition sit in a light frame, so each group (and its name) stands apart.
+        let (gap, frame) = (3u32, 4u32);
+        let (tile_width, tile_height) = (width * 3 + gap * 2 + frame * 2, height + frame * 2);
         for name in all_transitions().keys() {
             let shader = prepare_transition(name, &IndexMap::new())?;
             let moments: Vec<Vec<u8>> = [0.25, 0.5, 0.75].iter().map(|p| transition_frame(&shader, &first, &second, width, height, *p)).collect::<Result<_>>()?;
-            let mut pixels = vec![0u8; tile_width as usize * height as usize * 4];
+            let mut pixels = [0x70u8, 0x70, 0x78, 255].repeat(tile_width as usize * tile_height as usize);
             for (n, moment) in moments.iter().enumerate() {
-                let left = n * (width + gap) as usize;
+                let left = frame as usize + n * (width + gap) as usize;
                 for (row, line) in moment.chunks_exact(width as usize * 4).enumerate() {
-                    let at = (row * tile_width as usize + left) * 4;
+                    let at = ((row + frame as usize) * tile_width as usize + left) * 4;
                     pixels[at..at + line.len()].copy_from_slice(line);
                 }
             }
-            tiles.push(Tile { pixels, width: tile_width, height, label: name.clone() });
+            tiles.push(Tile { pixels, width: tile_width, height: tile_height, label: name.clone() });
         }
     }
     let (columns, title) = if kind == "effects" { (6, "fx effects (at 1.5 s)") } else { (4, "fx transitions (at 1/4, 1/2 and 3/4 of the way)") };

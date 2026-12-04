@@ -589,20 +589,31 @@ fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Optio
         stroke: branded(layer.style.stroke.as_deref(), brand),
         box_color: branded(layer.style.box_color.as_deref(), brand),
         font: branded(layer.style.font.as_deref(), brand),
-        max_width: layer.style.max_width.or(layer.width),
         ..layer.style.clone()
     };
+    // Text with a width wraps inside it, its box padding and outline included (so text boxes laid side by side
+    // never overlap).
+    let text_room = |style: &TextStyle| -> Option<f64> {
+        let size = style.size.unwrap_or(48.0);
+        let pad = if style.box_color.is_some() { style.padding.unwrap_or(size / 3.0) } else { 0.0 };
+        let stroke = if style.stroke.is_some() { style.stroke_width.unwrap_or(size / 8.0) } else { 0.0 };
+        layer.style.max_width.or(layer.width.map(|width| (width - 2.0 * pad - stroke).max(1.0)))
+    };
+    style.max_width = text_room(&style);
     // Text with a width and a height fits in that box: the size shrinks until every line fits.
     if let (Some(text), Some(width), Some(height)) = (&layer.text, layer.width, layer.height) {
         let mut size = style.size.unwrap_or(48.0);
         while size > 6.0 {
-            let block = measure_text(text, &TextStyle { size: Some(size), ..style.clone() });
+            let mut trial = TextStyle { size: Some(size), ..style.clone() };
+            trial.max_width = text_room(&trial);
+            let block = measure_text(text, &trial);
             if block.width <= width + 0.5 && block.height <= height + 0.5 {
                 break;
             }
             size = (size * 0.95).floor();
         }
         style.size = Some(size);
+        style.max_width = text_room(&style);
     }
 
     // The layer's box, for rotation and shadows: x, y, width, height.
@@ -624,7 +635,8 @@ fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Optio
         };
         area = (left, y, size.width, size.height);
     } else if let Some(image) = layer.image.as_deref().filter(|image| !image.is_empty()) {
-        let found = load_picture(&resolve(folder, image))?;
+        let path = resolve(folder, image);
+        let found = load_picture(&path)?;
         let (pw, ph) = (f64::from(found.width()), f64::from(found.height()));
         // A missing width or height keeps the picture's shape.
         let width = layer.width.unwrap_or(match layer.height {
@@ -633,7 +645,15 @@ fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Optio
         });
         let height = layer.height.unwrap_or(ph * width / pw);
         area = (x, y, width, height);
-        picture = Some(found);
+        // A drawing (SVG) is drawn again at the size it is shown, so it stays sharp when made bigger.
+        let grow = (width / pw).max(height / ph);
+        picture = Some(if has_extension(&path, &["svg", "svgz"]) && grow > 1.0 && grow.is_finite() {
+            let scale = grow.min(16384.0 / pw.max(ph));
+            let size = ((pw * scale).round().max(1.0) as u32, (ph * scale).round().max(1.0) as u32);
+            skia_image(&svg_picture_sized(&std::fs::read(&path)?, Path::new(&path).parent(), Some(size))?)?
+        } else {
+            found
+        });
     }
     if let Some(degrees) = layer.rotate.filter(|d| *d != 0.0 && !d.is_nan()) {
         let centre = Point::new((area.0 + area.2 / 2.0) as f32, (area.1 + area.3 / 2.0) as f32);
@@ -770,7 +790,9 @@ pub fn compose(design_file: &str, output: &str, brand_file: Option<&str>) -> Res
     };
     let width = design.width.or(background_size.map(|size| f64::from(size.width))).unwrap_or(1920.0);
     let height = design.height.or(background_size.map(|size| f64::from(size.height))).unwrap_or(1080.0);
-    let mut surface = new_surface((width as u32).max(1), (height as u32).max(1))?;
+    let (width, height) = check_size(width, height).map_err(|error| anyhow!("{design_file}: {error}"))?;
+    let mut surface = new_surface(width, height)?;
+    let (width, height) = (f64::from(width), f64::from(height));
     let canvas = surface.canvas();
     if let Some(path) = background_picture {
         draw_layer(canvas, &Layer { image: Some(path), width: Some(width), height: Some(height), ..Default::default() }, ".", None)?;
@@ -786,10 +808,49 @@ pub fn compose(design_file: &str, output: &str, brand_file: Option<&str>) -> Res
     answer(json!({ "width": width, "height": height, "layers": design.layers.len() }))
 }
 
-// A misspelt key ("colour", "sise") would be ignored without a word: refuse it and suggest the closest one.
-// The keys a layer knows are the ones it gives back when written out again.
+// A misspelt key ("colour", "sise", "bakground") would be ignored without a word: refuse it and suggest the
+// closest one. The keys a layer knows are the ones it gives back when written out again. Keys that do nothing on
+// this kind of layer (a shape on a picture, a gradient on text), and sizes that cannot be, are refused too.
 #[allow(clippy::needless_update)] // ..Default::default(): style fields added later still compile
 fn check_layer_keys(data: &Value, design: &Design) -> Result<()> {
+    const DESIGN_KEYS: &[&str] = &["width", "height", "background", "layers"];
+    for key in data.as_object().into_iter().flat_map(|o| o.keys()) {
+        if !DESIGN_KEYS.contains(&key.as_str()) {
+            let hint = closest(key, DESIGN_KEYS).map(|k| format!(" Did you mean \"{k}\"?")).unwrap_or_default();
+            bail!("Unknown design key \"{key}\".{hint} A design has: {}.", DESIGN_KEYS.join(", "));
+        }
+    }
+    for (n, layer) in design.layers.iter().enumerate() {
+        let kind = if layer.text.is_some() {
+            "text"
+        } else if layer.image.as_deref().is_some_and(|image| !image.is_empty()) {
+            "picture"
+        } else {
+            "shape"
+        };
+        let misplaced = match kind {
+            "text" => vec![("shape", layer.shape.is_some()), ("gradient", layer.gradient.is_some()), ("fit", layer.fit.is_some()), ("outline", layer.outline.is_some())],
+            "picture" => vec![("shape", layer.shape.is_some()), ("gradient", layer.gradient.is_some()), ("size", layer.style.size.is_some()), ("font", layer.style.font.is_some())],
+            _ => vec![("fit", layer.fit.is_some()), ("size", layer.style.size.is_some()), ("font", layer.style.font.is_some())],
+        };
+        if let Some((key, _)) = misplaced.iter().find(|(_, given)| *given) {
+            bail!("Layer {}: \"{key}\" does nothing on a {kind} layer.", n + 1);
+        }
+        for (key, value, least) in [("size", layer.style.size, 1.0), ("strokeWidth", layer.style.stroke_width, 0.0), ("padding", layer.style.padding, 0.0), ("radius", layer.radius, 0.0)] {
+            if let Some(value) = value
+                && (!value.is_finite() || value < least)
+            {
+                bail!("Layer {}: \"{key}\" must be {least} or more, got {}.", n + 1, json_text(&value));
+            }
+        }
+        for (key, value) in [("width", layer.width), ("height", layer.height)] {
+            if let Some(value) = value
+                && (!value.is_finite() || value <= 0.0)
+            {
+                bail!("Layer {}: \"{key}\" must be more than 0, got {}.", n + 1, json_text(&value));
+            }
+        }
+    }
     // Every key, for the hint (a layer with every field given, written out).
     let all_keys = serde_json::to_value(Layer {
         style: TextStyle {
@@ -858,8 +919,9 @@ pub struct BatchOptions {
 }
 
 /// Do the same thing to every picture in a folder: fit a shape, resize (never bigger), change format.
-/// The output folder must be another folder (the originals are never written over). Pictures that cannot be
-/// read are skipped and listed. A format joEdit cannot write (.heic, .svg) becomes .jpg (.png if see-through).
+/// The output folder must be another folder (the originals are never written over, also not through a link in
+/// the output folder). Pictures that cannot be read are skipped and listed. A format joEdit cannot write (.heic,
+/// .svg) becomes .jpg (.png if see-through).
 /// Answers { count, folder, skipped? }.
 pub fn batch(folder: &str, out_folder: &str, options: &BatchOptions) -> Result<Answer> {
     require_file(folder)?;
@@ -884,36 +946,28 @@ pub fn batch(folder: &str, out_folder: &str, options: &BatchOptions) -> Result<A
         bail!("No pictures in this folder.");
     }
     std::fs::create_dir_all(out_folder)?;
-    // Each picture's output name. Two pictures with the same name ("a.png", "a.jpg" → .webp) both keep theirs.
-    let mut outputs: Vec<String> = Vec::new();
-    for name in &files {
-        let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let original = extension(name);
-        let format = match options.format.as_deref() {
-            Some(format) => format.trim_start_matches('.').to_lowercase(),
-            None if WRITABLE.contains(&original.as_str()) => original.clone(),
-            None => "jpg".to_string(), // .heic, .svg: becomes .png below if see-through
-        };
-        let mut output = format!("{stem}.{format}");
-        if outputs.iter().any(|o| o.eq_ignore_ascii_case(&output)) {
-            output = format!("{stem}-{original}.{format}");
-        }
-        outputs.push(output);
-    }
+    let names = batch_names(&files, options.format.as_deref());
     let given = |value: Option<f64>| value.filter(|v| *v != 0.0 && !v.is_nan());
     let one = |n: usize| -> Result<String> {
         let input = file_in(folder, &files[n]);
-        let mut output = file_in(out_folder, &outputs[n]);
+        let (base, format) = &names[n];
         let picture = open_picture(&input)?;
-        // A see-through .heic or .svg is kept see-through.
-        if options.format.is_none() && !WRITABLE.contains(&extension(&files[n]).as_str()) && picture.pixels().any(|p| p.0[3] < 255) {
-            output = output.trim_end_matches(".jpg").to_string() + ".png";
-        }
+        // A see-through .heic or .svg is kept see-through (both its names were kept free).
+        let see_through = format.is_none() && picture.pixels().any(|p| p.0[3] < 255);
+        let output = file_in(out_folder, &format!("{base}.{}", format.as_deref().unwrap_or(if see_through { "png" } else { "jpg" })));
         let picture = match options.aspect.as_deref().filter(|a| !a.is_empty()) {
             Some(aspect) => fit_picture(&picture, &FitOptions { aspect: Some(aspect.to_string()), width: options.width, height: options.height, focus: None })?.0,
             None => shrink_inside(picture, given(options.width), given(options.height)),
         };
-        save_picture(&picture, &output, quality as u32)?;
+        // Written under a temporary name, then renamed: a file already at the output's name (a hard or symbolic
+        // link to an original, an earlier result) is replaced, never written through, and a failed picture
+        // leaves the old file as it was.
+        let temporary = file_in(out_folder, &format!(".joedit-{}-{base}.{}", random_id(6), extension(&output)));
+        let saved = save_picture(&picture, &temporary, quality as u32).and_then(|()| Ok(std::fs::rename(&temporary, &output)?));
+        if let Err(error) = saved {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
         Ok(output)
     };
     // A work queue: one worker per processor core (up to 16), each takes the next picture when it is done.
@@ -957,6 +1011,38 @@ pub fn batch(folder: &str, out_folder: &str, options: &BatchOptions) -> Result<A
         result["skipped"] = json!(skipped);
     }
     answer(result)
+}
+
+/// The output names of a batch, in the order of `files`: (name without extension, extension). The extension is
+/// None for a picture joEdit cannot write (.heic, .svg) when no format is given: it becomes .jpg, or .png when it
+/// is see-through, so both names are kept for it. Every name is different (letter case ignored): "a.png" and
+/// "a.jpg" → .webp give "a.webp" and "a-jpg.webp" (or "a-jpg-2.webp" when that is taken too).
+pub fn batch_names(files: &[String], format: Option<&str>) -> Vec<(String, Option<String>)> {
+    let mut taken: Vec<String> = Vec::new();
+    let mut names = Vec::new();
+    for name in files {
+        let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let original = extension(name);
+        let format = match format {
+            Some(format) => Some(format.trim_start_matches('.').to_lowercase()),
+            None if WRITABLE.contains(&original.as_str()) => Some(original.clone()),
+            None => None,
+        };
+        let endings: Vec<&str> = match &format {
+            Some(format) => vec![format],
+            None => vec!["jpg", "png"],
+        };
+        let mut base = stem.clone();
+        for n in 1.. {
+            if endings.iter().all(|ending| !taken.contains(&format!("{base}.{ending}").to_lowercase())) {
+                break;
+            }
+            base = if n == 1 { format!("{stem}-{original}") } else { format!("{stem}-{original}-{n}") };
+        }
+        taken.extend(endings.iter().map(|ending| format!("{base}.{ending}").to_lowercase()));
+        names.push((base, format));
+    }
+    names
 }
 
 // ---------- Animate: a camera move over a still picture ----------
@@ -1142,12 +1228,22 @@ pub fn subject_mask(input: &str) -> Result<Mask> {
     Ok(picture_mask(&picture)?.0)
 }
 
+/// About how much memory (GB) the cutout model takes while it runs (measured: 9.2 GB for any picture size).
+pub const CUTOUT_RAM_GB: f64 = 9.0;
+
 // The subject's mask of a picture in memory, and how sure the model is that there is a subject (0..1: the most
 // certain pixel). See-through parts of the picture are never subject.
 fn picture_mask(picture: &RgbaImage) -> Result<(Mask, f32)> {
     const SIZE: u32 = 1024;
     let (width, height) = picture.dimensions();
     require_model("cutout")?;
+    // BiRefNet takes about 9 GB while it runs, whatever the picture's size: its 1024x1024 input is fixed in the
+    // model, and most of it is the decoder's deformable convolutions (ONNX session options, fp16 and smaller
+    // re-exports were measured: none is smaller and as good). Say so on a computer where that means swapping.
+    let ram = hardware().ram_gb;
+    if ram > 0.0 && ram < CUTOUT_RAM_GB + 3.0 {
+        warn(&format!("The cutout model needs about {CUTOUT_RAM_GB} GB of memory while it runs and this computer has {ram} GB, so it may be slow; close other programs, and run one cutout at a time."));
+    }
     // The model sees 1024x1024, scaled by the brightest value, minus the ImageNet averages, as planes of R, G and B.
     let small = imageops::resize(picture, SIZE, SIZE, FilterType::Lanczos3);
     let brightest = f32::from(small.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).max().unwrap_or(0).max(1));

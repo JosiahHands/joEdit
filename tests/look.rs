@@ -133,8 +133,12 @@ fn find_in_a_folder_skips_a_broken_file() {
     let result = ok_json(&["look", "find", &folder, "--query", "a red ball", "--top", "1"]);
     assert_eq!(result["searched"], 2, "{result}");
     assert!(result["matches"][0]["file"].as_str().unwrap().ends_with("ball.png"), "{result}");
+    // Skipped files are named the same way as the matches (the path in the folder searched).
     let skipped: Vec<&str> = result["skipped"].as_array().unwrap().iter().map(|s| s["file"].as_str().unwrap()).collect();
-    assert_eq!(skipped, vec!["broken.mp4", "broken.png"]);
+    let names: Vec<String> = skipped.iter().map(|s| std::path::Path::new(s).file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["broken.mp4", "broken.png"]);
+    let matched = result["matches"][0]["file"].as_str().unwrap();
+    assert_eq!(std::path::Path::new(matched).parent(), std::path::Path::new(skipped[0]).parent(), "{result}");
 }
 
 #[test]
@@ -213,6 +217,10 @@ fn objects_finds_and_boxes_things_in_a_photo() {
     assert!(zebra["width"].as_f64().unwrap() > 300.0 && zebra["height"].as_f64().unwrap() > 300.0);
     assert_eq!(size(&file("zebra-boxes.png")).0, 512);
     assert!(cli(&["look", "objects", ZEBRA, "--what", "kazoo"]).stderr.contains("knows: face, person"));
+    // Labels read as people write them ("dining table", not the model's "diningtable"); the old names still work.
+    let known = cli(&["look", "objects", ZEBRA, "--what", "kazoo"]).stderr;
+    assert!(known.contains("dining table") && known.contains("potted plant") && !known.contains("diningtable"), "{known}");
+    ok(&["look", "objects", ZEBRA, "--what", "diningtable,zebra"]);
 }
 
 #[test]

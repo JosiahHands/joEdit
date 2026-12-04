@@ -447,7 +447,9 @@ fn open_page(file: &str, options: &PageOptions, profile: &Path) -> Result<Page> 
     page.chrome.wait_for_load()?;
     // Wait until the page, its pictures and its fonts have loaded.
     page.evaluate("new Promise((r) => document.readyState === 'complete' ? r() : addEventListener('load', () => r()))")?;
-    page.evaluate("document.fonts.ready.then(() => true)")?;
+    // Every font face is loaded first: a face loads only once the page's text uses it, and a canvas drawing in
+    // "56px Inter" does not count, so its first frame would be drawn in a fallback font (Times).
+    page.evaluate("Promise.all([...document.fonts].map((f) => f.load().catch(() => null))).then(() => document.fonts.ready).then(() => true)")?;
     Ok(page)
 }
 
@@ -2519,6 +2521,13 @@ fn plan_title(o: &Template, warnings: &mut Vec<String>) -> TitlePlan {
     let (heading, heading_offset) = balanced(&o.text, &heading_type, text_width, align);
     if o.layout.size.is_some() && size < wanted - 0.5 {
         warnings.push(format!("The title was made smaller ({} px instead of {}) to fit the frame.", size.round(), wanted.round()));
+    } else if size < wanted * 0.5 {
+        // Made so much smaller to fit (often by --max-lines 1) that it no longer reads as a title.
+        warnings.push(format!(
+            "The title was made much smaller ({} px instead of {}) to fit in {max_lines} line(s): allow more lines (--max-lines) or shorten it.",
+            size.round(),
+            wanted.round()
+        ));
     }
     let block = heading.height() + gap + bar_height + subtitle_height;
     let portrait = is_portrait(o);
@@ -3269,9 +3278,20 @@ const CANVAS_JS: &str = r##"(() => {
     const clamp = (x) => Math.min(1, Math.max(0, x));
     const canvas = new Canvas(width, height, 0);
     const ctx = canvas.getContext("2d");
+    // Brand names work in text styles, as in the templates: font "heading"/"body", colors "primary", "accent",
+    // "text", "background".
+    const branded = (style) => {
+      const out = { ...(style ?? {}) };
+      const brand = info.brand ?? {};
+      if (out.font === "heading" || out.font === "body") out.font = brand.fonts?.[out.font] ?? out.font;
+      for (const key of ["color", "stroke", "box", "shadowColor"]) {
+        if (typeof out[key] === "string" && brand.colors?.[out[key]]) out[key] = brand.colors[out[key]];
+      }
+      return JSON.stringify(out);
+    };
     Object.assign(info, {
-      text: (_ctx, text, x, y, style) => { const [w, h] = N.textBlock((_ctx ?? ctx)._c, String(text), Number(x), Number(y), JSON.stringify(style ?? {})); return { width: w, height: h }; },
-      measure: (_ctx, text, style) => JSON.parse(N.measureBlock(String(text), JSON.stringify(style ?? {}))),
+      text: (_ctx, text, x, y, style) => { const [w, h] = N.textBlock((_ctx ?? ctx)._c, String(text), Number(x), Number(y), branded(style)); return { width: w, height: h }; },
+      measure: (_ctx, text, style) => JSON.parse(N.measureBlock(String(text), branded(style))),
       ease: (x) => 1 - Math.pow(1 - clamp(x), 4),
       clamp,
       image: async (file) => imageOf(N.image(String(file))),
@@ -3817,30 +3837,60 @@ const SPEAKER_COLORS: [&str; 6] = ["#FFFFFF", "#7FDBFF", "#FFD166", "#FF8FAB", "
 /// Words grouped into captions. A caption ends at the end of a sentence, before a pause, at a comma once it is half
 /// full, when the next word would pass max_chars, or when it would stay on screen longer than 5 seconds.
 pub fn caption_groups(words: &[CaptionWord], max_chars: usize) -> Vec<Vec<CaptionWord>> {
-    let length = |word: &CaptionWord| word.word.trim().chars().count();
-    let mut groups: Vec<Vec<CaptionWord>> = Vec::new();
-    let mut group: Vec<CaptionWord> = Vec::new();
-    let mut chars = 0;
-    for word in words.iter().filter(|w| !w.word.trim().is_empty()) {
-        if let Some(last) = group.last() {
+    let words: Vec<&CaptionWord> = words.iter().filter(|w| !w.word.trim().is_empty()).collect();
+    // First phrases: a caption ends with a sentence, at a comma once it is half full, at a pause in the speech
+    // (0.25 s or more, with or without punctuation) and after 5 seconds.
+    let mut phrases: Vec<Vec<&CaptionWord>> = Vec::new();
+    let mut phrase: Vec<&CaptionWord> = Vec::new();
+    for word in words {
+        if let Some(last) = phrase.last() {
             let said = last.word.trim_end();
             let sentence = said.ends_with(['.', '!', '?', '…', '。', '！', '？']);
-            let clause = said.ends_with([',', ';', ':', '，', '、']) && chars * 2 >= max_chars;
-            let pause = word.start - last.end > 0.4;
-            let full = chars + 1 + length(word) > max_chars;
-            let long = word.end - group[0].start > 5.0;
-            if sentence || clause || pause || full || long {
-                groups.push(std::mem::take(&mut group));
-                chars = 0;
+            let clause = said.ends_with([',', ';', ':', '，', '、']) && caption_chars(&phrase) * 2 >= max_chars;
+            let pause = word.start - last.end >= 0.25;
+            let long = word.end - phrase[0].start > 5.0;
+            if sentence || clause || pause || long {
+                phrases.push(std::mem::take(&mut phrase));
             }
         }
-        chars += usize::from(!group.is_empty()) + length(word);
-        group.push(word.clone());
+        phrase.push(word);
     }
-    if !group.is_empty() {
-        groups.push(group);
+    if !phrase.is_empty() {
+        phrases.push(phrase);
+    }
+    // Then a phrase too long for one caption is cut into as few parts as fit, of about the same length (never a
+    // full caption and one word left over).
+    let mut groups = Vec::new();
+    for phrase in phrases {
+        let parts = caption_chars(&phrase).div_ceil(max_chars.max(1)).clamp(1, phrase.len());
+        let mut start = 0;
+        for part in 1..=parts {
+            let end = if part == parts {
+                phrase.len()
+            } else {
+                // The word boundary closest to this part's share of the letters (each part keeps a word).
+                let goal = caption_chars(&phrase) * part / parts;
+                (start + 1..=phrase.len() - (parts - part)).min_by_key(|&end| caption_chars(&phrase[..end]).abs_diff(goal)).unwrap_or(start + 1)
+            };
+            groups.push(phrase[start..end].iter().map(|w| (*w).clone()).collect());
+            start = end;
+        }
     }
     groups
+}
+
+// The letters of a caption as they are shown: its words, with a space between them (none between two Chinese or
+// Japanese words).
+fn caption_chars(words: &[&CaptionWord]) -> usize {
+    let texts: Vec<&str> = words.iter().map(|w| w.word.trim()).collect();
+    texts.iter().map(|w| w.chars().count()).sum::<usize>() + (1..texts.len()).filter(|&i| !joined_words(texts[i - 1], texts[i])).count()
+}
+
+/// True when two words of a caption are written with no space between them: Chinese and Japanese (Hangul keeps
+/// its spaces).
+pub fn joined_words(before: &str, after: &str) -> bool {
+    let cjk = |c: Option<char>| c.is_some_and(|c| stands_alone(c) && !c.is_whitespace() && c != '\u{3000}');
+    cjk(before.chars().last()) && cjk(after.chars().next())
 }
 
 // Everything about how the captions of one video look.
@@ -3921,6 +3971,9 @@ fn draw_caption(ctx: &mut Canvas2D, group: &[CaptionWord], active: Option<usize>
     };
     let words: Vec<String> = group.iter().map(|w| if o.uppercase { w.word.trim().to_uppercase() } else { w.word.trim().to_string() }).collect();
     let rtl = right_to_left(&words.join(" "));
+    // The space before each word: none between two Chinese or Japanese words (Pop tags keep a little room).
+    let tight = if o.style == Pop { 0.3 } else { 0.0 };
+    let gaps: Vec<f64> = (0..words.len()).map(|i| if i > 0 && joined_words(&words[i - 1], &words[i]) { tight } else { 1.0 }).collect();
     // Lines that fit in the middle 88% of the frame; a caption that needs more than max_lines lines is set smaller.
     let mut size = o.size;
     let (lines, widths, space, font) = loop {
@@ -3932,12 +3985,13 @@ fn draw_caption(ctx: &mut Canvas2D, group: &[CaptionWord], active: Option<usize>
         let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
         let mut line_width = 0.0;
         for (i, width) in widths.iter().enumerate() {
-            if !lines.last().expect("a line").is_empty() && line_width + space + width > o.width * 0.88 {
+            let gap = gaps[i] * space;
+            if !lines.last().expect("a line").is_empty() && line_width + gap + width > o.width * 0.88 {
                 lines.push(Vec::new());
                 line_width = 0.0;
             }
             let line = lines.last_mut().expect("a line");
-            line_width += if line.is_empty() { 0.0 } else { space } + width;
+            line_width += if line.is_empty() { 0.0 } else { gap } + width;
             line.push(i);
         }
         let widest = widths.iter().copied().fold(0.0, f64::max);
@@ -3953,7 +4007,7 @@ fn draw_caption(ctx: &mut Canvas2D, group: &[CaptionWord], active: Option<usize>
         "center" => (o.height - block_height) / 2.0,
         _ => o.height * (1.0 - o.margin) - block_height,
     };
-    let width_of = |line: &[usize]| line.iter().map(|i| widths[*i]).sum::<f64>() + space * (line.len() as f64 - 1.0);
+    let width_of = |line: &[usize]| line.iter().map(|i| widths[*i]).sum::<f64>() + line.iter().skip(1).map(|i| gaps[*i] * space).sum::<f64>();
     // How the caption comes in: faded, or growing from a little smaller.
     ctx.save();
     if entrance < 1.0 {
@@ -3983,7 +4037,7 @@ fn draw_caption(ctx: &mut Canvas2D, group: &[CaptionWord], active: Option<usize>
         let y = top + row as f64 * line_height + line_height / 2.0;
         // Right-to-left words are placed from the right.
         let order: Vec<usize> = if rtl { line.iter().rev().copied().collect() } else { line.clone() };
-        for i in order {
+        for (n, &i) in order.iter().enumerate() {
             let on = Some(i) == active;
             let said = active.is_some_and(|a| i < a);
             let speaker = group[i].speaker.as_deref().filter(|s| !s.is_empty());
@@ -4022,7 +4076,9 @@ fn draw_caption(ctx: &mut Canvas2D, group: &[CaptionWord], active: Option<usize>
             ctx.set_color(false, color);
             ctx.fill_text(&words[i], centre, y, f64::INFINITY, false);
             ctx.restore();
-            x += widths[i] + space;
+            // The gap to the next word on screen (the one after it in reading order, or before it right to left).
+            let next = order.get(n + 1).map_or(1.0, |&j| gaps[i.max(j)]);
+            x += widths[i] + next * space;
         }
     }
     ctx.restore();
@@ -4176,7 +4232,41 @@ fn size_flags(a: &Args) -> Result<(u32, u32, f64, bool, Brand)> {
     if !(fps > 0.0 && fps <= 240.0) {
         bail!("--fps is frames per second, more than 0 (e.g. 30).");
     }
-    Ok((width as u32, height as u32, fps, a.is_true("transparent"), load_brand(a.flag("brand"))?))
+    Ok((width as u32, height as u32, fps, a.is_true("transparent"), checked_brand(a.flag("brand"))?))
+}
+
+/// A brand.json, checked the way compose checks its colors: a color that is not one ("#GGGGGG", "brandred") is an
+/// error, and a key joEdit does not know ("colours") is a warning, with the closest known key.
+pub fn checked_brand(path: Option<&str>) -> Result<Brand> {
+    let brand = load_brand(path)?;
+    let Some(path) = path else { return Ok(brand) };
+    let colors = &brand.colors;
+    for (key, value) in [("background", &colors.background), ("text", &colors.text), ("primary", &colors.primary), ("accent", &colors.accent)] {
+        if parse_color(value).is_err() {
+            bail!("{path}: colors.{key} \"{value}\" is not a color. Use \"#RRGGBB\", rgb(...) or a CSS name.");
+        }
+    }
+    let raw = read_json(path)?;
+    let known: [(&str, &[&str]); 3] = [("colors", &["background", "text", "primary", "accent"]), ("fonts", &["heading", "body"]), ("logo", &[])];
+    let sections: Vec<&str> = known.iter().map(|(name, _)| *name).collect();
+    for (key, value) in raw.as_object().into_iter().flatten() {
+        match known.iter().find(|(name, _)| name == key) {
+            None => {
+                let hint = closest(key, &sections).map(|k| format!(" Did you mean \"{k}\"?")).unwrap_or_default();
+                warn(&format!("{path}: \"{key}\" is not a brand key, so it is not used.{hint} A brand has: {}.", sections.join(", ")));
+            }
+            Some((section, keys)) if !keys.is_empty() => {
+                for inner in value.as_object().into_iter().flat_map(|o| o.keys()) {
+                    if !keys.contains(&inner.as_str()) {
+                        let hint = closest(inner, keys).map(|k| format!(" Did you mean \"{k}\"?")).unwrap_or_default();
+                        warn(&format!("{path}: \"{section}.{inner}\" is not used.{hint} {section} has: {}.", keys.join(", ")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(brand)
 }
 
 // The --data file, read as JSON.
@@ -4203,7 +4293,16 @@ fn seconds_flag(a: &Args, name: &str, fallback: f64) -> Result<f64> {
 
 // Template options from the size flags.
 fn template_options(a: &Args, text: String, duration: f64) -> Result<TemplateOptions> {
-    let (width, height, fps, transparent, brand) = size_flags(a)?;
+    let (width, height, fps, transparent, mut brand) = size_flags(a)?;
+    // --font: the heading's font for this graphic (a family name, or a .ttf/.otf file), over the brand's.
+    if let Some(font) = a.flag("font").filter(|f| !f.trim().is_empty()) {
+        brand.fonts.heading = if has_extension(font, &["ttf", "otf", "ttc"]) {
+            let bytes = std::fs::read(require_file(font)?)?;
+            register_font(&bytes, None).map_err(|error| anyhow!("{font}: {error}"))?
+        } else {
+            font.to_string()
+        };
+    }
     Ok(TemplateOptions { text, subtitle: a.flag_string("subtitle"), duration: Some(duration), width: Some(width), height: Some(height), fps: Some(fps), transparent, brand: Some(brand) })
 }
 
@@ -4248,7 +4347,7 @@ fn caption_flags(a: &Args) -> Result<CaptionLayout> {
 }
 
 const SIZE: &str = "[--width 1920] [--height 1080] [--fps 30]";
-const LAYOUT: &str = "[--align left|center|right] [--position top|center|bottom] [--size N] [--color \"#fff\"] [--accent \"#7C5CFF\"]";
+const LAYOUT: &str = "[--align left|center|right] [--position top|center|bottom] [--size N] [--font \"Bebas Neue\"] [--color \"#fff\"] [--accent \"#7C5CFF\"]";
 
 pub fn commands() -> Commands {
     Commands::from([

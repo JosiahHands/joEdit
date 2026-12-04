@@ -139,6 +139,12 @@ fn gallery_shows_every_effect_and_every_transition() {
     assert!(ok_json(&["fx", "gallery", &file("fx-effects.png")])["count"].as_u64().unwrap() >= 40);
     let transitions = ok_json(&["fx", "gallery", &file("fx-transitions.png"), "--kind", "transitions", "--input", &file("fx-a.mp4")]);
     assert!(transitions["count"].as_u64().unwrap() >= 70 && transitions["made"]["width"].as_u64().unwrap() > 1000, "{transitions}");
+    // Each transition's three moments sit in a light frame, so the groups stand apart: going down the first tile's
+    // left edge, the first thing below the title is the frame, not a picture.
+    let height = transitions["made"]["height"].as_u64().unwrap() as u32;
+    let edge = rgba(&file("fx-transitions.png"), Some(&format!("1x{height}+9+0")));
+    let below_title = edge.chunks(4).find(|p| p[..3] != [0x20, 0x20, 0x20]).unwrap().to_vec();
+    assert_eq!(below_title, [0x70, 0x70, 0x78, 255]);
 }
 
 #[test]

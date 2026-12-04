@@ -433,6 +433,86 @@ fn batch_never_writes_over_the_originals_and_skips_pictures_it_cannot_read() {
 }
 
 #[test]
+fn batch_never_writes_through_links_and_gives_every_picture_its_own_name() {
+    setup();
+    let (folder, out) = (file("batch-links"), file("batch-links-out"));
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    paint(&file("batch-links/original.png"), 32, 32, |_, _| RED);
+    let before = fs::read(file("batch-links/original.png")).unwrap();
+    // The output folder already holds a hard link (and a symbolic link) to an original under the output's name.
+    fs::hard_link(file("batch-links/original.png"), file("batch-links-out/original.png")).unwrap();
+    #[cfg(unix)]
+    {
+        paint(&file("batch-links/other.png"), 32, 32, |_, _| BLUE);
+        std::os::unix::fs::symlink(file("batch-links/other.png"), file("batch-links-out/other.png")).unwrap();
+    }
+    let before_other = fs::read(file("batch-links/other.png")).ok();
+    ok(&["picture", "batch", &folder, &out, "--width", "8"]);
+    assert_eq!(fs::read(file("batch-links/original.png")).unwrap(), before, "the original was written through a hard link");
+    assert_eq!(fs::read(file("batch-links/other.png")).ok(), before_other, "the original was written through a symbolic link");
+    assert_eq!(info(&file("batch-links-out/original.png")), picture_info(8, 8, "PNG"));
+    assert!(!fs::read_dir(&out).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".joedit-")), "a temporary file was left");
+    // Names that fall back to the same name ("a.png" → "a-png.webp", the name "a-png.webp" already has) stay apart.
+    let names = picture::batch_names(&["a-png.webp".into(), "a.jpg".into(), "a.png".into(), "A.PNG".into()], Some("webp"));
+    let names: Vec<String> = names.iter().map(|(base, ending)| format!("{base}.{}", ending.as_deref().unwrap_or(""))).collect();
+    assert_eq!(names, ["a-png.webp", "a.webp", "a-png-2.webp", "A-png-3.webp"]);
+    let mixed = file("batch-same-names");
+    fs::create_dir_all(&mixed).unwrap();
+    paint(&file("batch-source.png"), 16, 16, |_, _| RED);
+    for name in ["a-png.webp", "a.jpg", "a.png"] {
+        fs::copy(file("batch-source.png"), format!("{mixed}/{name}")).unwrap(); // pictures are read by their content
+    }
+    let result = ok_json(&["picture", "batch", &mixed, &file("batch-same-names-out"), "--format", "webp"]);
+    assert_eq!(result["count"], 3);
+    assert_eq!(fs::read_dir(file("batch-same-names-out")).unwrap().count(), 3, "a picture was written over another");
+    // A picture joEdit cannot write keeps both of its possible names free (.jpg, or .png when see-through).
+    let svg = picture::batch_names(&["logo.svg".into(), "logo.png".into()], None);
+    assert_eq!(svg, [("logo".to_string(), None), ("logo-png".to_string(), Some("png".to_string()))]);
+}
+
+#[test]
+fn compose_checks_its_size_and_keys_that_do_nothing() {
+    setup();
+    let refused = |name: &str, design: serde_json::Value, words: &str| {
+        fs::write(file(name), design.to_string()).unwrap();
+        let run = cli(&["picture", "compose", &file(name), &file("x.png")]);
+        assert!(run.code == 1 && run.stderr.contains(words), "{name}: {}", run.stderr);
+    };
+    refused("neg.json", json!({ "width": -50, "height": 0.4, "layers": [] }), "at least 1 pixel");
+    refused("huge.json", json!({ "width": 100000, "height": 100, "layers": [] }), "at most 16384");
+    refused("bg-typo.json", json!({ "bakground": "#FF0000", "layers": [] }), "Did you mean \"background\"");
+    refused("shape-pic.json", json!({ "layers": [{ "image": "bg.svg", "shape": "ellipse" }] }), "\"shape\" does nothing on a picture layer");
+    refused("grad-text.json", json!({ "layers": [{ "text": "Hi", "gradient": ["red", "blue"] }] }), "\"gradient\" does nothing on a text layer");
+    refused("size0.json", json!({ "layers": [{ "text": "Hi", "size": 0 }] }), "\"size\" must be 1 or more");
+    refused("stroke.json", json!({ "layers": [{ "color": "red", "width": 10, "height": 10, "stroke": "blue", "strokeWidth": -3 }] }), "\"strokeWidth\"");
+}
+
+#[test]
+fn compose_text_boxes_stay_inside_their_width_and_svgs_stay_sharp() {
+    setup();
+    // Two boxed texts side by side: each box, padding included, stays inside x..x+width, so they never overlap.
+    let words = "Text that wraps inside its box";
+    let design = json!({
+        "width": 420, "height": 200, "background": "#FFFFFF",
+        "layers": [
+            { "text": words, "x": 0, "y": 0, "width": 200, "size": 40, "color": "#FFFFFF", "box": "#FF0000" },
+            { "text": words, "x": 220, "y": 0, "width": 200, "size": 40, "color": "#FFFFFF", "box": "#0000FF" },
+        ],
+    });
+    fs::write(file("boxes.json"), design.to_string()).unwrap();
+    ok(&["picture", "compose", &file("boxes.json"), &file("boxes.png")]);
+    assert!(mean(&file("boxes.png"), Some("20x200+200+0")) > 0.99, "a box spills past its width");
+    // A small SVG drawn 20 times bigger is drawn again at that size: its edge stays sharp (a scaled-up bitmap
+    // would be a soft ramp 20 pixels wide).
+    fs::write(file("half.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="10" height="20" fill="#000000"/><rect x="10" width="10" height="20" fill="#FFFFFF"/></svg>"##).unwrap();
+    fs::write(file("sharp.json"), json!({ "width": 400, "height": 400, "layers": [{ "image": "half.svg", "x": 0, "y": 0, "width": 400, "height": 400 }] }).to_string()).unwrap();
+    ok(&["picture", "compose", &file("sharp.json"), &file("sharp.png")]);
+    assert_eq!(pixel(&file("sharp.png"), 197, 200), "srgb(0,0,0)");
+    assert_eq!(pixel(&file("sharp.png"), 202, 200), "srgb(255,255,255)");
+}
+
+#[test]
 fn webp_keeps_see_through_parts_and_quality() {
     setup();
     paint(&file("dot-webp.png"), 64, 64, |x, y| if in_circle(x, y, 32.0, 32.0, 20.0) { RED } else { CLEAR });
