@@ -56,6 +56,8 @@ jobs:
           mkdir -p dist/joEdit
           cp lib/target/release/joedit* dist/joEdit/ 2>/dev/null || true
           rm -f dist/joEdit/*.d dist/joEdit/*.pdb
+          # Libraries the program loads from its own folder (ONNX Runtime's DirectML.dll on Windows).
+          cp lib/target/release/*.dll lib/target/release/*.so lib/target/release/*.dylib dist/joEdit/ 2>/dev/null || true
           cp -r lib/AGENTS.md lib/LICENSE lib/packs dist/joEdit/
           mkdir -p dist/joEdit/libs
           cp -r lib/libs/fonts lib/libs/raylib lib/libs/ffmpeg lib/libs/gl-transitions lib/libs/three dist/joEdit/libs/

@@ -53,7 +53,7 @@ Looking at results between steps catches most mistakes early. How often you look
 Everything works the same on all three; `doctor` shows what this computer has and the install command for anything missing, for this system.
 - **Windows:** use `.\joedit ...` from PowerShell or `joedit ...` from cmd. Paths with `C:\`, spaces or quotes are fine. Python packs need `uv` (`winget install astral-sh.uv`) and use the NVIDIA GPU through CUDA when there is one. On GPUs under 20 GB, picture `generate` keeps the model in main memory and moves each layer onto the GPU while it runs. `song` uses ACE-Step's settings for the GPU's memory (what waits in main memory, which language model) and runs its language model on PyTorch. Both report `seconds` and `vramGb` (peak GPU memory). Blender and Chrome/Edge are found in their usual install folders. JSON files saved by Windows editors (with a byte-order mark) read fine.
 - **Linux:** GPU effects (`fx`, transitions, `parallax`) need a display; on a server, run under `xvfb-run`.
-- **Apple Silicon** runs packs and models on the Metal GPU.
+- **Apple Silicon** runs packs on the Metal GPU; the built-in AI models run on the CPU.
 
 ## Commands
 `<in>` is an input file and `<out>` is a new output file.
@@ -126,7 +126,7 @@ generate <out.mp4> --prompt "..." [--image start.png] [--seconds 5] [--width 128
 ```
 - `captions` makes its own transcript (`install whisper`) when none is given. A transcript is any JSON with `{"words": [{"word", "start", "end"}]}`, so you can fix spellings in it, or write one by hand, before burning it in. Styles: `karaoke` lights each word as it is spoken, `pop` puts the spoken word on a colored tag, `bold` is big outlined capitals, `minimal` is plain subtitles on a dark box. `--speakers` gives each speaker their own color; use a transcript from `listen speakers` (its words carry a `speaker`).
 - `remove-fillers` and `remove-silence` together make a talk tight in two commands.
-- `overlay` takes a see-through PNG as it is, so a `picture cutout`, a `graphics lower-third --transparent` still or a logo all sit cleanly on the video. A video on top is silent; the main video's sound is kept.
+- `overlay` takes a see-through PNG as it is, so a `picture cutout`, a `graphics lower-third` still (always see-through) or a logo all sit cleanly on the video. A video on top is silent; the main video's sound is kept.
 - `concat` keeps the sound even when some clips have none (they get silence).
 - `blur-faces` (`install faces`) is for privacy: bystanders, kids, people who did not agree to be shown.
 - `reframe --follow` (`install cutout`) finds the subject every `--every` seconds and glides the crop along its path like a camera operator; `--smooth` is seconds of smoothing (bigger = calmer). The result includes the crop `path`. Where the subject is found is cached per clip (`.joedit-cache/follow/` next to it), so a second reframe of the same clip, or of part of it, takes a moment, and a longer range only looks at the times not seen yet. Each sample is one run of the cutout model (about 2 seconds on a laptop), so `--every 1` halves the time for slow-moving subjects. The subject is the cutout model's main subject; for another thing, use `look track` and steer the crop yourself.
@@ -522,4 +522,4 @@ Every command prints one line of JSON and exits with code 1 on failure, so any s
 for f in clips/*.mp4; do ./joedit video trim "$f" "short/$(basename "$f")" --start 0 --end 4; done
 ./joedit look sheet short/a.mp4 sheet.png
 ```
-joEdit is also a Rust library (from the source on GitHub: `joedit = { path = "joEdit/lib" }` in your Cargo.toml). Every command is a function in its area (`extract-audio` → `joedit::areas::video::extract_audio`) that returns a `Result`. Lower-level building blocks live in `core/shared.rs` (`read_frames`/`write_video` for raw RGBA frames, `draw_text` and the other Skia helpers) and `areas/fx.rs` (prepared effects and transitions, frame by frame), for frame-by-frame work of your own.
+joEdit is also a Rust library (from the source on GitHub: `joedit = { path = "joEdit/lib" }` in your Cargo.toml). Your program finds joEdit's files (fonts, FFmpeg, packs, models) through the `JOEDIT_HOME` environment variable: set it to the folder holding `packs/` and `libs/` (e.g. `joEdit/lib`) before the first call. Every command is a function in its area (`extract-audio` → `joedit::areas::video::extract_audio`) that returns a `Result`. Lower-level building blocks live in `core/shared.rs` (`read_frames`/`write_video` for raw RGBA frames, `draw_text` and the other Skia helpers) and `areas/fx.rs` (prepared effects and transitions, frame by frame), for frame-by-frame work of your own.

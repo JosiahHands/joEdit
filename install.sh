@@ -37,8 +37,9 @@ else
   python3 -m zipfile -e "$tmp/joEdit.zip" "$tmp"
 fi
 
-# Check the download before touching anything.
+# Check the download before touching anything. (Python's unzip drops the "can run" mark, so set it first.)
 new="$tmp/joEdit"
+chmod +x "$new/joedit" "$new"/libs/ffmpeg/* 2> /dev/null || true
 if [ ! -x "$new/joedit" ] || [ ! -d "$new/libs" ] || [ ! -f "$new/packs/joedit_pack.py" ]; then
   echo "The download is not a complete joEdit release: nothing was changed." >&2
   exit 1
@@ -50,6 +51,9 @@ fi
 if [ -x "$dir/joedit" ]; then action=Updated; else action=Installed; fi
 mkdir -p "$dir" "$tmp/old"
 parts="joedit libs packs AGENTS.md LICENSE"
+for lib in "$new"/*.so "$new"/*.dylib; do # libraries the program loads from its folder, if any
+  if [ -e "$lib" ]; then parts="$parts $(basename "$lib")"; fi
+done
 restore() {
   for part in $parts; do
     if [ -e "$tmp/old/$part" ]; then rm -rf "${dir:?}/$part"; mv "$tmp/old/$part" "$dir/$part"; fi

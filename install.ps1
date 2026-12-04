@@ -36,7 +36,8 @@ try {
   $action = if (Test-Path (Join-Path $dir "joedit.exe")) { "Updated" } else { "Installed" }
   $old = Join-Path $tmp "old"
   New-Item -ItemType Directory -Force -Path $dir, $old | Out-Null
-  $parts = "joedit.exe", "libs", "packs", "AGENTS.md", "LICENSE"
+  # The program's parts, including the libraries it loads from its folder (DirectML.dll).
+  $parts = @("joedit.exe", "libs", "packs", "AGENTS.md", "LICENSE") + @(Get-ChildItem -Path $new -Filter *.dll | ForEach-Object { $_.Name })
   try {
     foreach ($part in $parts) {
       if (Test-Path (Join-Path $dir $part)) { Move-Item (Join-Path $dir $part) (Join-Path $old $part) }

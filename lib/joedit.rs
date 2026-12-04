@@ -471,11 +471,31 @@ fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> Result<()> {
         fs::rename(exe, &kept)?;
         moved.push((exe.to_path_buf(), kept.clone()));
         fs::rename(incoming, exe)?;
+        // Libraries the program loads, next to it (DirectML.dll on Windows). A loaded one can be renamed, not replaced.
+        for entry in fs::read_dir(new)?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.ends_with(".dll") || name.ends_with(".so") || name.ends_with(".dylib")) {
+                continue;
+            }
+            let place = exe.with_file_name(&name);
+            if place.exists() {
+                let old = exe.with_file_name(format!("{name}.old"));
+                let _ = fs::remove_file(&old);
+                fs::rename(&place, &old)?;
+                moved.push((place.clone(), old));
+            }
+            fs::rename(entry.path(), &place)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(exe, fs::Permissions::from_mode(0o755))?;
             let _ = fs::remove_file(&kept); // a running program can be deleted on macOS and Linux
+            for (_, old) in &moved {
+                if old.to_string_lossy().ends_with(".old") {
+                    let _ = fs::remove_file(old);
+                }
+            }
         }
         Ok(())
     })();
@@ -605,11 +625,17 @@ pub fn run_joedit(argv: &[String]) -> i32 {
 }
 
 pub fn main() {
-    // An update on Windows leaves the old program as joedit.old.exe: delete it now that it is not running.
+    // An update on Windows leaves the old program and its libraries as joedit.old.exe and *.dll.old: delete them now
+    // that they are not running.
     if cfg!(windows)
         && let Ok(exe) = std::env::current_exe()
     {
         let _ = fs::remove_file(exe.with_file_name("joedit.old.exe"));
+        if let Some(Ok(entries)) = exe.parent().map(fs::read_dir) {
+            for entry in entries.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".dll.old")) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     std::process::exit(run_joedit(&argv));
