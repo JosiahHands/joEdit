@@ -1,0 +1,4 @@
+# Build into lib/target, the same folder `cargo build` in lib/ uses: the engine (Skia, ONNX Runtime ...) is
+# compiled once for both, and the test program finds joEdit's folder (lib/) above it.
+[build]
+target-dir = "lib/target"
