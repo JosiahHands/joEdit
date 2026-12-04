@@ -155,6 +155,8 @@ pub struct Part {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<Vec<Note>>, // exact notes: ["C4", beat, lengthInBeats, velocity 1-127]
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>, // "section" (default: notes' beats count from each section's start) or "song" (from the song's start)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub melody: Option<PerSection<String>>, // "E5:0.5 G5 >A5:1.5 -" (or one per section, or $motif)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chords: Option<PerSection<String>>, // the part's own chords (default: the song's harmony, per section)
@@ -331,7 +333,9 @@ pub struct Score {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swing_note: Option<u32>, // 8 (default) or 16
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tail: Option<f64>, // seconds after the music for the last notes and the reverb to ring (default 1.5)
+    pub tail: Option<f64>, // seconds after the music for the last chord and the space to ring (default 2; hall 3.5, cathedral 5, no space 1.5)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<String>, // "ring" (default: a final hit that rings out), "button" (a short final hit), "fade", "cut" (stop on the bar line)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<f64>, // the same seed plays (and sounds) the same again (default 1)
 }
@@ -339,10 +343,10 @@ pub struct Score {
 // The keys a score, part, section and drums can have (check explains any other key: usually a typo).
 const SCORE_KEYS: &[&str] = &[
     "tempo", "beatsPerBar", "bars", "key", "chords", "beatsPerChord", "motifs", "tracks", "drums", "sections", "sounds", "space", "master", "feel", "swing",
-    "swingNote", "tail", "seed",
+    "swingNote", "tail", "ending", "seed",
 ];
 const PART_KEYS: &[&str] = &[
-    "id", "instrument", "role", "notes", "melody", "chords", "rhythm", "voicing", "octave", "beatsPerChord", "start", "pickup", "length", "repeat",
+    "id", "instrument", "role", "notes", "at", "melody", "chords", "rhythm", "voicing", "octave", "beatsPerChord", "start", "pickup", "length", "repeat",
     "volume", "pan", "send", "delay", "filter", "fx", "double", "feel", "sections",
 ];
 const SECTION_KEYS: &[&str] = &["name", "bars", "chords", "beatsPerChord", "key", "drums", "energy", "into"];
@@ -414,9 +418,11 @@ pub const DRUM_SOUNDS: &[(&str, u8)] = &[
     ("clave", 75), ("woodblock", 76), ("triangle", 81),
 ];
 
-/// Drum kits (the SoundFont's kit programs).
+/// Drum kits: the SoundFont's kit programs, and two synthesized drum machines ("synth": a 909-style kit; "synth808":
+/// the same with a long 808 kick tuned to the key). The number is the General MIDI kit a .mid file names.
 pub const KITS: &[(&str, u8)] = &[
     ("standard", 0), ("room", 8), ("power", 16), ("electronic", 24), ("808", 25), ("dance", 26), ("jazz", 32), ("brush", 40), ("orchestral", 48),
+    ("synth", 24), ("synth808", 25),
 ];
 
 /// A drum style: its name, its default kit, and each drum's pattern.
@@ -428,22 +434,22 @@ pub const DRUM_STYLES: &[DrumStyle] = &[
     ("rock", "standard", &[("kick", "x.......x.x....."), ("snare", "....X.......X..."), ("hat", "x.x.x.x.x.x.x.x.")]),
     ("pop", "standard", &[("kick", "x.....x...x.....x.......x.x....."), ("snare", "....X.......X.......X.......X..."), ("hat", "x.x.x.x.x.x.x.x.")]),
     ("halftime", "standard", &[("kick", "x.........x....."), ("snare", "........X......."), ("hat", "x.x.x.x.x.x.x.x.")]),
-    ("four-on-floor", "dance", &[("kick", "x...x...x...x..."), ("clap", "....x.......x..."), ("hat", "x...x...x...x..."), ("openhat", "..x...x...x...x.")]),
-    ("house", "dance", &[("kick", "x...x...x...x..."), ("clap", "....x.......x..."), ("hat", ".xx..xx..xx..xx."), ("openhat", "..x...x...x...x.")]),
-    ("techno", "electronic", &[("kick", "x...x...x...x..."), ("clap", "....x.......x..."), ("hat", "..x...x...x...x."), ("rim", "...x.....x...x..")]),
+    ("four-on-floor", "synth", &[("kick", "x...x...x...x..."), ("clap", "....x.......x..."), ("hat", "x...x...x...x..."), ("openhat", "..x...x...x...x.")]),
+    ("house", "synth", &[("kick", "x...x...x...x..."), ("clap", "....x.......x..."), ("hat", ".xx..xx..xx..xx."), ("openhat", "..x...x...x...x.")]),
+    ("techno", "synth", &[("kick", "x...x...x...x..."), ("clap", "....x.......x..."), ("hat", "..x...x...x...x."), ("rim", "...x.....x...x..")]),
     ("disco", "standard", &[("kick", "x...x...x...x..."), ("snare", "....X.......X..."), ("hat", "x.x.x.x.x.x.x.x."), ("openhat", "..x...x...x...x.")]),
     ("hiphop", "standard", &[("kick", "x......x..x.....x.........x....."), ("snare", "....X.......X..."), ("hat", "x.x.x.x.x.x.x.xo")]),
     ("boombap", "standard", &[("kick", "x.....x...x.....x.......x.x...x."), ("snare", "....X.......X..."), ("hat", "x.x.x.x.x.x.x.x.")]),
     ("lofi", "standard", &[("kick", "x......x..x.....x.........x....."), ("snare", "....x.......x..."), ("hat", "x.xox.x.x.xox.xo")]),
-    ("trap", "808", &[("kick", "x......x...x....x.....x...x....."), ("snare", "........X......."), ("hat", "x.x.x.x.x.x.x.x.x.x.xrx.x.x.t.x.")]),
-    ("rnb", "808", &[("kick", "x......x..x.....x.....x...x....."), ("clap", "....x.......x..."), ("rim", "......x........x....x.........x."), ("hat", "x.x.x.x.x.x.x.x.")]),
+    ("trap", "synth808", &[("kick", "x......x...x....x.....x...x....."), ("snare", "........X......."), ("hat", "x.x.x.x.x.x.x.x.x.x.xrx.x.x.t.x.")]),
+    ("rnb", "synth808", &[("kick", "x......x..x.....x.....x...x....."), ("clap", "....x.......x..."), ("rim", "......x........x....x.........x."), ("hat", "x.x.x.x.x.x.x.x.")]),
     ("funk", "standard", &[("kick", "x.....x...x...x.x.x...x..x......"), ("snare", "....X..o.o..X..o....X..o.o..X.o."), ("hat", "xxxxxxxxxxxxxxxx")]),
-    ("dnb", "electronic", &[("kick", "x.........x.....x.........x....."), ("snare", "....X.......X..."), ("hat", "x.x.x.x.x.x.x.x.")]),
+    ("dnb", "synth", &[("kick", "x.........x.....x.........x....."), ("snare", "....X.......X..."), ("hat", "x.x.x.x.x.x.x.x.")]),
     ("shuffle", "standard", &[("kick", "x.....x.x.....x."), ("snare", "....X.......X..."), ("hat", "x..xx..xx..xx..x")]),
     ("ballad", "standard", &[("kick", "x.........x....."), ("rim", "....x.......x..."), ("hat", "x...x...x...x...")]),
     ("country", "standard", &[("kick", "x.......x......."), ("snare", "....X.......X..."), ("hat", "x.x.x.x.x.x.x.x."), ("rim", "..o...o...o...o.")]),
-    ("synthwave", "electronic", &[("kick", "x.......x......."), ("snare", "....X.......X..."), ("hat", "x.x.x.x.x.x.x.x."), ("openhat", "..............x.")]),
-    ("reggaeton", "electronic", &[("kick", "x...x...x...x..."), ("snare", "...x..x....x..x."), ("hat", "x.x.x.x.x.x.x.x.")]),
+    ("synthwave", "synth", &[("kick", "x.......x......."), ("snare", "....X.......X..."), ("hat", "x.x.x.x.x.x.x.x."), ("openhat", "..............x.")]),
+    ("reggaeton", "synth", &[("kick", "x...x...x...x..."), ("snare", "...x..x....x..x."), ("hat", "x.x.x.x.x.x.x.x.")]),
     ("afrobeat", "standard", &[("kick", "x......x..x....."), ("rim", "...x..x....x..x."), ("shaker", "xoxoxoxoxoxoxoxo"), ("conga", "..x...x.x..x..x.")]),
     ("bossa", "jazz", &[("kick", "x..x..x.x..x..x."), ("rim", "x..x...x..x..x.."), ("hat", "xoxoxoxoxoxoxoxo")]),
     ("jazz", "jazz", &[("ride", "x...x.x.x...x.x."), ("pedalhat", "....x.......x..."), ("kick", "o..............."), ("snare", "..........o....o..o.........o...")]),
@@ -453,7 +459,7 @@ pub const DRUM_STYLES: &[DrumStyle] = &[
 ];
 
 // How the end of the section before leads into a section.
-const INTOS: &[&str] = &["fill", "build", "riser", "stop", "none"];
+const INTOS: &[&str] = &["fill", "build", "riser", "reverse", "drop-out", "stop", "none"];
 
 // Guitar amps: filters before the distortion (what it bites on), how hard it distorts (two stages for metal),
 // and the speaker cabinet after it (which takes away the fizz that raw distortion has).
@@ -557,11 +563,17 @@ fn note_number(name: &str) -> Result<f64> {
         bail!("\"{name}\" is not a note. Use a letter, an optional # or b, and an octave, e.g. C4, F#3, Bb2.");
     };
     let octave: f64 = found[3].parse()?;
-    Ok((octave + 1.0) * 12.0 + f64::from(pitch_class(&found[1], &found[2])))
+    // B#4 is the C above B4 (72) and Cb4 the B under C4 (59): the accidental can cross into the next octave.
+    Ok((octave + 1.0) * 12.0 + f64::from(semitones_above_c(&found[1], &found[2])))
 }
 
 // A note letter and accidental as a pitch class (C = 0 … B = 11).
 fn pitch_class(letter: &str, accidental: &str) -> i32 {
+    semitones_above_c(letter, accidental).rem_euclid(12)
+}
+
+// Semitones from C of the same octave (Cb = -1, B# = 12).
+fn semitones_above_c(letter: &str, accidental: &str) -> i32 {
     let step: i32 = match letter.to_ascii_uppercase().as_str() {
         "C" => 0,
         "D" => 2,
@@ -576,7 +588,14 @@ fn pitch_class(letter: &str, accidental: &str) -> i32 {
         "b" => -1,
         _ => 0,
     };
-    (step + shift).rem_euclid(12)
+    step + shift
+}
+
+// A MIDI note as a name for messages ("F5 (77)").
+fn note_name(pitch: f64) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+    let p = pitch.round() as i32;
+    format!("{}{} ({p})", NAMES[p.rem_euclid(12) as usize], p.div_euclid(12) - 1)
 }
 
 // Chord shapes: semitones above the root.
@@ -615,6 +634,17 @@ const CHORD_SHAPES: &[(&str, &[i32])] = &[
     ("7b13", &[0, 4, 7, 10, 20]),
     ("7alt", &[0, 4, 10, 13, 20]),
     ("maj7#11", &[0, 4, 7, 11, 18]),
+    ("maj7#5", &[0, 4, 8, 11]),
+    ("mmaj9", &[0, 3, 7, 11, 14]),
+    ("add13", &[0, 4, 7, 21]),
+    ("9#11", &[0, 4, 7, 10, 14, 18]),
+    ("13b9", &[0, 4, 7, 10, 13, 21]),
+    ("13#11", &[0, 4, 7, 10, 18, 21]),
+    ("13sus4", &[0, 5, 7, 10, 14, 21]),
+    ("7b9b13", &[0, 4, 7, 10, 13, 20]),
+    ("7#9b13", &[0, 4, 7, 10, 15, 20]),
+    ("7#5#9", &[0, 4, 8, 10, 15]),
+    ("7b9#11", &[0, 4, 7, 10, 13, 18]),
     ("11", &[0, 7, 10, 14, 17]),
     ("m11", &[0, 3, 7, 10, 14, 17]),
     ("13", &[0, 4, 7, 10, 14, 21]),
@@ -660,25 +690,49 @@ fn chord_suffix(suffix: &str) -> String {
         "+7" | "7+" | "7#5" => Some("aug7"),
         "sus" => Some("sus4"),
         "2" | "add2" => Some("add9"),
+        "add4" => Some("add11"),
+        "add6" => Some("6"),
         _ => None,
     };
     if let Some(name) = whole {
         return name.to_string();
     }
-    // Prefixes: mM7, minmaj7, m(maj7) → mmaj7; min7, -7 → m7; M7, ma7, maj7, j7 → maj7.
-    for (from, to) in [("mM", "mmaj"), ("minmaj", "mmaj"), ("mmaj", "mmaj"), ("min", "m"), ("-", "m"), ("maj", "maj"), ("ma", "maj"), ("M", "maj"), ("j", "maj")] {
+    // Prefixes: mM7, minmaj7, m(maj7) → mmaj7; min7, mi7, -7 → m7; M7, ma7, maj7, j7 → maj7. "ma" only before a
+    // number (Cma7), so Cmadd9 stays a minor add9.
+    let starts_number = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
+    for (from, to) in [("mM", "mmaj"), ("minmaj", "mmaj"), ("mmaj", "mmaj"), ("min", "m"), ("mi", "m"), ("-", "m"), ("maj", "maj"), ("ma", "maj"), ("M", "maj"), ("j", "maj")] {
         if let Some(rest) = s.strip_prefix(from) {
+            if from == "ma" && !starts_number(rest) {
+                continue;
+            }
             s = format!("{to}{rest}");
             break;
         }
+    }
+    // Inside the name: -5 / -9 / -13 mean flat, +5 / +9 / +11 sharp (C7-9, Cm7-5, C7+9); "sus" after a 7, 9 or 13
+    // means sus4 (C7sus, C9sus).
+    for (from, to) in [("-5", "b5"), ("-9", "b9"), ("-13", "b13"), ("+5", "#5"), ("+9", "#9"), ("+11", "#11")] {
+        s = s.replace(from, to);
+    }
+    if let Some(head) = s.strip_suffix("sus").filter(|h| h.ends_with(['7', '9', '3'])) {
+        s = format!("{head}sus4");
     }
     match s.as_str() {
         "maj" => String::new(),
         "maj6" => "6".to_string(),
         "majadd9" => "add9".to_string(),
         "maj69" => "69".to_string(),
+        "madd2" => "madd9".to_string(),
+        "majadd13" => "add13".to_string(),
+        "7#5" => "aug7".to_string(),
+        "#5" => "aug".to_string(),
         _ => s,
     }
+}
+
+// "N.C." (no chord): the band rests there, the drums play on.
+fn no_chord(name: &str) -> bool {
+    matches!(name.to_ascii_uppercase().as_str(), "N.C." | "NC" | "N.C" | "N/C")
 }
 
 // "Am7" → its root and tones. "C/E" puts E in the bass; "C6/9" is a six-nine chord (no bass note).
@@ -689,7 +743,7 @@ fn parse_chord(name: &str) -> Result<Chord> {
         Some((chord, bass)) if BASS.is_match(bass) => (chord, Some(bass)),
         _ => (name, None),
     };
-    let explain = || anyhow!("\"{name}\" is not a chord I know. Examples: C, Am, G7, Fmaj7, Dm9, Bm7b5, E7b9, Cdim7, G13, Esus4, Cadd9, C6/9, C/E. See: {CLI} music instruments");
+    let explain = || anyhow!("\"{name}\" is not a chord I know. Examples: C, Am, G7, Fmaj7, Dm9, Bm7b5, E7b9, Cdim7, G13, Esus4, C7sus, Cadd9, Cmadd9, C6/9, C/E, N.C. (no chord). See: {CLI} music instruments");
     let found = CHORD.captures(chord).ok_or_else(explain)?;
     let suffix = chord_suffix(&found[3]);
     let tones = CHORD_SHAPES.iter().find(|(n, _)| *n == suffix).map(|(_, t)| t.to_vec()).ok_or_else(explain)?;
@@ -1148,17 +1202,25 @@ struct ChordAt {
 }
 
 // A chord line, once through: "Am F C G" (each chord `per_chord` beats) or with bar lines "C G/B | Am7 | F . G ."
-// (each bar shared by its chords; "." holds the chord before). Answers the chords from beat 0 and the line's length.
+// (each bar shared by its chords; "." holds the chord before; "N.C." is no chord: the band rests). Answers the
+// chords from beat 0 and the line's length.
 fn chord_line(text: &str, beats_per_bar: f64, per_chord: f64) -> Result<(Vec<ChordAt>, f64)> {
     let mut chords: Vec<ChordAt> = Vec::new();
     let mut at = 0.0;
+    let mut resting = false; // after an N.C., "." holds the rest
+    let mut names = 0;
     let mut place = |name: &str, length: f64, at: &mut f64| -> Result<()> {
+        names += 1;
         if name == "." || name == "-" {
             match chords.last_mut() {
+                _ if resting => {}
                 Some(last) => last.length += length,
                 None => bail!("\"{text}\" starts with \".\": there is no chord to hold yet."),
             }
+        } else if no_chord(name) {
+            resting = true;
         } else {
+            resting = false;
             chords.push(ChordAt { beat: *at, length, chord: parse_chord(name)? });
         }
         *at += length;
@@ -1176,7 +1238,7 @@ fn chord_line(text: &str, beats_per_bar: f64, per_chord: f64) -> Result<(Vec<Cho
             place(name, per_chord, &mut at)?;
         }
     }
-    if chords.is_empty() {
+    if names == 0 {
         bail!("\"chords\" is empty: write chord names like \"Am F C G\".");
     }
     Ok((chords, at))
@@ -1200,7 +1262,7 @@ fn loop_chords(line: &[ChordAt], length: f64, from: f64, to: f64) -> Vec<ChordAt
 
 // The chord sounding at a beat.
 fn chord_at(windows: &[ChordAt], beat: f64) -> Option<usize> {
-    windows.iter().rposition(|w| w.beat <= beat + 1e-6).filter(|&k| beat < windows[k].beat + windows[k].length - 1e-6 || k + 1 == windows.len())
+    windows.iter().rposition(|w| w.beat <= beat + 1e-6).filter(|&k| beat < windows[k].beat + windows[k].length - 1e-6)
 }
 
 // ---------- Voicing: which notes of a chord, and where ----------
@@ -1255,6 +1317,15 @@ fn voicing_tones(chord: &Chord, kind: Voicing, size: usize, has_bass: bool) -> V
         }
         _ => {}
     }
+    // A major 7th chord over a bass that plays its root: the root is left out of the hands (a root a half step over
+    // the 7th sounds like a wrong note); the 9th fills in for it.
+    let major_seventh = chord.tones.contains(&11) && chord.third() == Some(4);
+    if major_seventh && has_bass && tones.len() >= 4 && !matches!(kind, Voicing::Shell) {
+        tones.retain(|t| *t != 0);
+        if tones.len() < size && !tones.iter().any(|t| t % 12 == 2) {
+            tones.push(14);
+        }
+    }
     // Too many: leave out the (perfect) fifth, then the root when a bass plays it, then the 11th on a major chord.
     let drops: [&dyn Fn(i32) -> bool; 3] = [&|t| t == 7, &|t| t == 0 && has_bass, &|t| t == 17 && chord.third() == Some(4)];
     for drop in drops {
@@ -1268,11 +1339,12 @@ fn voicing_tones(chord: &Chord, kind: Voicing, size: usize, has_bass: bool) -> V
     while tones.len() > size {
         tones.pop(); // the highest extension
     }
-    // Too few: double the root, then the fifth (never the third).
+    // Too few: double the root, then the fifth (never the third; never the root of a major 7th over its bass).
     let mut k = 0;
     while tones.len() < size && k < 4 {
         let double = [12, 7, 19, 24][k];
-        if chord.tones.contains(&(double % 12)) || double % 12 == 0 {
+        let root_left_out = double % 12 == 0 && major_seventh && has_bass;
+        if !root_left_out && (chord.tones.contains(&(double % 12)) || double % 12 == 0) {
             tones.push(double);
         }
         k += 1;
@@ -1434,10 +1506,20 @@ fn voice_chord(chord: &Chord, kind: Voicing, size: usize, low: f64, high: f64, c
                 cost += 4.0;
             }
             if gap == 1.0 {
-                cost += 0.6;
+                cost += 1.5;
             }
             if gap == 0.0 {
                 cost += 8.0;
+            }
+        }
+        // A half step between the top two voices is heard as a wrong note (Ab4 over G4 on Abmaj7), and so is a
+        // minor 9th above any lower voice.
+        if v.len() >= 2 && v[v.len() - 1] - v[v.len() - 2] == 1.0 {
+            cost += 8.0;
+        }
+        for (i, a) in v.iter().enumerate() {
+            if v[i + 1..].iter().any(|b| b - a == 13.0) {
+                cost += 4.0;
             }
         }
         let span = v[v.len() - 1] - v[0];
@@ -1575,13 +1657,23 @@ struct Span {
     energy: f64,
     has_drums: bool,
     harmony: Vec<ChordAt>,
+    has_chords: bool, // the section (or the song) writes chords (an all-"N.C." section has none to play, on purpose)
     key: Option<Key>,
+}
+
+// The beats in a bar, checked (a 0 or negative bar would loop forever or divide by zero).
+fn bar_beats(score: &Score) -> Result<f64> {
+    let beats = score.beats_per_bar.unwrap_or(4.0);
+    if !(beats.is_finite() && beats > 0.0 && beats <= 32.0) {
+        bail!("\"beatsPerBar\" is the number of quarter-note beats in a bar: 4 (4/4), 3 (3/4), 2 (2/4, or 6/8 with :1/3 notes), 5, 7 …; got {}.", js(beats));
+    }
+    Ok(beats)
 }
 
 // Where each section starts (in beats), how it is led into and its chords. None when the score has no sections.
 fn arrangement(score: &Score) -> Result<Option<Vec<Span>>> {
     let Some(sections) = &score.sections else { return Ok(None) };
-    let beats_per_bar = score.beats_per_bar.unwrap_or(4.0);
+    let beats_per_bar = bar_beats(score)?;
     if sections.is_empty() {
         bail!("\"sections\" is a list, e.g. [{{\"name\": \"verse\", \"bars\": 8}}, {{\"name\": \"chorus\", \"bars\": 8}}].");
     }
@@ -1608,6 +1700,7 @@ fn arrangement(score: &Score) -> Result<Option<Vec<Span>>> {
             None => "none".to_string(),
         };
         let beats = section.bars * beats_per_bar;
+        let has_chords = section.chords.is_some() || score.chords.is_some();
         let harmony = match section.chords.as_deref().or(score.chords.as_deref()) {
             Some(text) => {
                 let per_chord = section.beats_per_chord.or(score.beats_per_chord).unwrap_or(beats_per_bar);
@@ -1620,7 +1713,7 @@ fn arrangement(score: &Score) -> Result<Option<Vec<Span>>> {
             Some(key) => Some(parse_key(key)?),
             None => song_key.clone(),
         };
-        spans.push(Span { name: section.name.clone(), bars: section.bars, drums: section.drums.clone(), start, beats, into, energy, has_drums, harmony, key });
+        spans.push(Span { name: section.name.clone(), bars: section.bars, drums: section.drums.clone(), start, beats, into, energy, has_drums, harmony, has_chords, key });
         start += beats;
     }
     Ok(Some(spans))
@@ -1775,7 +1868,10 @@ fn place_phrase(phrase: &Phrase, from: f64, to: f64, origin: f64, beats_per_bar:
             } else {
                 0.92
             };
-            let length = (tone.length * held).min(to - beat).max(0.05);
+            // A note is cut at the end of its stretch, except a last note slurred into the next section ("C5:2_"):
+            // it is tied over the bar line.
+            let tied = tone.legato && k + 1 == phrase.tones.len();
+            let length = if tied { tone.length } else { (tone.length * held).min(to - beat).max(0.05) };
             for pitch in &tone.pitches {
                 events.push(Event { beat, length, pitch: *pitch, velocity: velocity.clamp(1.0, 127.0) });
             }
@@ -1826,6 +1922,7 @@ struct Comping<'a> {
     lead: &'a [Event],
     has_bass: bool,
     key: Option<&'a Key>,
+    after: Option<&'a Chord>, // the first chord of the next section (a walking bass leads into it)
 }
 
 // A part's memory between chords: its last voicing and last bass note.
@@ -1834,6 +1931,7 @@ struct Hands {
     voicing: Vec<f64>,
     bass: Option<f64>,
     changes: usize,
+    roof: Option<f64>, // the highest note the chords may reach here (under the melody)
 }
 
 // The register a part's chords sit in (lowest, highest) and its bass range.
@@ -1892,6 +1990,7 @@ fn voiced(c: &Comping, hands: &mut Hands, window: &ChordAt, pattern: &str) -> Re
     let roof = ceiling(c.lead, window.beat, window.beat + window.length).filter(|r| *r >= low + 10.0);
     let notes = voice_chord(&window.chord, kind, size, low, high, roof, &hands.voicing, c.has_bass);
     hands.voicing = notes.clone();
+    hands.roof = Some(roof.unwrap_or(high).max(notes.last().copied().unwrap_or(high)));
     Ok(notes)
 }
 
@@ -2002,6 +2101,13 @@ fn play_harmony(c: &Comping, hands: &mut Hands, windows: &[ChordAt], rhythm: &st
                     let root = bass_note(c, hands, w.chord.bass_class());
                     let tone = |interval: i32| bass_note(c, hands, w.chord.root + interval);
                     let pitch = match ch {
+                        // A pattern that climbs to the octave (R 5 8 5) takes the fifth above the root, so the line
+                        // rocks within the octave instead of jumping a 12th each way.
+                        '5' if chars.contains(&'8') => {
+                            let (_, high) = part_range(c.plan);
+                            let above = root + f64::from(w.chord.fifth());
+                            if above <= high + 2.0 { above } else { above - 12.0 }
+                        }
                         '5' => {
                             let fifth = tone(w.chord.fifth());
                             if fifth < root { fifth } else { (fifth).min(root + 7.0 + 12.0) }
@@ -2061,7 +2167,11 @@ fn play_harmony(c: &Comping, hands: &mut Hands, windows: &[ChordAt], rhythm: &st
                     };
                     if let Some(digit) = ch.to_digit(10) {
                         let index = (digit as usize).saturating_sub(1);
-                        let pitch = notes[index % notes.len()] + 12.0 * (index / notes.len()) as f64;
+                        let mut pitch = notes[index % notes.len()] + 12.0 * (index / notes.len()) as f64;
+                        // A digit past the voicing's top wraps up an octave, but never over the melody's floor.
+                        if index >= notes.len() && hands.roof.is_some_and(|roof| pitch > roof) {
+                            pitch -= 12.0;
+                        }
                         let velocity = if accent > 0.0 { 82.0 } else { 72.0 };
                         events.push(Event { beat: at, length, pitch, velocity: velocity + soft });
                     } else {
@@ -2130,7 +2240,7 @@ fn lock_to_kick(c: &Comping, hands: &mut Hands, windows: &[ChordAt], name: &str,
         let last_in_bar = hits.get(n + 1).is_none_or(|h| *h >= bar_end - 1e-6);
         let bar = ((t - c.origin) / c.beats_per_bar).floor() as i64;
         let (_, high) = part_range(c.plan);
-        let pitch = if c.energy >= 4.0 && last_in_bar && bar % 2 == 1 && t > bar_end - c.beats_per_bar + 0.1 && root + 12.0 <= high + 2.0 && !eight08 { root + 12.0 } else { root };
+        let lift = c.energy >= 4.0 && last_in_bar && bar % 2 == 1 && t > bar_end - c.beats_per_bar + 0.1 && root + 12.0 <= high + 2.0 && !eight08;
         let accent = metric_accent(t, c.origin, c.beats_per_bar);
         // The walk into the next chord: the last 8th before the change, when the kick leaves it free.
         let mut walk = None;
@@ -2150,6 +2260,12 @@ fn lock_to_kick(c: &Comping, hands: &mut Hands, windows: &[ChordAt], name: &str,
         if change.is_some_and(|ch| ch <= next) {
             hands.changes += 1;
         }
+        // The lift goes up only where the line can come back down within a 9th (and not when a walk-up leads on).
+        let next_root = match (change, windows.get(k + 1)) {
+            (Some(ch), Some(nw)) if ch <= next + 1e-6 => bass_note(c, hands, nw.chord.bass_class()),
+            _ => root,
+        };
+        let pitch = if lift && walk.is_none() && root + 12.0 - next_root <= 14.0 { root + 12.0 } else { root };
         let length = if eight08 { end - t + if walk.is_none() && change.is_none_or(|ch| ch > next + 1e-6) { 0.03 } else { 0.0 } } else { (end - t) * 0.9 };
         events.push(Event { beat: t, length: length.max(0.1), pitch, velocity: 96.0 + accent });
         events.extend(walk);
@@ -2157,47 +2273,174 @@ fn lock_to_kick(c: &Comping, hands: &mut Hands, windows: &[ChordAt], name: &str,
     events
 }
 
-// A walking bass: quarter notes, the root on the chord, chord tones and steps through it, and a half step into
-// the next chord's root on its last beat (from above and below in turn).
+// The scale a chord implies (pitch classes above its root, sorted): its own tones, and between them the steps a
+// player would pass through: a b9 on b9 and altered chords, a natural 9 otherwise; the 4th (a #11 when the chord
+// has one, the b5 of a half-diminished chord as its own tone); the 6th from the chord, else from the key.
+fn chord_scale(chord: &Chord, key: Option<&Key>) -> Vec<i32> {
+    let tones: Vec<i32> = chord.tones.iter().map(|t| t.rem_euclid(12)).collect();
+    let has = |t: i32| tones.contains(&t);
+    let in_key = |t: i32| key.is_none_or(|k| k.scale.contains(&(chord.root + t - k.tonic).rem_euclid(12)));
+    let third = chord.third().unwrap_or(if has(5) { 5 } else { 2 });
+    let seventh = chord.seventh().unwrap_or(if third == 4 && in_key(11) && !in_key(10) { 11 } else { 10 });
+    let sixth = if has(8) || (in_key(8) && !in_key(9)) { 8 } else { 9 };
+    let mut scale = tones.clone();
+    scale.extend([0, 2, third, 5, chord.fifth(), sixth, seventh]);
+    scale.sort();
+    scale.dedup();
+    // Never a step a half step above a chord tone (an avoid note), except the b9 of a dominant chord.
+    let dominant = has(4) && has(10);
+    scale.retain(|s| has(*s) || !has((s - 1).rem_euclid(12)) || (*s == 1 && dominant));
+    scale
+}
+
+// The pitches of some pitch classes (above a root) inside low..high.
+fn pitches_of(root: i32, classes: &[i32], low: f64, high: f64) -> Vec<f64> {
+    let mut out: Vec<f64> = (low.ceil() as i32..=high.floor() as i32).filter(|n| classes.contains(&(n - root).rem_euclid(12))).map(f64::from).collect();
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+// A walking bass, written one chord at a time like a player walks: a chord tone on the beat the chord arrives
+// (and on beat 3 of a four-beat chord), passing notes from the chord's scale that step between them, and on the
+// last beat a note a step (a half step, or a scale step) from the next chord's root, on the side the line comes
+// from. The line stays between E1 and C4, takes the next root where the line already is (no octave jumps), and
+// its shape changes from chord to chord with the seed: up, down, arpeggiated, or the root repeated.
 fn walking(c: &Comping, hands: &mut Hands, windows: &[ChordAt], from: f64, to: f64) -> Vec<Event> {
+    let shift = c.plan.part.octave.map_or(0.0, |o| (o - 2.0) * 12.0);
+    let (instrument_low, instrument_high) = instrument_range(&c.plan.source);
+    let low = (28.0 + shift).max(instrument_low);
+    let high = (57.0 + shift).min(instrument_high).max(low + 12.0);
+    let center = (low + high) / 2.0;
+    let mut random = Random::new(c.plan.seed + c.origin * 7.0 + 3.0);
+    let nearest = |pitches: &[f64], to: f64| pitches.iter().copied().min_by(|a, b| (a - to).abs().total_cmp(&(b - to).abs()));
     let mut events = Vec::new();
+    let mut previous = hands.bass;
     for (k, w) in windows.iter().enumerate() {
         let start = w.beat.max(from);
         let end = (w.beat + w.length).min(to);
-        let count = ((end - start) / 1.0).round().max(1.0) as usize;
-        let root = bass_note(c, hands, w.chord.bass_class());
-        let (low, high) = part_range(c.plan);
-        let next = windows.get(k + 1).map(|n| bass_note(c, hands, n.chord.bass_class()));
-        let third = f64::from(w.chord.third().unwrap_or(4));
-        let fifth = f64::from(w.chord.fifth());
-        let up = root + fifth + 3.0 <= high;
-        let line: Vec<f64> = match count {
-            1 => vec![root],
-            2 => vec![root, root + if up { fifth } else { fifth - 12.0 }],
-            3 => vec![root, root + if up { third } else { third - 12.0 }, root + if up { fifth } else { fifth - 12.0 }],
-            _ => {
-                let mut l = vec![root, root + if up { 2.0 } else { -1.0 }, root + if up { third } else { third - 12.0 }, root + if up { fifth } else { fifth - 12.0 }];
-                let tones: Vec<f64> = w.chord.tones.iter().map(|t| root + f64::from(t % 12)).collect();
-                while l.len() < count {
-                    l.push(tones[l.len() % tones.len()]);
-                }
-                l
-            }
+        let count = (end - start).round().max(1.0) as usize;
+        let root = w.chord.root;
+        let tones: Vec<i32> = w.chord.tones.iter().map(|t| t.rem_euclid(12)).chain([(w.chord.bass_class() - root).rem_euclid(12)]).collect();
+        let scale = chord_scale(&w.chord, c.key);
+        let tone_pitches = pitches_of(root, &tones, low, high);
+        let scale_pitches = pitches_of(root, &scale, low, high);
+        // The chord's own bass note, where the line already is (or a little under the middle to start).
+        let firsts = pitches_of(w.chord.bass_class(), &[0], low, high);
+        let near = previous.unwrap_or(center - 3.0);
+        let first = nearest(&firsts, near).unwrap_or(low);
+        let mut line = vec![first];
+        // The next chord: in this stretch, else the first chord of the next section.
+        let next_chord = match windows.get(k + 1) {
+            Some(n) if n.beat < to - 1e-6 => Some(&n.chord),
+            Some(_) => None,
+            None => c.after,
         };
+        // Where the next chord starts: its bass note nearest this one (kept near the middle of the range).
+        let next = next_chord.map(|n| {
+            let options = pitches_of(n.bass_class(), &[0], low, high);
+            options.iter().copied().min_by(|a, b| ((a - first).abs() + 0.3 * (a - center).abs()).total_cmp(&((b - first).abs() + 0.3 * (b - center).abs()))).unwrap_or(first)
+        });
+        if count >= 2 {
+            let shape = (random.next() * 4.0) as usize; // 0 stepwise, 1 arpeggio, 2 root repeated, 3 the other way round
+            let approach = next.map(|target| {
+                // From below when the line climbs to it (or the contour goes up), from above when it falls.
+                let from_below = if (target - first).abs() > 2.0 { target > first } else { shape != 3 };
+                let chromatic = random.next() < 0.5;
+                let step = if chromatic {
+                    1.0
+                } else {
+                    // A scale step of the next chord (one or two semitones).
+                    let next_scale = next_chord.map(|n| chord_scale(n, c.key)).unwrap_or_default();
+                    let class = |p: f64| (p as i32 - next_chord.map_or(0, |n| n.root)).rem_euclid(12);
+                    let candidate = if from_below { target - 2.0 } else { target + 2.0 };
+                    if next_scale.contains(&class(candidate)) { 2.0 } else { 1.0 }
+                };
+                let a = if from_below { target - step } else { target + step };
+                if a < low || a > high { if from_below { target + 1.0 } else { target - 1.0 } } else { a }
+            });
+            let last = approach.unwrap_or_else(|| {
+                // The song's (or section's) last chord: settle on a chord tone near the root.
+                nearest(&tone_pitches.iter().copied().filter(|p| *p != first).collect::<Vec<_>>(), first - 3.0).unwrap_or(first)
+            });
+            // The notes between: beat 3 of a four-beat chord is a chord tone between the first note and the approach;
+            // the others step from the chord's scale.
+            let middle = count - 2;
+            let mut inner: Vec<f64> = Vec::new();
+            if middle > 0 {
+                let goal = last;
+                let toward = |pool: &[f64], from: f64, avoid: f64| -> Option<f64> {
+                    // The pitch of the pool between `from` and the goal (or just past `from` in the line's direction),
+                    // closest to halfway.
+                    let (a, b) = if goal >= from { (from, goal) } else { (goal, from) };
+                    let between: Vec<f64> = pool.iter().copied().filter(|p| *p > a + 0.5 && *p < b - 0.5 && *p != avoid).collect();
+                    nearest(&between, (from + goal) / 2.0).or_else(|| {
+                        let up = goal >= from;
+                        pool.iter().copied().filter(|p| (if up { *p > from } else { *p < from }) && (p - from).abs() <= 5.0 && *p != avoid).min_by(|x, y| (x - from).abs().total_cmp(&(y - from).abs()))
+                    })
+                };
+                match (shape, middle) {
+                    (2, _) => {
+                        // The root again, then a chord tone toward the approach.
+                        inner.push(first);
+                        while inner.len() < middle {
+                            let at = *inner.last().unwrap_or(&first);
+                            inner.push(toward(&tone_pitches, at, at).unwrap_or(at));
+                        }
+                    }
+                    (1, _) => {
+                        // An arpeggio: chord tones climbing (or falling) toward the approach.
+                        let mut at = first;
+                        while inner.len() < middle {
+                            let n = toward(&tone_pitches, at, at).unwrap_or(at);
+                            inner.push(n);
+                            at = n;
+                        }
+                    }
+                    (_, 1) => inner.push(toward(&tone_pitches, first, first).or_else(|| toward(&scale_pitches, first, first)).unwrap_or(first)),
+                    _ => {
+                        // Stepwise: a scale step, then a chord tone on beat 3, steps after it.
+                        let mut at = first;
+                        while inner.len() < middle {
+                            let on_three = (inner.len() + 1).is_multiple_of(2);
+                            let pool = if on_three { &tone_pitches } else { &scale_pitches };
+                            let n = toward(pool, at, at).or_else(|| toward(&tone_pitches, at, at)).unwrap_or(at);
+                            inner.push(n);
+                            at = n;
+                        }
+                    }
+                }
+                // Beat 3 is a chord tone in every shape.
+                if inner.len() >= 2 && !tones.contains(&(inner[1] as i32 - root).rem_euclid(12)) {
+                    inner[1] = nearest(&tone_pitches, inner[1]).unwrap_or(inner[1]);
+                }
+            }
+            line.extend(inner);
+            line.push(last);
+        }
+        // No leap wider than a 9th: a note too far from the one before moves an octave toward it.
+        for i in 1..line.len() {
+            while line[i] - line[i - 1] > 14.0 && line[i] - 12.0 >= low {
+                line[i] -= 12.0;
+            }
+            while line[i - 1] - line[i] > 14.0 && line[i] + 12.0 <= high {
+                line[i] += 12.0;
+            }
+        }
         for (i, pitch) in line.iter().enumerate() {
             let beat = start + i as f64;
             if beat >= end - 1e-6 {
                 break;
             }
-            let last = i + 1 == count;
-            let pitch = match (last, next) {
-                (true, Some(target)) if count > 1 => target + if k % 2 == 0 { -1.0 } else { 1.0 },
-                _ => *pitch,
+            let velocity = match i {
+                0 => 92.0,
+                2 => 86.0,
+                _ if i + 1 == line.len() => 78.0,
+                _ => 82.0,
             };
-            let pitch = pitch.clamp(low, high + 2.0);
-            events.push(Event { beat, length: 0.92, pitch, velocity: if i == 0 { 92.0 } else { 82.0 } });
+            events.push(Event { beat, length: 0.92, pitch: *pitch, velocity });
         }
-        hands.bass = Some(root);
+        previous = line.last().copied();
+        hands.bass = previous; // the next section's walk starts from where this one went
     }
     events
 }
@@ -2242,9 +2485,14 @@ fn pattern_hits(pattern: &[(String, String)], start: f64, bars: f64, beats_per_b
             continue;
         }
         let total = (bars * beats_per_bar * 4.0).round() as usize;
+        // A pattern of whole 4/4 bars is read bar by bar, like the comping patterns: in 3/4 each bar uses the first 12
+        // steps of each 16, so the downbeat stays on beat 1 instead of walking through the bar.
+        let per_bar = (beats_per_bar * 4.0).round() as usize;
+        let by_bar = steps.len().is_multiple_of(16) && per_bar != 16 && per_bar > 0;
         for step in 0..total {
             let at = start + step as f64 / 4.0;
-            let c = steps[step % steps.len()];
+            let index = if by_bar { (step / per_bar * 16 + (step % per_bar) % 16) % steps.len() } else { step % steps.len() };
+            let c = steps[index];
             let base = match c {
                 'x' => 100.0,
                 'X' => 122.0,
@@ -2378,6 +2626,129 @@ fn phrase_drums(mut events: Vec<Event>, start: f64, bars: f64, beats_per_bar: f6
     events
 }
 
+// The kind of drummer a style asks for, which decides how it fills into a new section.
+fn style_family(style: &str) -> &'static str {
+    match style {
+        "funk" => "funk",
+        "hiphop" | "boombap" | "lofi" => "hiphop",
+        "trap" | "rnb" => "trap",
+        "house" | "four-on-floor" | "techno" | "dnb" | "reggaeton" => "electronic",
+        "jazz" | "brushes" | "bossa" => "jazz",
+        "cinematic" => "cinematic",
+        "afrobeat" => "world",
+        _ => "rock",
+    }
+}
+
+// What a fill clears out of the groove before it plays.
+#[derive(Clone, Copy, PartialEq)]
+enum Clear {
+    All,          // everything
+    KeepKick,     // everything but the kick on the beat
+    Kit,          // kick, snare and toms (the cymbals and hats ride on)
+    Hats,         // only the hats (a hat roll takes their place)
+    KickAndSnare, // a kick-out: the kick and snare leave, the hats stay
+    Kicks,        // the kick (an 808 drop-out)
+}
+
+fn clear_drums(events: &mut Vec<Event>, from: f64, to: f64, what: Clear) {
+    let kit = ["kick", "kick2", "snare", "snare2", "rim", "clap", "hightom", "midtom", "lowtom", "floortom"];
+    events.retain(|e| {
+        let inside = e.beat >= from - 1e-6 && e.beat < to - 1e-6;
+        let named = |names: &[&str]| names.iter().any(|n| drum(n) == e.pitch);
+        !inside
+            || match what {
+                Clear::All => false,
+                Clear::KeepKick => e.pitch == drum("kick") && (e.beat % 1.0).abs() < 1e-6,
+                Clear::Kit => !named(&kit),
+                Clear::Hats => !is_hat(e.pitch),
+                Clear::KickAndSnare => !named(&["kick", "kick2", "snare", "snare2", "clap"]),
+                Clear::Kicks => !named(&["kick", "kick2"]),
+            }
+    });
+}
+
+// Hits in even steps over the last `length` beats before a section: each named by `name(i, count)`, rising from
+// `soft` to `loud`.
+fn run_of(length: f64, step: f64, soft: f64, loud: f64, name: impl Fn(usize, usize) -> &'static str) -> Vec<Event> {
+    let count = (length / step).round() as usize;
+    (0..count).map(|i| Event { beat: -length + i as f64 * step, length: step.min(0.25), pitch: drum(name(i, count)), velocity: soft + (loud - soft) * i as f64 / count.max(1) as f64 }).collect()
+}
+
+// One drum hit, timed from the section's start.
+fn hit_at(beat: f64, name: &str, velocity: f64) -> Event {
+    Event { beat, length: 0.25, pitch: drum(name), velocity }
+}
+
+// A fill into the next section, chosen (seeded) from what drummers of this family play, longer for a bigger lift:
+// (where it starts, in beats before the section; what it clears; its hits, timed from the section's start).
+fn transition_fill(family: &str, lift: f64, beats_per_bar: f64, random: &mut Random) -> (f64, Clear, Vec<Event>) {
+    let length = if lift >= 3.0 && matches!(family, "rock" | "cinematic") { beats_per_bar.min(4.0) } else if lift >= 1.0 { 2.0 } else { 1.0 };
+    let shape = (random.next() * 3.0) as usize;
+    let toms = ["snare", "hightom", "midtom", "floortom"];
+    let (clear, hits) = match (family, shape) {
+        ("rock", 0) => (Clear::KeepKick, run_of(length, 0.25, 84.0, 112.0, |i, n| toms[(i * 4 / n).min(3)])),
+        ("rock", 1) => (Clear::KeepKick, run_of(length, 0.5, 80.0, 104.0, |i, n| if i * 2 < n { "snare" } else { ["hightom", "midtom", "lowtom", "floortom"][(i * 4 / n).min(3)] })),
+        ("rock", _) => (Clear::KeepKick, run_of(length, 1.0 / 3.0, 82.0, 110.0, |i, _| ["snare", "hightom", "floortom"][i % 3])),
+        ("funk", 0) => (Clear::KeepKick, run_of(length, 0.25, 50.0, 104.0, |i, _| if i % 4 == 2 { "snare" } else { "snare2" })),
+        ("funk", _) => {
+            let mut hits = run_of(length, 0.25, 60.0, 105.0, |i, _| if i % 2 == 0 { "snare" } else { "hightom" });
+            hits.push(hit_at(-0.25, "kick", 96.0));
+            (Clear::KeepKick, hits)
+        }
+        ("hiphop", 0) => (Clear::KickAndSnare, vec![hit_at(-0.25, "snare", 92.0)]),
+        ("hiphop", 1) => (Clear::KickAndSnare, vec![hit_at(-0.75, "kick", 90.0), hit_at(-0.5, "snare", 70.0), hit_at(-0.25, "snare", 96.0)]),
+        ("hiphop", _) => (Clear::All, Vec::new()), // the beat stops for a moment
+        ("trap", 0) => (Clear::Hats, run_of(length, 0.125, 50.0, 100.0, |_, _| "hat")),
+        ("trap", 1) => (Clear::KickAndSnare, run_of(length.min(1.0), 1.0 / 6.0, 60.0, 110.0, |_, _| "snare")),
+        ("trap", _) => {
+            let mut hits = run_of(1.0, 1.0 / 6.0, 55.0, 95.0, |_, _| "hat");
+            hits.retain(|e| e.beat >= -1.0);
+            (Clear::Kicks, hits)
+        }
+        ("electronic", 0) => (Clear::KeepKick, run_of(length, 0.25, 60.0, 110.0, |_, _| "snare")),
+        ("electronic", 1) => (Clear::Kicks, run_of(length, 0.5, 70.0, 104.0, |_, _| "clap")),
+        ("electronic", _) => (Clear::KeepKick, run_of(length.min(1.0), 0.125, 50.0, 100.0, |_, _| "snare")),
+        ("jazz", 0) => (Clear::Kit, vec![hit_at(-1.5, "snare", 82.0), hit_at(-1.0, "kick", 90.0), hit_at(-0.5, "snare", 96.0)]),
+        ("jazz", 1) => (Clear::Kit, vec![hit_at(-1.0, "snare", 74.0), hit_at(-2.0 / 3.0, "snare", 84.0), hit_at(-1.0 / 3.0, "kick", 86.0), hit_at(-1.0 / 3.0, "snare", 98.0)]),
+        ("jazz", _) => (Clear::Kit, vec![hit_at(-4.0 / 3.0, "snare", 78.0), hit_at(-1.0 / 3.0, "snare", 88.0), hit_at(-1.0 / 3.0, "kick", 92.0)]),
+        ("cinematic", 0) => (Clear::KeepKick, run_of(length, 0.25, 70.0, 118.0, |i, _| if i % 4 == 0 { "floortom" } else { "lowtom" })),
+        ("cinematic", _) => (Clear::KeepKick, run_of(length, 1.0 / 3.0, 74.0, 116.0, |_, _| "floortom")),
+        _ => (Clear::Kit, run_of(length, 0.25, 70.0, 104.0, |i, _| if i % 2 == 0 { "conga" } else { "lowconga" })),
+    };
+    let from = hits.iter().map(|e| e.beat).fold(-1.0f64, f64::min).min(-length.min(1.0));
+    (from, clear, hits)
+}
+
+// A build's roll over the last bar (the pre-drop): most styles 8ths then 16ths on the snare, electronic styles 8ths,
+// 16ths then 32nds, trap a triplet snare roll under a hat roll, jazz a triplet crescendo. The kick drops out.
+fn build_roll(family: &str, beats_per_bar: f64) -> (f64, Vec<Event>) {
+    let from = -beats_per_bar;
+    let mut hits = Vec::new();
+    let mut at = from;
+    while at < -1e-6 {
+        let progress = (at - from) / beats_per_bar;
+        let step: f64 = match family {
+            "electronic" if progress >= 0.75 => 0.125,
+            "electronic" if progress >= 0.5 => 0.25,
+            "trap" if progress >= 0.5 => 1.0 / 6.0,
+            "trap" | "jazz" => 1.0 / 3.0,
+            _ if progress >= 0.5 => 0.25,
+            _ => 0.5,
+        };
+        hits.push(Event { beat: at, length: step.min(0.25), pitch: drum("snare"), velocity: 50.0 + 70.0 * progress });
+        at += step;
+    }
+    if family == "trap" {
+        let mut at = from / 2.0;
+        while at < -1e-6 {
+            hits.push(Event { beat: at, length: 0.125, pitch: drum("hat"), velocity: 60.0 + 40.0 * (at - from) / beats_per_bar });
+            at += 0.125;
+        }
+    }
+    (from, hits)
+}
+
 // The drums over the song on the grid: each section's groove and phrasing, a crash at each new section, and the
 // fills, builds and stops between them.
 fn drum_grid(score: &Score, spans: Option<&[Span]>, total_bars: f64) -> Result<Vec<Event>> {
@@ -2399,10 +2770,6 @@ fn drum_grid(score: &Score, spans: Option<&[Span]>, total_bars: f64) -> Result<V
     };
     let mut events: Vec<Event> = Vec::new();
     let hit = |events: &mut Vec<Event>, beat: f64, name: &str, velocity: f64| events.push(Event { beat, length: 0.25, pitch: drum(name), velocity });
-    // Clear a stretch of the groove for a fill (keep_kick: the kick on the beat stays).
-    let clear = |events: &mut Vec<Event>, from: f64, to: f64, keep_kick: bool| {
-        events.retain(|e| e.beat < from - 1e-6 || e.beat >= to - 1e-6 || (keep_kick && e.pitch == drum("kick") && e.beat % 1.0 == 0.0));
-    };
     for (k, span) in spans.iter().enumerate() {
         if !span.has_drums {
             continue;
@@ -2415,36 +2782,30 @@ fn drum_grid(score: &Score, spans: Option<&[Span]>, total_bars: f64) -> Result<V
             hit(&mut events, span.start, "crash", 127f64.min(90.0 + 6.0 * span.energy));
         }
     }
+    let score_style = score.drums.as_ref().and_then(|d| d.style.clone()).unwrap_or_else(|| "rock".to_string());
     for (k, span) in spans.iter().enumerate() {
         let Some(before) = k.checked_sub(1).map(|b| &spans[b]) else { continue };
         if !before.has_drums {
             continue;
         }
         let end = span.start;
-        if span.into == "fill" {
-            if span.energy > before.energy {
-                // Going up: a two-beat fill down the toms.
-                clear(&mut events, end - 2.0, end, true);
-                for (i, name) in ["hightom", "hightom", "midtom", "midtom", "lowtom", "lowtom", "snare", "snare"].iter().enumerate() {
-                    hit(&mut events, end - 2.0 + i as f64 / 4.0, name, 88.0 + i as f64 * 4.0);
-                }
-            } else {
-                // Otherwise: four snare 16ths, getting louder.
-                clear(&mut events, end - 1.0, end, true);
-                for (i, velocity) in [72.0, 84.0, 96.0, 110.0].iter().enumerate() {
-                    hit(&mut events, end - 1.0 + i as f64 / 4.0, "snare", *velocity);
-                }
+        // The drummer of the section before plays into this one, in that section's style.
+        let (_, style_name) = section_pattern(score, before.drums.as_ref())?;
+        let family = style_family(if style_name.is_empty() { &score_style } else { &style_name });
+        let mut random = Random::new(seed + 977.0 * (k as f64 + 1.0));
+        match span.into.as_str() {
+            "fill" => {
+                let (from, remove, hits) = transition_fill(family, span.energy - before.energy, beats_per_bar, &mut random);
+                clear_drums(&mut events, end + from, end, remove);
+                events.extend(hits.into_iter().map(|e| Event { beat: end + e.beat, ..e }));
             }
-        }
-        if span.into == "build" {
-            // A snare roll over the last bar, 8ths then 16ths, louder and louder; the kick drops out (the pre-drop).
-            let from = end - beats_per_bar;
-            clear(&mut events, from, end, false);
-            let mut at = from;
-            while at < end - 1e-6 {
-                hit(&mut events, at, "snare", 50.0 + (70.0 * (at - from)) / beats_per_bar);
-                at += if at < end - beats_per_bar / 2.0 { 0.5 } else { 0.25 };
+            "build" => {
+                let (from, hits) = build_roll(family, beats_per_bar);
+                clear_drums(&mut events, end + from, end, Clear::All);
+                events.extend(hits.into_iter().map(|e| Event { beat: end + e.beat, ..e }));
             }
+            "drop-out" => clear_drums(&mut events, end - beats_per_bar, end, Clear::All),
+            _ => {}
         }
     }
     Ok(stop_gaps(events, spans))
@@ -2464,7 +2825,9 @@ fn arrange_part(score: &Score, plan: &Plan, span: Option<&Span>, from: f64, to: 
     if let Some(melody) = part.melody.as_ref().and_then(|m| m.get(section)).filter(|m| !m.trim().is_empty()) {
         let phrase = parse_melody(melody, &motifs, key.as_ref(), 0).with_context(|| format!("track {} melody", plan.index + 1))?;
         let pickup = part.pickup.unwrap_or(0.0);
-        events.extend(place_phrase(&phrase, from - pickup, to - pickup, c.origin, beats_per_bar, repeat, plan.family));
+        // Pickup notes before the song starts are left out (check says so), not crowded onto the first downbeat.
+        let placed = place_phrase(&phrase, from - pickup, to - pickup, c.origin, beats_per_bar, repeat, plan.family);
+        events.extend(placed.into_iter().filter(|e| e.beat >= -1e-6));
     }
     if let Some(notes) = part.notes.as_ref().filter(|n| !n.is_empty()) {
         let mut one: Vec<Event> = Vec::new();
@@ -2473,18 +2836,36 @@ fn arrange_part(score: &Score, plan: &Plan, span: Option<&Span>, from: f64, to: 
         }
         let longest = one.iter().map(|e| e.beat + e.length).fold(0f64, f64::max);
         let length = part.length.unwrap_or_else(|| 1f64.max((longest / beats_per_bar - 1e-6).ceil()) * beats_per_bar);
-        let times = repeat.unwrap_or(f64::INFINITY);
-        let mut offset = from;
-        let mut round = 0.0;
-        while offset < to - 1e-6 && round < times {
-            for e in &one {
-                let beat = offset + e.beat;
-                if beat < to - 1e-6 {
-                    events.push(Event { beat, length: e.length.min(to - beat), ..*e });
+        let song_beats = match part.at.as_deref() {
+            None | Some("section") => false,
+            Some("song") => true,
+            Some(other) => bail!("Track {}: \"at\" is \"section\" (notes count from each section's start, the default) or \"song\" (from the song's start), not \"{other}\".", plan.index + 1),
+        };
+        if song_beats && span.is_some() {
+            // Beats from the song's start: each section plays the notes that fall inside it (and "repeat" plays them
+            // again every "length" beats).
+            for round in 0..part.repeat.unwrap_or(1.0).max(1.0) as usize {
+                for e in &one {
+                    let beat = e.beat + round as f64 * length;
+                    if beat >= from - 1e-6 && beat < to - 1e-6 {
+                        events.push(Event { beat, ..*e });
+                    }
                 }
             }
-            offset += length;
-            round += 1.0;
+        } else {
+            let times = repeat.unwrap_or(f64::INFINITY);
+            let mut offset = from;
+            let mut round = 0.0;
+            while offset < to - 1e-6 && round < times {
+                for e in &one {
+                    let beat = offset + e.beat;
+                    if beat >= -1e-6 && beat < to - 1e-6 {
+                        events.push(Event { beat, length: e.length.min(to - beat), ..*e });
+                    }
+                }
+                offset += length;
+                round += 1.0;
+            }
         }
     }
     // Chords: the part's own (looping), else the section's harmony, played with the part's rhythm.
@@ -2511,15 +2892,21 @@ fn arrange_part(score: &Score, plan: &Plan, span: Option<&Span>, from: f64, to: 
                 },
             },
         };
-        if here.is_empty() && own.is_none() && part.chords.is_none() && part.melody.is_none() && part.notes.is_none() {
+        let writes_chords = span.map_or(score.chords.is_some(), |s| s.has_chords);
+        if here.is_empty() && !writes_chords && own.is_none() && part.chords.is_none() && part.melody.is_none() && part.notes.is_none() {
             bail!(
                 "Track {} has a rhythm but no chords to play: give the score (or the section) \"chords\", e.g. \"chords\": \"Am F C G\", or give the track its own.",
                 plan.index + 1
             );
         }
-        if !here.is_empty() {
-            let default = if plan.role == Role::Bass { "lock" } else { "pad" };
-            let rhythm = part.rhythm.as_ref().and_then(|r| r.get(section)).map(String::as_str).unwrap_or(default);
+        // The rhythm: as written for this section; a map without this section (and no "default") rests here, like
+        // "melody" and "chords" maps; no rhythm at all is the role's default.
+        let default = if plan.role == Role::Bass { "lock" } else { "pad" };
+        let rhythm = match &part.rhythm {
+            None => Some(default),
+            Some(r) => r.get(section).map(String::as_str),
+        };
+        if let Some(rhythm) = rhythm.filter(|_| !here.is_empty()) {
             let end = here.iter().map(|w| w.beat + w.length).fold(from, f64::max).min(to);
             events.extend(play_harmony(c, hands, &here, rhythm, from, end)?);
             windows.extend(here);
@@ -2535,7 +2922,7 @@ fn arrange(score: &Score) -> Result<Arranged> {
     if tempo.is_nan() || tempo <= 0.0 {
         bail!("\"tempo\" is beats per minute, e.g. 96.");
     }
-    let beats_per_bar = score.beats_per_bar.unwrap_or(4.0);
+    let beats_per_bar = bar_beats(score)?;
     let spans = arrangement(score)?;
     let plans = plans(score)?;
     let has_bass = plans.iter().any(|p| p.role == Role::Bass);
@@ -2584,6 +2971,7 @@ fn arrange(score: &Score) -> Result<Arranged> {
         };
         for (span, from, to, energy) in stretches {
             let key = span.and_then(|s| s.key.clone()).or(score.key.as_deref().map(parse_key).transpose()?);
+            let after = span.and_then(|s| spans.as_ref()?.iter().find(|n| (n.start - (s.start + s.beats)).abs() < 1e-6)).and_then(|n| n.harmony.first()).map(|w| &w.chord);
             let c = Comping {
                 plan,
                 beats_per_bar,
@@ -2594,6 +2982,7 @@ fn arrange(score: &Score) -> Result<Arranged> {
                 lead: &lead,
                 has_bass,
                 key: key.as_ref(),
+                after,
             };
             let here = arrange_part(score, plan, span, from, to, &c, &mut hands, &mut windows)?;
             events.extend(energy_scale(here, energy));
@@ -2607,7 +2996,140 @@ fn arrange(score: &Score) -> Result<Arranged> {
         }
         played[k] = Some(Played { plan: plan.clone(), events, windows });
     }
-    Ok(Arranged { beats, bars, spans, parts: played.into_iter().flatten().collect(), drums })
+    let mut arranged = Arranged { beats, bars, spans, parts: played.into_iter().flatten().collect(), drums };
+    join_held_notes(&mut arranged);
+    ring_out(score, &mut arranged)?;
+    Ok(arranged)
+}
+
+// The endings a score can have.
+const ENDINGS: &[&str] = &["ring", "button", "fade", "cut"];
+
+// How the song ends: "ring" (default), "button", "fade" or "cut".
+fn ending_of(score: &Score) -> Result<&str> {
+    let ending = score.ending.as_deref().unwrap_or("ring");
+    if !ENDINGS.contains(&ending) {
+        bail!("Unknown \"ending\" \"{ending}\". Endings: ring (a final hit that rings out, default), button (a short final hit), fade (the last chord fades), cut (stops on the bar line: for loops).");
+    }
+    Ok(ending)
+}
+
+/// Seconds after the music for the last chord and the space to ring: the score's "tail", else by the space
+/// (a hall or cathedral rings longer).
+fn tail_seconds(score: &Score) -> f64 {
+    let room = match &score.space {
+        Some(SpaceSetting::Room(name)) => name.as_str(),
+        Some(SpaceSetting::Off(false)) => "none",
+        _ => "plate",
+    };
+    let default = match room {
+        "cathedral" => 5.0,
+        "hall" => 3.5,
+        "none" => 1.5,
+        _ => 2.0,
+    };
+    score.tail.unwrap_or(default).clamp(0.0, 30.0)
+}
+
+// Pads and held chords that hold the same note across a section change keep holding it (a player does not lift and
+// strike again on the bar line).
+fn join_held_notes(arranged: &mut Arranged) {
+    let Some(spans) = &arranged.spans else { return };
+    let starts: Vec<f64> = spans.iter().skip(1).map(|s| s.start).collect();
+    for part in arranged.parts.iter_mut() {
+        let held = |rhythm: Option<&str>| rhythm.is_none_or(|r| ["pad", "held"].contains(&r));
+        let holds = match &part.plan.part.rhythm {
+            None => part.plan.role == Role::Pad || part.plan.role == Role::Chords && part.plan.part.melody.is_none() && part.plan.part.notes.is_none(),
+            Some(r) => r.values().iter().all(|v| held(Some(v.as_str()))),
+        };
+        if !holds || !matches!(part.plan.role, Role::Pad | Role::Chords) {
+            continue;
+        }
+        let events = &mut part.events;
+        for &start in &starts {
+            let ending: Vec<usize> = (0..events.len()).filter(|&k| (events[k].beat + events[k].length - start).abs() < 1e-6).collect();
+            for k in ending {
+                if let Some(next) = (0..events.len()).find(|&n| (events[n].beat - start).abs() < 1e-6 && events[n].pitch == events[k].pitch) {
+                    events[k].length += events[next].length;
+                    events[next].length = 0.0;
+                }
+            }
+        }
+        events.retain(|e| e.length > 0.0);
+    }
+}
+
+// The ending. "ring": the band lands on the downbeat after the last bar (with a crash and a kick when the drums are
+// playing) and the final chord rings into the tail; a quiet ending without drums just lets the last chord ring on.
+// "button": the same hit, short. "fade": the last chord is held into the tail. "cut": the song stops on the bar line.
+fn ring_out(score: &Score, arranged: &mut Arranged) -> Result<()> {
+    let ending = ending_of(score)?;
+    if ending == "cut" {
+        return Ok(());
+    }
+    let end = arranged.beats;
+    let ring = tail_seconds(score) * score.tempo.unwrap_or(120.0) / 60.0;
+    let beats_per_bar = bar_beats(score)?;
+    let drums_play = match &arranged.spans {
+        Some(spans) => spans.last().is_some_and(|s| s.has_drums && s.energy >= 2.0),
+        None => !arranged.drums.is_empty(),
+    } && arranged.drums.iter().any(|e| e.beat >= end - beats_per_bar);
+    let hit = ending == "button" || (ending == "ring" && drums_play);
+    let length = if ending == "button" { 0.5 } else { ring.max(0.5) };
+    for part in arranged.parts.iter_mut() {
+        if part.events.is_empty() {
+            continue;
+        }
+        let melodic = matches!(part.plan.role, Role::Lead | Role::Counter);
+        // The notes still sounding in the last 16th, else the last chord struck in the last bar.
+        let sounding: Vec<usize> = (0..part.events.len()).filter(|&k| part.events[k].beat < end - 1e-6 && part.events[k].beat + part.events[k].length >= end - 0.26).collect();
+        let last_onset = part.events.iter().map(|e| e.beat).fold(f64::NEG_INFINITY, f64::max);
+        let last_chord: Vec<usize> = (0..part.events.len()).filter(|&k| part.events[k].beat >= last_onset - 0.07).collect();
+        let finals = if !sounding.is_empty() {
+            sounding
+        } else if !melodic && last_onset >= end - beats_per_bar - 1e-6 && last_onset < end {
+            last_chord
+        } else {
+            Vec::new() // a melody that finished earlier, or a part that rests at the end
+        };
+        if finals.is_empty() {
+            continue;
+        }
+        let pad = part.plan.role == Role::Pad || part.plan.part.rhythm.as_ref().is_some_and(|r| r.get(arranged.spans.as_ref().and_then(|s| s.last()).map(|s| s.name.as_str())).is_some_and(|v| ["pad", "held", "swell"].contains(&v.as_str())));
+        if hit && !melodic && !pad && part.plan.role != Role::Perc {
+            // Strike the final chord again on the downbeat after the last bar.
+            let mut pitches: Vec<f64> = finals.iter().map(|&k| part.events[k].pitch).collect();
+            pitches.sort_by(f64::total_cmp);
+            pitches.dedup();
+            if part.plan.role == Role::Bass {
+                pitches.truncate(1);
+            }
+            let velocity = finals.iter().map(|&k| part.events[k].velocity).fold(0.0, f64::max).clamp(70.0, 112.0) + 4.0;
+            for &k in &finals {
+                let e = &mut part.events[k];
+                e.length = e.length.min(end - e.beat);
+            }
+            for pitch in pitches {
+                part.events.push(Event { beat: end, length, pitch, velocity: velocity.min(127.0) });
+            }
+        } else if ending != "button" {
+            // Let it ring: the final notes are held into the tail (a melody holds its last note over the hit).
+            for &k in &finals {
+                let e = &mut part.events[k];
+                e.length = end + ring.max(0.5) - e.beat;
+            }
+        }
+        if let Some(last) = part.windows.last_mut() {
+            last.length = (end + length - last.beat).max(last.length); // the pedal stays down while it rings
+        }
+    }
+    if hit && !arranged.drums.is_empty() {
+        let kick = drum("kick");
+        let velocity = if ending == "button" { 112.0 } else { 108.0 };
+        arranged.drums.push(Event { beat: end, length: 0.25, pitch: kick, velocity });
+        arranged.drums.push(Event { beat: end, length: 1.0, pitch: drum("crash"), velocity: velocity + 4.0 });
+    }
+    Ok(())
 }
 
 // Where a part's material ends when the score has no sections (start + its length × repeat).
@@ -2808,8 +3330,8 @@ fn ramp(out: &mut Vec<Control>, number: u8, at: f64, until: f64, from: f64, to: 
     }
 }
 
-// How a part breathes: strings, winds, brass and pads swell into long notes and taper at the end of a phrase
-// (CC11), solo strings and winds add vibrato a moment into a held note (CC1), pianos use the sustain pedal,
+// How a part breathes: pads swell into each chord, lines are shaped by the phrase and taper at its end while every
+// note keeps its attack (CC11), solo strings and winds add vibrato a moment into a held note (CC1), pianos use the sustain pedal,
 // changed just after each chord (CC64), and sustained lead lines play legato (each note into the next).
 fn expression(played: &Played, events: &mut [Event], tempo: f64) -> Vec<Control> {
     let plan = &played.plan;
@@ -2830,27 +3352,71 @@ fn expression(played: &Played, events: &mut [Event], tempo: f64) -> Vec<Control>
         }
     }
     if sustained {
-        // Swells: into each long note, and a taper before each rest.
-        out.push(Control { beat: 0.0, number: 11, value: 96.0 });
+        out.push(Control { beat: 0.0, number: 11, value: 100.0 });
         let pad = plan.role == Role::Pad;
-        // A "swell" pad breathes in on every chord; other pads only lean in; a line swells into its long notes.
+        // A "swell" pad breathes in on every chord; other pads only lean in.
         let swells = plan.part.rhythm.as_ref().is_some_and(|r| r.values().iter().any(|v| v.as_str() == "swell"));
-        let from = if swells { 62.0 } else if pad { 86.0 } else { 74.0 };
-        for (k, e) in events.iter().enumerate() {
-            if k > 0 && (events[k - 1].beat - e.beat).abs() < 0.02 {
-                continue; // the same chord
-            }
-            let peak = (78.0 + e.velocity * 0.28).min(118.0);
-            if e.length >= 1.0 {
-                let rise = (e.length * 0.4).min(if pad { 1.5 } else { 0.6 });
-                ramp(&mut out, 11, e.beat, e.beat + rise, from, peak);
-                let end = e.beat + e.length;
-                let rest_after = events.iter().find(|n| n.beat > e.beat + 0.02).is_none_or(|n| n.beat - end > 0.4);
-                if rest_after && e.length > 1.5 {
-                    ramp(&mut out, 11, end - (e.length * 0.3).min(1.0), end, peak, peak - 22.0);
+        if pad || swells {
+            let from = if swells { 62.0 } else { 86.0 };
+            for (k, e) in events.iter().enumerate() {
+                if k > 0 && (events[k - 1].beat - e.beat).abs() < 0.02 {
+                    continue; // the same chord
                 }
-            } else {
-                out.push(Control { beat: e.beat, number: 11, value: peak - 6.0 });
+                let peak = (78.0 + e.velocity * 0.28).min(118.0);
+                if e.length >= 1.0 {
+                    let rise = (e.length * 0.4).min(1.5);
+                    ramp(&mut out, 11, e.beat, e.beat + rise, from, peak);
+                    let end = e.beat + e.length;
+                    let rest_after = events.iter().find(|n| n.beat > e.beat + 0.02).is_none_or(|n| n.beat - end > 0.4);
+                    if rest_after && e.length > 1.5 {
+                        ramp(&mut out, 11, end - (e.length * 0.3).min(1.0), end, peak, peak - 22.0);
+                    }
+                } else {
+                    out.push(Control { beat: e.beat, number: 11, value: peak - 6.0 });
+                }
+            }
+        } else {
+            // Lines and comping are shaped by the phrase, not the note: every note speaks on its attack, the phrase
+            // rises a little to its middle and eases off at its end. Strings may lean into a phrase's first long note
+            // (under 3 dB); horns, reeds and synth leads start each note at full voice.
+            let leans = matches!(plan.family, Family::Bowed | Family::Ensemble);
+            let mut k = 0;
+            while k < events.len() {
+                let start = events[k].beat;
+                let mut end = start + events[k].length;
+                let mut j = k;
+                while j + 1 < events.len() && events[j + 1].beat - end < 0.5 {
+                    j += 1;
+                    end = end.max(events[j].beat + events[j].length);
+                }
+                let span = (end - start).max(1e-6);
+                let velocity = events[k..=j].iter().map(|e| e.velocity).sum::<f64>() / (j + 1 - k) as f64;
+                let peak = (90.0 + velocity * 0.2).min(118.0);
+                let arc = |t: f64| {
+                    let x = ((t - start) / span).clamp(0.0, 1.0);
+                    let up = if x < 0.6 { x / 0.6 } else { (1.0 - x) / 0.4 };
+                    peak * (0.9 + 0.1 * up)
+                };
+                for n in k..=j {
+                    if n > k && (events[n - 1].beat - events[n].beat).abs() < 0.02 {
+                        continue; // the same chord
+                    }
+                    let e = events[n];
+                    let level = arc(e.beat);
+                    if n == k && leans && e.length >= 2.0 {
+                        let rise = beats(0.2).max(0.25).min(e.length * 0.3);
+                        ramp(&mut out, 11, e.beat, e.beat + rise, level * 0.86, level);
+                    } else {
+                        out.push(Control { beat: e.beat, number: 11, value: level });
+                    }
+                }
+                // The phrase's last long note tapers as it ends.
+                let last = events[j];
+                if last.length >= 1.5 {
+                    let from = last.beat + last.length * 0.5;
+                    ramp(&mut out, 11, from, last.beat + last.length, arc(from), arc(from) * 0.8);
+                }
+                k = j + 1;
             }
         }
     }
@@ -3280,8 +3846,8 @@ fn drums_midi(score: &Score, kit: u8, events: &[Event]) -> Vec<u8> {
     midi_file(score, vec![track_chunk(vec![vec![0xc9, kit], vec![0xb9, 7, 100], vec![0xb9, 91, 0], vec![0xb9, 93, 0]], events, &[], 9)])
 }
 
-// The drum kit: as written, else the style's.
-fn kit_number(score: &Score) -> Result<u8> {
+// The drum kit's name: as written, else the style's (electronic styles default to the synthesized kits).
+fn kit_name(score: &Score) -> Result<String> {
     let drums = score.drums.clone().unwrap_or_default();
     let name = match drums.kit.as_deref() {
         Some(kit) => kit.to_string(),
@@ -3290,7 +3856,25 @@ fn kit_number(score: &Score) -> Result<u8> {
             if drums.pattern.is_some() { "standard".to_string() } else { style(style_name).map(|s| s.1.to_string()).unwrap_or_else(|_| "standard".to_string()) }
         }
     };
-    KITS.iter().find(|(n, _)| *n == name).map(|(_, k)| *k).ok_or_else(|| anyhow!("Unknown kit \"{name}\". Kits: {}", KITS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")))
+    if !KITS.iter().any(|(n, _)| *n == name) {
+        bail!("Unknown kit \"{name}\". Kits: {}", KITS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
+    }
+    Ok(name)
+}
+
+// The drum kit's General MIDI program (a synthesized kit names its nearest GM kit in a .mid file).
+fn kit_number(score: &Score) -> Result<u8> {
+    let name = kit_name(score)?;
+    Ok(KITS.iter().find(|(n, _)| *n == name).map_or(0, |(_, k)| *k))
+}
+
+// The key's root (pitch class) for sounds tuned to the key (the 808 kick): the score's key, else its first chord.
+fn tonic_of(score: &Score) -> i32 {
+    if let Some(key) = score.key.as_deref().and_then(|k| parse_key(k).ok()) {
+        return key.tonic;
+    }
+    let first = score.chords.as_deref().or_else(|| score.sections.iter().flatten().find_map(|s| s.chords.as_deref()));
+    first.and_then(|text| text.split_whitespace().find(|n| !["|", ".", "-"].contains(n))).and_then(|name| parse_chord(name).ok()).map_or(5, |c| c.root)
 }
 
 // A part's notes as played (with its feel), and its expression. take 1 is a second performance (a double).
@@ -3346,8 +3930,14 @@ pub fn score_to_midi(score: &Score, options: &MidiOptions) -> Result<Midi> {
         let level = role_level(played.plan.role, has_lead) + trim(played.plan.part.volume) - DRUM_LEVEL;
         let volume = (100.0 * 10f64.powf(level / 40.0)).clamp(0.0, 127.0);
         let send = played.plan.part.send.unwrap_or_else(|| role_send(played.plan.role).0);
+        // A plucked string is a steel guitar in a .mid file, an overdriven or distortion guitar through an amp.
+        let program = match (&played.plan.source, played.plan.part.fx.as_ref().and_then(|fx| part_fx(fx).amp)) {
+            (Source::Pluck, Some(amp)) => if amp == "metal" { 30 } else if amp == "crunch" { 29 } else { 27 },
+            (Source::Pluck, None) => 25,
+            (source, _) => midi_program(source),
+        };
         let setup = vec![
-            vec![0xc0 | channel, midi_program(&played.plan.source)],
+            vec![0xc0 | channel, program],
             vec![0xb0 | channel, 7, byte(js_round(volume))],
             vec![0xb0 | channel, 10, byte(js_round(64.0 + default_pan(&played.plan, &arranged.parts).clamp(-1.0, 1.0) * 63.0))],
             vec![0xb0 | channel, 91, byte(js_round(send * 127.0))],
@@ -3654,6 +4244,216 @@ fn pluck(events: &[Event], tempo: f64, seconds: f64, seed: f64, muted_rhythm: bo
             let value = if i < held { y } else { y * (1.0 - (i - held) as f64 / release as f64) };
             out[start + i] += value as f32;
             i += 1;
+        }
+    }
+    out
+}
+
+// ---------- A synthesized drum machine ----------
+
+// The six square waves of an 808/909 cymbal (Hz): metallic because they are not in tune with each other.
+const METAL: [f64; 6] = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0];
+
+// One drum machine hit, mono: (samples, pan, level).
+fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noise: &mut Noise, choke: Option<usize>) -> (Vec<f64>, f64, f64) {
+    let rate = f64::from(RATE);
+    let tau = std::f64::consts::TAU;
+    let length = |seconds: f64| choke.map_or((seconds * rate) as usize, |c| c.min((seconds * rate) as usize));
+    let metal = |t: f64, scale: f64| METAL.iter().map(|f| if (t * f * scale).fract() < 0.5 { 1.0 } else { -1.0 }).sum::<f64>() / 6.0;
+    // Sounds through a two-pole highpass (or lowpass) made fresh for each hit.
+    let filtered = |samples: Vec<f64>, kind: &str, hz: f64| -> Vec<f64> {
+        let mut a = Biquad::new(kind, hz, 0.7, 0.0);
+        let mut b = Biquad::new(kind, hz, 0.7, 0.0);
+        samples.into_iter().map(|x| b.run(a.run(x))).collect()
+    };
+    let bright = 0.6 + 0.4 * velocity; // harder hits are brighter
+    let mut phase = 0.0;
+    let (samples, pan, level): (Vec<f64>, f64, f64) = match name {
+        "kick" | "kick2" if eight_o_eight => {
+            // The 808 boom: a sine tuned to the key, dropping into its note, with a long decay and a little drive.
+            let n = length(1.3);
+            let s = (0..n)
+                .map(|i| {
+                    let t = i as f64 / rate;
+                    let f = kick_hz * (1.0 + 1.6 * (-t / 0.018).exp());
+                    phase += f / rate;
+                    ((tau * phase).sin() * (-t / 0.55).exp() * 1.6).tanh() + 0.25 * noise.signed() * (-t / 0.0015).exp()
+                })
+                .collect();
+            (s, 0.0, 1.0)
+        }
+        "kick" | "kick2" => {
+            // The 909 punch: a sine sweeping from 180 to 50 Hz, a short decay, and a click on the attack.
+            let n = length(0.55);
+            let s = (0..n)
+                .map(|i| {
+                    let t = i as f64 / rate;
+                    let f = 50.0 + 130.0 * (-t / 0.03).exp();
+                    phase += f / rate;
+                    let body = (tau * phase).sin() * (-t / 0.28).exp();
+                    let click = 0.35 * noise.signed() * (-t / 0.002).exp() + 0.3 * (tau * 1800.0 * t).sin() * (-t / 0.004).exp();
+                    (1.5 * (body + click)).tanh()
+                })
+                .collect();
+            (s, 0.0, 1.0)
+        }
+        "snare" | "snare2" => {
+            let n = length(0.3);
+            let rattle = filtered((0..n).map(|i| noise.signed() * (-(i as f64 / rate) / 0.11).exp()).collect(), "highpass", 1400.0);
+            let s = (0..n)
+                .map(|i| {
+                    let t = i as f64 / rate;
+                    let tone = (0.55 * (tau * 185.0 * t).sin() + 0.3 * (tau * 330.0 * t).sin()) * (-t / 0.06).exp();
+                    0.7 * tone + 0.9 * bright * rattle[i]
+                })
+                .collect();
+            (s, 0.0, if name == "snare2" { 0.5 } else { 0.75 })
+        }
+        "clap" => {
+            // A few hands a hair apart, then the room.
+            let n = length(0.4);
+            let raw: Vec<f64> = (0..n)
+                .map(|i| {
+                    let t = i as f64 / rate;
+                    let bursts: f64 = [0.0, 0.011, 0.022].iter().filter(|b| t >= **b).map(|b| (-(t - b) / 0.004).exp()).sum();
+                    let tail = if t >= 0.03 { (-(t - 0.03) / 0.1).exp() } else { 0.0 };
+                    noise.signed() * (bursts + 0.6 * tail)
+                })
+                .collect();
+            (filtered(filtered(raw, "highpass", 850.0), "lowpass", 3500.0), 0.0, 0.85)
+        }
+        "rim" => {
+            let n = length(0.06);
+            let s = (0..n).map(|i| {
+                let t = i as f64 / rate;
+                (tau * 1700.0 * t).sin() * (-t / 0.008).exp() + 0.5 * (tau * 820.0 * t).sin() * (-t / 0.012).exp() + 0.2 * noise.signed() * (-t / 0.003).exp()
+            });
+            (s.collect(), 0.0, 0.5)
+        }
+        "hat" | "pedalhat" | "openhat" => {
+            let decay = match name {
+                "openhat" => 0.28,
+                "pedalhat" => 0.025,
+                _ => 0.04,
+            };
+            let n = length(decay * 4.0);
+            let raw: Vec<f64> = (0..n).map(|i| {
+                let t = i as f64 / rate;
+                (0.7 * metal(t, 1.0) + 0.3 * noise.signed()) * (-t / decay).exp()
+            }).collect();
+            (filtered(raw, "highpass", 6500.0 + 1500.0 * bright), 0.25, if name == "openhat" { 0.32 } else { 0.3 })
+        }
+        "crash" | "splash" | "china" => {
+            let decay = if name == "splash" { 0.4 } else { 1.0 };
+            let n = length(decay * 3.0);
+            let raw: Vec<f64> = (0..n).map(|i| {
+                let t = i as f64 / rate;
+                (0.5 * metal(t, 1.7) + 0.6 * noise.signed()) * (-t / decay).exp()
+            }).collect();
+            (filtered(raw, "highpass", 4200.0), -0.3, 0.32)
+        }
+        "ride" | "ridebell" => {
+            let n = length(1.6);
+            let bell = if name == "ridebell" { 0.6 } else { 0.18 };
+            let raw: Vec<f64> = (0..n).map(|i| {
+                let t = i as f64 / rate;
+                (0.6 * metal(t, 2.3) + 0.2 * noise.signed()) * (-t / 0.45).exp() + bell * (tau * 3150.0 * t).sin() * (-t / 0.3).exp()
+            }).collect();
+            (filtered(raw, "highpass", 3500.0), 0.3, 0.26)
+        }
+        "floortom" | "lowtom" | "midtom" | "hightom" => {
+            let (base, pan) = match name {
+                "floortom" => (82.0, 0.3),
+                "lowtom" => (98.0, 0.12),
+                "midtom" => (123.0, -0.1),
+                _ => (147.0, -0.3),
+            };
+            let n = length(0.6);
+            let s = (0..n).map(|i| {
+                let t = i as f64 / rate;
+                phase += base * (1.0 + 0.5 * (-t / 0.05).exp()) / rate;
+                (tau * phase).sin() * (-t / 0.24).exp() + 0.12 * noise.signed() * (-t / 0.01).exp()
+            });
+            (s.collect(), pan, 0.7)
+        }
+        "shaker" | "tambourine" => {
+            let decay = if name == "shaker" { 0.04 } else { 0.1 };
+            let n = length(decay * 4.0);
+            let raw: Vec<f64> = (0..n).map(|i| {
+                let t = i as f64 / rate;
+                let swell = (t / 0.006).min(1.0);
+                (noise.signed() + if name == "tambourine" { 0.6 * metal(t, 3.1) } else { 0.0 }) * swell * (-t / decay).exp()
+            }).collect();
+            (filtered(raw, "highpass", 5000.0), 0.35, 0.22)
+        }
+        "cowbell" => {
+            let n = length(0.4);
+            let raw: Vec<f64> = (0..n).map(|i| {
+                let t = i as f64 / rate;
+                let square = |f: f64| if (t * f).fract() < 0.5 { 1.0 } else { -1.0 };
+                (square(540.0) + square(800.0)) * 0.5 * (-t / 0.12).exp()
+            }).collect();
+            (filtered(raw, "lowpass", 2500.0), 0.2, 0.3)
+        }
+        _ => {
+            // Hand drums, claves, blocks and bells: a short pitched knock.
+            let (f, decay) = match name {
+                "conga" => (330.0, 0.15),
+                "lowconga" => (220.0, 0.18),
+                "bongo" => (400.0, 0.1),
+                "clave" => (2500.0, 0.03),
+                "woodblock" => (1000.0, 0.03),
+                "triangle" => (4200.0, 0.8),
+                _ => (600.0, 0.06),
+            };
+            let n = length(decay * 5.0);
+            let s = (0..n).map(|i| {
+                let t = i as f64 / rate;
+                phase += f * (1.0 + 0.15 * (-t / 0.01).exp()) / rate;
+                (tau * phase).sin() * (-t / decay).exp()
+            });
+            (s.collect(), -0.25, 0.45)
+        }
+    };
+    (samples, pan, level * velocity.powf(1.4))
+}
+
+// The drums played on a synthesized drum machine ("kit": "synth", or "synth808" with a long 808 kick tuned to the
+// key): a 909-style kick with its pitch sweep and click, a noise snare with a tone body, a clap of several hands,
+// metallic hats (an open hat stops at the next closed one), cymbals, toms and percussion. Seeded: the same score
+// sounds the same.
+fn synth_kit(events: &[Event], tempo: f64, seconds: f64, seed: f64, eight_o_eight: bool, tonic: i32) -> sound::Channels {
+    let rate = f64::from(RATE);
+    let size = (seconds * rate).ceil() as usize;
+    let mut out = vec![vec![0f32; size], vec![0f32; size]];
+    let mut noise = Noise::new(seed + 23.0);
+    let mut sorted = events.to_vec();
+    sorted.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    let at = |beat: f64| ((beat * 60.0 / tempo).max(0.0) * rate).round() as usize;
+    // The 808 sits on the key's root between E1 and D#2.
+    let mut kick_note = 24 + tonic.rem_euclid(12);
+    if kick_note < 28 {
+        kick_note += 12;
+    }
+    let kick_hz = hz(f64::from(kick_note));
+    let closed: Vec<usize> = sorted.iter().filter(|e| e.pitch == drum("hat") || e.pitch == drum("pedalhat")).map(|e| at(e.beat)).collect();
+    for e in &sorted {
+        let Some((name, _)) = DRUM_SOUNDS.iter().find(|(_, note)| f64::from(*note) == e.pitch) else { continue };
+        let start = at(e.beat);
+        let choke = if *name == "openhat" { closed.iter().find(|c| **c > start).map(|c| c - start) } else { None };
+        let (samples, pan, level) = machine_hit(name, (e.velocity / 127.0).clamp(0.0, 1.0), eight_o_eight, kick_hz, &mut noise, choke);
+        let angle = ((pan + 1.0) * std::f64::consts::PI) / 4.0;
+        let (left, right) = (angle.cos() * std::f64::consts::SQRT_2 * level, angle.sin() * std::f64::consts::SQRT_2 * level);
+        let fade = (0.002 * rate) as usize;
+        let count = samples.len();
+        for (i, v) in samples.into_iter().enumerate() {
+            let k = start + i;
+            if k >= size {
+                break;
+            }
+            let edge = if count - i < fade { (count - i) as f64 / fade as f64 } else { 1.0 }; // no click when choked
+            out[0][k] += (v * left * edge) as f32;
+            out[1][k] += (v * right * edge) as f32;
         }
     }
     out
@@ -4013,27 +4813,41 @@ struct Stem {
     name: String,
     role: String,
     channels: sound::Channels,
-    level: f64, // its loudness in the mix (LUFS before the master)
-    duck: bool, // breathes with the kick (bass, chords, pads, fx and the reverb; never the melody or drums)
+    send: f64,   // how much goes to the song's reverb
+    delay: f64,  // how much goes to the tempo delay
+    duck: bool,  // breathes with the kick (bass, chords, pads, fx and the reverb; never the melody or drums)
     locks: bool, // a bass line meant to land with the kick (review checks it)
 }
 
 // What a stem's file name leaves out of an instrument name.
 static NOT_A_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[^a-z0-9]+").expect("name pattern"));
 
-// The part's sound on its own: the SoundFont, the plucked string or a built-in synth (a double is a second,
-// separately played take on the other side).
-fn part_sound(score: &Score, played: &Played, pan: f64, seconds: f64, palm_mute: bool) -> Result<sound::Channels> {
-    let tempo = score.tempo.unwrap_or(120.0);
-    let plan = &played.plan;
-    // Pads, and electric pianos, organs and guitars that comp, are two takes left and right by default: a wide
-    // sound that still sums to mono cleanly (two performances, not a delayed copy).
+// Whether a part plays as two takes left and right: as asked ("double"), or by default for pads and for electric
+// pianos, organs and guitars that comp (a wide sound that still sums to mono cleanly).
+fn plays_twice(plan: &Plan) -> (bool, bool) {
     let stereo_family = matches!(plan.source, Source::Program(4 | 5 | 16..=31));
     let wide_pad = matches!(plan.source, Source::Program(_))
         && (plan.role == Role::Pad || (plan.role == Role::Chords && stereo_family))
         && plan.part.double.is_none()
         && plan.part.pan.is_none();
-    let double = plan.part.double == Some(true) || wide_pad;
+    (plan.part.double == Some(true) || wide_pad, wide_pad)
+}
+
+// How far the two takes of a double are tuned apart (cents each way): a hair for keys, organs and mallets (more
+// would sound like an out-of-tune keyboard), more for guitars, strings and pads (the width of two players).
+fn double_cents(plan: &Plan) -> f64 {
+    match plan.source {
+        Source::Program(0..=23) => 1.0,
+        _ => 3.5,
+    }
+}
+
+// The part's sound on its own: the SoundFont, the plucked string or a built-in synth (a double is a second,
+// separately played take on the other side).
+fn part_sound(score: &Score, played: &Played, pan: f64, seconds: f64, palm_mute: bool) -> Result<sound::Channels> {
+    let tempo = score.tempo.unwrap_or(120.0);
+    let plan = &played.plan;
+    let (double, wide_pad) = plays_twice(plan);
     let take = |n: usize, side: f64| -> Result<sound::Channels> {
         let (events, controls) = perform(score, played, n)?;
         let seed = score.seed.unwrap_or(1.0) * 101.0 + plan.seed + n as f64 * 7919.0;
@@ -4049,7 +4863,7 @@ fn part_sound(score: &Score, played: &Played, pan: f64, seconds: f64, palm_mute:
                 stereo
             }
             Source::Program(program) => {
-                let cents = if double { if n == 0 { -4.0 } else { 4.0 } } else { 0.0 };
+                let cents = if double { double_cents(plan) * if n == 0 { -1.0 } else { 1.0 } } else { 0.0 };
                 synthesize(&part_midi(score, *program, side, &events, &controls, cents), seconds, score.sounds.as_deref())?
             }
         })
@@ -4073,13 +4887,119 @@ fn add_into(target: &mut [Vec<f32>], sound: &[Vec<f32>], level: f32) {
     }
 }
 
-// Each part and the drums rendered, shaped for their role and balanced; plus the reverb and delay returns.
-fn render_stems(score: &Score, arranged: &Arranged, seconds: f64) -> Result<Vec<Stem>> {
+// The master preset's name (it also says what genre the song is: how wet, how far the melody sits in the band).
+fn preset_name(score: &Score) -> &str {
+    match &score.master {
+        Some(MasterSetting::Preset(name)) => name.as_str(),
+        Some(MasterSetting::Tweaks(tweaks)) => tweaks.preset.as_deref().unwrap_or("balanced"),
+        _ => "balanced",
+    }
+}
+
+// How much more (or less) than the role's default send each part sends to the space, by genre: ballads, film and
+// ambient music sit in a bigger, wetter room; hip-hop and EDM are drier and closer.
+fn space_scale(score: &Score) -> f64 {
+    match preset_name(score) {
+        "cinematic" | "ambient" => 1.5,
+        "acoustic" | "jazz" => 1.25,
+        "rock" => 0.9,
+        "edm" | "hiphop" => 0.75,
+        _ => 1.0,
+    }
+}
+
+// Where the melody sits against the band playing under it (dB of the lead's loudness under the band's, where the
+// lead plays): just under in a dense pop or EDM mix, a little further in for lo-fi, film and ambient music.
+fn lead_offset(score: &Score) -> f64 {
+    match preset_name(score) {
+        "lofi" | "ambient" | "cinematic" => -3.5,
+        _ => -2.5,
+    }
+}
+
+// The reverb and delay returns are calibrated so a role's default send is heard: a lead's reverb sits about 15 dB
+// under it (a Web Audio convolver scales its echo down to keep its power, so the return needs this lift).
+const REVERB_GAIN: f64 = 2.5;
+const DELAY_GAIN: f64 = 1.5;
+
+// The sample range of each section (or of the whole song).
+fn regions(arranged: &Arranged, tempo: f64, size: usize) -> Vec<(usize, usize)> {
+    let at = |beat: f64| ((beat * 60.0 / tempo * f64::from(RATE)) as usize).min(size);
+    match &arranged.spans {
+        Some(spans) => spans.iter().map(|s| (at(s.start), at(s.start + s.beats))).collect(),
+        None => vec![(0, at(arranged.beats))],
+    }
+}
+
+// The loudness (LUFS) of a stretch of a sound.
+fn lufs_between(channels: &[Vec<f32>], from: usize, to: usize) -> f64 {
+    let part: Vec<Vec<f32>> = channels.iter().map(|c| c[from.min(c.len())..to.min(c.len())].to_vec()).collect();
+    lufs(&part)
+}
+
+// A gain per section, gliding over 80 ms at each change (as section_dynamics does).
+fn apply_section_gains(channels: &mut [Vec<f32>], regions: &[(usize, usize)], gains: &[f64]) {
+    let glide = 0.08 * f64::from(RATE);
+    for (k, &(from, to)) in regions.iter().enumerate() {
+        let before = if k > 0 { gains[k - 1] } else { gains[k] };
+        for channel in channels.iter_mut() {
+            let end = to.min(channel.len());
+            for (i, v) in channel.iter_mut().enumerate().take(end).skip(from.min(end)) {
+                let t = ((i - from) as f64 / glide).min(1.0);
+                *v *= (before + (gains[k] - before) * t) as f32;
+            }
+        }
+    }
+}
+
+// The melody against the band: each role is first set to its own level, which leaves the tune buried when many parts
+// play. So, section by section, a lead is lifted to sit `lead_offset` dB under the whole band where it plays (a
+// counter-line 4 dB further in), never pulled down under its role's level, and never by more than 9 dB.
+fn lift_melodies(stems: &mut [Stem], score: &Score, arranged: &Arranged, tempo: f64, size: usize) {
+    let melodic = |s: &Stem| s.role == "lead" || s.role == "counter";
+    let mut bed = vec![vec![0f32; size], vec![0f32; size]];
+    for stem in stems.iter().filter(|s| !melodic(s)) {
+        add_into(&mut bed, &stem.channels, 1.0);
+    }
+    let regions = regions(arranged, tempo, size);
+    for stem in stems.iter_mut().filter(|s| melodic(s)) {
+        let offset = lead_offset(score) + if stem.role == "counter" { -4.0 } else { 0.0 };
+        let trim_db = arranged.parts.iter().find(|p| p.plan.name == stem.name).map_or(0.0, |p| trim(p.plan.part.volume).min(0.0));
+        let gains: Vec<f64> = regions
+            .iter()
+            .map(|&(from, to)| match melody_gap(&stem.channels, &bed, from, to) {
+                Some(gap) => 10f64.powf((offset + trim_db - gap).clamp(0.0, 9.0) / 20.0),
+                None => 1.0,
+            })
+            .collect();
+        apply_section_gains(&mut stem.channels, &regions, &gains);
+    }
+}
+
+// How far a melody sits over (+) or under (-) the band in a stretch, the way review --stems hears it: the median,
+// over the 400 ms blocks where the melody plays, of its level against the band's. None where it does not play.
+fn melody_gap(lead: &[Vec<f32>], band: &[Vec<f32>], from: usize, to: usize) -> Option<f64> {
+    let slice = |c: &[Vec<f32>]| -> Vec<Vec<f32>> { c.iter().map(|ch| ch[from.min(ch.len())..to.min(ch.len())].to_vec()).collect() };
+    let (lead, band) = (block_levels(&slice(lead)), block_levels(&slice(band)));
+    let top = lead.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    if top < -100.0 {
+        return None;
+    }
+    let mut gaps: Vec<f64> = lead.iter().zip(&band).filter(|(l, _)| **l > top - 20.0).map(|(l, b)| l - b).collect();
+    if gaps.is_empty() {
+        return None;
+    }
+    gaps.sort_by(f64::total_cmp);
+    Some(gaps[gaps.len() / 2])
+}
+
+// Each part and the drums rendered, shaped for their role and balanced, the melody set against the band; plus the
+// reverb and delay returns. Also answers how wet each group sits (dB of its reverb under itself).
+fn render_stems(score: &Score, arranged: &Arranged, seconds: f64) -> Result<(Vec<Stem>, Map<String, Value>)> {
     let tempo = score.tempo.unwrap_or(120.0);
     let size = (seconds * f64::from(RATE)).ceil() as usize;
     let has_lead = arranged.parts.iter().any(|p| p.plan.role == Role::Lead && !p.events.is_empty());
-    let mut reverb_in = vec![vec![0f32; size], vec![0f32; size]];
-    let mut delay_in = vec![vec![0f32; size], vec![0f32; size]];
+    let wet = space_scale(score);
     let mut stems = Vec::new();
     for played in &arranged.parts {
         let plan = &played.plan;
@@ -4111,16 +5031,26 @@ fn render_stems(score: &Score, arranged: &Arranged, seconds: f64) -> Result<Vec<
         scale(&mut channels, 10f64.powf(gain / 20.0) * if plan.part.volume == Some(0.0) { 0.0 } else { 1.0 });
         section_dynamics(&mut channels, arranged, tempo);
         let (send, delay) = role_send(plan.role);
-        add_into(&mut reverb_in, &channels, plan.part.send.unwrap_or(send).clamp(0.0, 1.0) as f32);
-        add_into(&mut delay_in, &channels, plan.part.delay.unwrap_or(delay).clamp(0.0, 1.0) as f32);
-        let level = if plan.part.volume == Some(0.0) { -120.0 } else { round_to(target, 1) };
         let duck = matches!(plan.role, Role::Bass | Role::Chords | Role::Pad | Role::Fx);
         let locks = plan.role == Role::Bass && plan.part.rhythm.as_ref().is_some_and(|r| r.values().iter().all(|v| ["lock", "bass", "808", "root-8ths"].contains(&v.as_str())));
-        stems.push(Stem { name: plan.name.clone(), role: role_name(plan.role).to_string(), channels, level, duck, locks });
+        stems.push(Stem {
+            name: plan.name.clone(),
+            role: role_name(plan.role).to_string(),
+            channels,
+            send: plan.part.send.unwrap_or(send * wet).clamp(0.0, 1.0),
+            delay: plan.part.delay.unwrap_or(delay * wet).clamp(0.0, 1.0),
+            duck,
+            locks,
+        });
     }
     let drums = perform_drums(score, &arranged.drums)?;
     if !drums.is_empty() {
-        let mut channels = synthesize(&drums_midi(score, kit_number(score)?, &drums), seconds, score.sounds.as_deref())?;
+        let kit = kit_name(score)?;
+        let mut channels = if kit.starts_with("synth") {
+            synth_kit(&drums, tempo, seconds, score.seed.unwrap_or(1.0) * 37.0 + 11.0, kit == "synth808", tonic_of(score))
+        } else {
+            synthesize(&drums_midi(score, kit_number(score)?, &drums), seconds, score.sounds.as_deref())?
+        };
         // The drum bus: a little glue (2:1 on the loudest hits), then its level.
         let peak = channels.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
         compress(&mut channels, f64::from(peak) * 0.4, 2.0, 0.008, 0.12);
@@ -4130,53 +5060,69 @@ fn render_stems(score: &Score, arranged: &Arranged, seconds: f64) -> Result<Vec<
             scale(&mut channels, 10f64.powf((target - measured).clamp(-40.0, 40.0) / 20.0));
         }
         section_dynamics(&mut channels, arranged, tempo);
-        add_into(&mut reverb_in, &channels, 0.08);
-        stems.push(Stem { name: "drums".to_string(), role: "drums".to_string(), channels, level: round_to(target, 1), duck: false, locks: false });
+        stems.push(Stem { name: "drums".to_string(), role: "drums".to_string(), channels, send: 0.08 * wet, delay: 0.0, duck: false, locks: false });
     }
-    // The song's space: one reverb everything shares (front to back by how much each role sends), and a delay.
+    lift_melodies(&mut stems, score, arranged, tempo, size);
+    // The song's space: one room everything shares (front to back by how much each part sends), and a delay. The
+    // room is rendered per group (the melody, the band, the drums) so the result can say how wet each one sits.
     let room = match &score.space {
         Some(SpaceSetting::Off(false)) => None,
         Some(SpaceSetting::Room(name)) => Some(sound::room(name).ok_or_else(|| anyhow!("Unknown space \"{name}\". Rooms: {}, or false for none.", sound::room_names().join(", ")))?),
         _ => sound::room("plate"),
     };
-    if let Some(room) = room
-        && rms(&reverb_in) > 1e-7
-    {
-        let mut channels = reverb_return(&reverb_in, room, score.seed.unwrap_or(1.0) * 31.0 + 5.0, seconds)?;
-        channels.iter_mut().for_each(|c| c.resize(size, 0.0));
-        stems.push(Stem { name: "reverb".to_string(), role: "reverb".to_string(), channels, level: 0.0, duck: true, locks: false });
+    let mut space = Map::new();
+    let groups: [(&str, &[&str]); 3] = [("lead", &["lead", "counter"]), ("band", &["chords", "pad", "bass", "perc", "fx"]), ("drums", &["drums"])];
+    let mut returns: Vec<Stem> = Vec::new();
+    if let Some(room) = room {
+        let mut reverb = vec![vec![0f32; size], vec![0f32; size]];
+        for (group, roles) in groups {
+            let mut dry = vec![vec![0f32; size], vec![0f32; size]];
+            let mut send = vec![vec![0f32; size], vec![0f32; size]];
+            for stem in stems.iter().filter(|s| roles.contains(&s.role.as_str())) {
+                add_into(&mut dry, &stem.channels, 1.0);
+                add_into(&mut send, &stem.channels, stem.send as f32);
+            }
+            if rms(&send) <= 1e-7 {
+                continue;
+            }
+            let mut wet_group = reverb_return(&send, room, score.seed.unwrap_or(1.0) * 31.0 + 5.0, seconds)?;
+            wet_group.iter_mut().for_each(|c| c.resize(size, 0.0));
+            scale(&mut wet_group, REVERB_GAIN);
+            space.insert(group.to_string(), json!(round_to(lufs(&wet_group) - lufs(&dry), 1)));
+            add_into(&mut reverb, &wet_group, 1.0);
+        }
+        if rms(&reverb) > 1e-7 {
+            returns.push(Stem { name: "reverb".to_string(), role: "reverb".to_string(), channels: reverb, send: 0.0, delay: 0.0, duck: true, locks: false });
+        }
+    }
+    let mut delay_in = vec![vec![0f32; size], vec![0f32; size]];
+    let mut delayed = vec![vec![0f32; size], vec![0f32; size]];
+    for stem in stems.iter().filter(|s| s.delay > 0.0) {
+        add_into(&mut delay_in, &stem.channels, stem.delay as f32);
+        add_into(&mut delayed, &stem.channels, 1.0);
     }
     if rms(&delay_in) > 1e-7 {
-        let channels = delay_return(&delay_in, tempo);
-        stems.push(Stem { name: "delay".to_string(), role: "delay".to_string(), channels, level: 0.0, duck: false, locks: false });
+        let mut channels = delay_return(&delay_in, tempo);
+        scale(&mut channels, DELAY_GAIN);
+        space.insert("delay".to_string(), json!(round_to(lufs(&channels) - lufs(&delayed), 1)));
+        returns.push(Stem { name: "delay".to_string(), role: "delay".to_string(), channels, send: 0.0, delay: 0.0, duck: false, locks: false });
     }
-    for stem in stems.iter_mut().filter(|s| s.role == "reverb" || s.role == "delay") {
-        stem.level = round_to(lufs(&stem.channels), 1);
-    }
-    Ok(stems)
+    stems.extend(returns);
+    Ok((stems, space))
 }
 
 // Section dynamics: each section's energy is also its level (1.5 dB a step around energy 3, gliding over 80 ms), so
 // a quiet verse and a full chorus differ the way a band's playing does, not only in how hard notes are struck.
 fn section_dynamics(channels: &mut [Vec<f32>], arranged: &Arranged, tempo: f64) {
     let Some(spans) = &arranged.spans else { return };
-    let rate = f64::from(RATE);
-    let at = |beat: f64| (beat * 60.0 / tempo * rate) as usize;
-    let glide = 0.08 * rate;
-    let level = |span: &Span| 10f64.powf(1.5 * (span.energy - 3.0) / 20.0);
-    for (k, span) in spans.iter().enumerate() {
-        let before = if k > 0 { level(&spans[k - 1]) } else { level(span) };
-        let (from, to) = (at(span.start), if k + 1 < spans.len() { at(spans[k + 1].start) } else { usize::MAX });
-        for channel in channels.iter_mut() {
-            let end = to.min(channel.len());
-            for (i, v) in channel.iter_mut().enumerate().take(end).skip(from.min(end)) {
-                let t = ((i - from) as f64 / glide).min(1.0);
-                *v *= (before + (level(span) - before) * t) as f32;
-            }
-        }
+    let size = channels.first().map_or(0, Vec::len);
+    let mut regions = regions(arranged, tempo, size);
+    if let Some(last) = regions.last_mut() {
+        last.1 = size; // the last section's level carries on into the tail
     }
+    let gains: Vec<f64> = spans.iter().map(|span| 10f64.powf(1.5 * (span.energy - 3.0) / 20.0)).collect();
+    apply_section_gains(channels, &regions, &gains);
 }
-
 // Sidechain: turn the music down by `db` the moment each kick hits, coming back up over about a third of a beat,
 // so the kick punches through and the music breathes with it.
 fn duck_under(music: &mut [Vec<f32>], kicks: &[f64], db: f64, tempo: f64) {
@@ -4203,34 +5149,31 @@ fn duck_under(music: &mut [Vec<f32>], kicks: &[f64], db: f64, tempo: f64) {
 }
 
 /// Play a score.json into a sound (.wav/.mp3) or write its .mid. stems: also save each part in this folder.
-/// Answers what was made: `beats`, `seconds` (the music) and `duration` (with the tail), each stem's `balance`
-/// (its level before the master), `advice` from `check`, and `stems` when asked.
+/// Answers what was made: `beats`, `seconds` (the music) and `duration` (with the tail), each stem's measured
+/// `balance` (its loudness in the mix against the drums, over the song and per section), how wet the `space` sits,
+/// which parts play as two takes (`doubled`), `advice` from `check`, and `stems` when asked.
 pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<Answer> {
     let stems = stems.filter(|folder| !folder.is_empty());
     let mut raw = read_json(score_file)?;
     let lint = lint_keys(&raw);
     let midi_only = Regex::new(r"(?i)\.midi?$")?.is_match(output);
     if midi_only {
-        // A .mid file is just the notes: the master and the part effects are not used, so they are not checked.
+        // A .mid file is just the notes: the master and the part effects are not used, so they are not checked
+        // (an amp still says which guitar program a plucked part is).
         if let Some(fields) = raw.as_object_mut() {
             fields.shift_remove("master");
-        }
-        for part in raw["tracks"].as_array_mut().into_iter().flatten() {
-            if let Some(fields) = part.as_object_mut() {
-                fields.shift_remove("fx");
-            }
         }
     } else {
         check_master(&raw["master"])?;
         check_eq(&raw)?;
     }
-    let score: Score = serde_json::from_value(raw).map_err(|error| anyhow!("{score_file}: {error}"))?;
+    let score = score_from(score_file, raw)?;
     if let Some(folder) = stems.filter(|f| Path::new(f).exists() && !Path::new(f).is_dir()) {
         bail!("--stems is a folder for the part files; {folder} is a file.");
     }
     let tempo = score.tempo.unwrap_or(120.0);
     let arranged = arrange(&score)?;
-    let beats = (arranged.bars * score.beats_per_bar.unwrap_or(4.0)).max(arranged.beats);
+    let beats = (arranged.bars * bar_beats(&score)?).max(arranged.beats);
     let seconds = round((beats * 60.0) / tempo);
     let mut result = json!({ "tempo": tempo, "beats": round(beats), "seconds": seconds });
     if let Some(sections) = section_times(&score)? {
@@ -4244,15 +5187,15 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
         std::fs::write(output, score_to_midi(&score, &MidiOptions::default())?.midi)?;
         return answer(result);
     }
-    // The musical length plus a moment for the last notes and the reverb to ring, faded out, then mastered.
-    let tail = score.tail.unwrap_or(1.5).clamp(0.0, 30.0);
+    // The musical length plus the tail, where the final chord and the space ring out, then mastered.
+    let tail = tail_seconds(&score);
     let length = seconds + tail;
     result["duration"] = json!(round(length));
     let master = master_settings(score.master.as_ref())?;
     if arranged.parts.iter().all(|p| p.events.is_empty()) && arranged.drums.is_empty() {
         bail!("The score has no notes. Add \"tracks\" (notes, melody or chords) or \"drums\".");
     }
-    let mut parts = render_stems(&score, &arranged, length)?;
+    let (mut parts, space) = render_stems(&score, &arranged, length)?;
     // The music ducks under the kick (not the melody or the drums themselves).
     let kicks: Vec<f64> = perform_drums(&score, &arranged.drums)?.iter().filter(|e| e.pitch == drum("kick") || e.pitch == drum("kick2")).map(|e| (e.beat * 60.0) / tempo).collect();
     if let Some(master) = master.filter(|m| m.duck > 0.0 && !kicks.is_empty()) {
@@ -4271,10 +5214,10 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
         let level = (0.8 * rms(&channels)) / (5f64.sqrt() * rms(&sounding)).max(1e-9);
         let leveled: Vec<Vec<f32>> = riser.iter().map(|c| c.iter().map(|v| v * level as f32).collect()).collect();
         add_into(&mut channels, &leveled, 1.0);
-        parts.push(Stem { name: "riser".to_string(), role: "fx".to_string(), level: round_to(lufs(&leveled), 1), channels: leveled, duck: false, locks: false });
+        parts.push(Stem { name: "riser".to_string(), role: "fx".to_string(), channels: leveled, send: 0.0, delay: 0.0, duck: false, locks: false });
     }
     // "stop": cut the whole mix for the beat before the section, ringing notes and echoes too (10 ms fades, no
-    // clicks); then the fade at the end. Each stem gets the same, so the stems add up to the mix.
+    // clicks); then the end. Each stem gets the same, so the stems add up to the mix.
     let rate = f64::from(RATE);
     let mut shape = vec![1f32; size];
     for span in arranged.spans.iter().flatten() {
@@ -4289,14 +5232,50 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
             *s *= level.clamp(0.0, 1.0) as f32;
         }
     }
-    let fade_start = (((seconds + tail / 3.0) * rate).floor() as usize).min(size);
+    // The end: the final chord and the space ring through the tail and only its last third fades away ("fade": the
+    // music fades out over its last four bars and the tail).
+    let fade_from = if ending_of(&score)? == "fade" { (seconds - 4.0 * bar_beats(&score)? * 60.0 / tempo).max(seconds / 2.0) } else { seconds + 0.7 * tail };
+    let fade_start = ((fade_from * rate).floor() as usize).min(size);
     for (i, s) in shape.iter_mut().enumerate().skip(fade_start) {
-        *s *= 1.0 - (i - fade_start) as f32 / (size - fade_start).max(1) as f32;
+        let t = 1.0 - (i - fade_start) as f32 / (size - fade_start).max(1) as f32;
+        *s *= t * t;
     }
     for channel in channels.iter_mut().chain(parts.iter_mut().flat_map(|s| s.channels.iter_mut())) {
         for (v, s) in channel.iter_mut().zip(&shape) {
             *v *= s;
         }
+    }
+    // The balance as heard: each stem's loudness after the dynamics, the ducking and the ending, where it plays.
+    let levels: Vec<(String, f64)> = parts.iter().map(|s| (s.name.clone(), lufs(&s.channels))).collect();
+    let reference = levels.iter().find(|(name, _)| name == "drums").map(|(_, l)| *l).unwrap_or_else(|| levels.iter().map(|(_, l)| *l).fold(-120.0, f64::max));
+    let balance: Map<String, Value> = levels.iter().filter(|(_, l)| *l > -70.0).map(|(name, l)| (name.clone(), json!(round_to(l - reference, 1)))).collect();
+    result["balance"] = json!(balance);
+    if let Some(spans) = &arranged.spans {
+        let mut by_section = Map::new();
+        for (span, (from, to)) in spans.iter().zip(regions(&arranged, tempo, size)) {
+            let mut here = Map::new();
+            for stem in &parts {
+                let level = lufs_between(&stem.channels, from, to);
+                if level > -70.0 {
+                    here.insert(stem.name.clone(), json!(round_to(level - reference, 1)));
+                }
+            }
+            let mut name = span.name.clone();
+            let mut n = 2;
+            while by_section.contains_key(&name) {
+                name = format!("{} {n}", span.name);
+                n += 1;
+            }
+            by_section.insert(name, json!(here));
+        }
+        result["balanceBySection"] = json!(by_section);
+    }
+    if !space.is_empty() {
+        result["space"] = json!(space);
+    }
+    let doubled: Vec<&str> = arranged.parts.iter().filter(|p| !p.events.is_empty() && plays_twice(&p.plan).0).map(|p| p.plan.name.as_str()).collect();
+    if !doubled.is_empty() {
+        result["doubled"] = json!(doubled);
     }
     // Gain staging: the mix goes into the master at -20 LUFS, in 32-bit float all the way to the limiter.
     let level = lufs(&channels);
@@ -4310,56 +5289,72 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
             None => sound::normalize(&raw, output).map(|_| ()),
         }
     })?;
-    // The balance: each stem's loudness against the drums (or the loudest stem).
-    let reference = parts.iter().find(|s| s.role == "drums").map(|s| s.level).unwrap_or_else(|| parts.iter().map(|s| s.level).fold(-120.0, f64::max));
-    let balance: Map<String, Value> = parts.iter().filter(|s| s.level > -100.0).map(|s| (s.name.clone(), json!(round_to(s.level - reference, 1)))).collect();
-    result["balance"] = json!(balance);
     if let Some(folder) = stems {
         std::fs::create_dir_all(folder)?;
         let mut files = Vec::new();
         let mut manifest = Vec::new();
-        for stem in &parts {
+        for (stem, (_, level)) in parts.iter().zip(&levels) {
             let file = path_string(Path::new(folder).join(format!("{}.wav", stem.name)));
             let mut out = stem.channels.clone();
             scale(&mut out, gain);
             sound::write_wav(&file, &out, RATE)?;
-            manifest.push(json!({ "file": format!("{}.wav", stem.name), "role": stem.role, "level": stem.level, "locks": stem.locks }));
+            let mut entry = json!({ "file": format!("{}.wav", stem.name), "role": stem.role, "level": round_to(*level, 1), "locks": stem.locks });
+            // A melody's written notes (seconds, MIDI note), so review can check its rhythm and its notes exactly.
+            if stem.role == "lead"
+                && let Some(part) = arranged.parts.iter().find(|p| p.plan.name == stem.name)
+            {
+                let notes: Vec<Value> = part.events.iter().filter(|e| e.beat < arranged.beats).map(|e| json!([round_to(e.beat * 60.0 / tempo, 3), e.pitch])).collect();
+                entry["notes"] = json!(notes);
+            }
+            manifest.push(entry);
             files.push(file);
         }
-        let notes = "These add up to the mix before the master (the master's compressor, tone and limiter come after).";
-        write_json_file(Path::new(folder).join("stems.json"), &json!({ "tempo": tempo, "beatsPerBar": score.beats_per_bar.unwrap_or(4.0), "stems": manifest, "notes": notes }))?;
+        let notes = "These add up to the mix before the master (the master's compressor, tone and limiter come after). level: each stem's measured loudness (LUFS) in the mix before gain staging.";
+        write_json_file(Path::new(folder).join("stems.json"), &json!({ "tempo": tempo, "beatsPerBar": bar_beats(&score)?, "stems": manifest, "notes": notes }))?;
         result["stems"] = json!(files);
     }
     answer(result)
 }
 
 // A noise "riser" before each section led into with "riser" or "build": white noise that brightens and swells
-// over the last two bars and stops right on the downbeat. Returns a stereo sound, or nothing.
+// over the last two bars and stops right on the downbeat; and a "reverse" cymbal (a crash played backwards) that
+// swells over the last bar into a section led into with "reverse". Returns a stereo sound, or nothing.
 fn risers(score: &Score, seconds: f64) -> Result<Option<sound::Channels>> {
-    let spans: Vec<Span> = arrangement(score)?.unwrap_or_default().into_iter().filter(|s| (s.into == "riser" || s.into == "build") && s.start > 0.0).collect();
+    let spans: Vec<Span> = arrangement(score)?.unwrap_or_default().into_iter().filter(|s| ["riser", "build", "reverse"].contains(&s.into.as_str()) && s.start > 0.0).collect();
     if spans.is_empty() {
         return Ok(None);
     }
     let rate = f64::from(RATE);
     let seconds_per_beat = 60.0 / score.tempo.unwrap_or(120.0);
+    let beats_per_bar = bar_beats(score)?;
     let size = (seconds * rate).ceil() as usize;
     let mut out = vec![vec![0f32; size], vec![0f32; size]];
     let mut noise = Noise::new(score.seed.unwrap_or(1.0) * 17.0 + 3.0);
     for span in &spans {
         let end = js_round(span.start * seconds_per_beat * rate) as usize;
-        let length = end.min(js_round(2.0 * score.beats_per_bar.unwrap_or(4.0) * seconds_per_beat * rate) as usize);
+        let reverse = span.into == "reverse";
+        let bars = if reverse { 1.0 } else { 2.0 };
+        let length = end.min(js_round(bars * beats_per_bar * seconds_per_beat * rate) as usize);
         for channel in out.iter_mut() {
             let (mut low, mut band) = (0.0, 0.0); // a simple resonant filter (state variable), swept from 300 Hz up to 9 kHz
+            let mut high_pass = Biquad::new("highpass", 3500.0, 0.7, 0.0);
             for i in 0..length {
                 let t = i as f64 / length as f64;
-                let f = 2.0 * (std::f64::consts::PI * 300.0 * 30f64.powf(t) / rate).sin();
-                let high = noise.signed() - low - 0.6 * band;
-                band += f * high;
-                low += f * band;
                 let fade = 1f64.min((length - i) as f64 / (0.005 * rate)); // 5 ms off at the very end, no click
+                let value = if reverse {
+                    // A cymbal's decay, played backwards: bright noise rising faster and faster into the downbeat.
+                    let left = (length - i) as f64 / rate;
+                    high_pass.run(noise.signed()) * (-left / 0.45).exp()
+                } else {
+                    let f = 2.0 * (std::f64::consts::PI * 300.0 * 30f64.powf(t) / rate).sin();
+                    let high = noise.signed() - low - 0.6 * band;
+                    band += f * high;
+                    low += f * band;
+                    band * t * t
+                };
                 let at = end - length + i;
                 if at < channel.len() {
-                    channel[at] += (band * t * t * fade) as f32;
+                    channel[at] += (value * fade) as f32;
                 }
             }
         }
@@ -4436,16 +5431,26 @@ fn master_mix(raw: &str, output: &str, master: &Master, folder: &Path) -> Result
         format!("acompressor=threshold={}:ratio={}:attack=30:release=250:knee=4:detection=rms", 10f64.powf(master.threshold / 20.0), js(master.ratio)),
     ];
     ffmpeg(&strings!["-i", raw, "-af", tone.join(","), "-c:a", "pcm_f32le", &glued])?; // 32-bit float: nothing clips before the limiter
-    // The limiter takes off a little loudness when it works, so measure and correct once.
+    // The limiter takes off a little loudness when it works, so measure and correct. Its ceiling is a sample peak at
+    // 4x the rate; the true peak of the finished file (after the resample, or an mp3 encode) can still land a little
+    // over -1 dB, so the ceiling comes down until it does not.
     let mut gain = master.lufs - listen::loudness(&glued)?.lufs;
-    for _ in 0..2 {
-        let limit = format!("volume={}dB,aresample=192000,alimiter=limit={}:attack=2:release=60:level=false,aresample=48000", to_fixed(gain, 2), 10f64.powf(-1.2 / 20.0));
+    let mut ceiling = -1.2;
+    for _ in 0..4 {
+        let limit = format!("volume={}dB,aresample=192000,alimiter=limit={}:attack=2:release=60:level=false,aresample=48000", to_fixed(gain, 2), 10f64.powf(ceiling / 20.0));
         ffmpeg(&strings!["-i", &glued, "-af", limit, output])?;
-        let off = master.lufs - listen::loudness(output)?.lufs;
-        if off.abs() < 0.4 {
+        let level = listen::loudness(output)?;
+        let off = master.lufs - level.lufs;
+        let over = level.peak + 1.0;
+        if off.abs() < 0.4 && over <= 0.0 {
             break;
         }
-        gain += off;
+        if over > 0.0 {
+            ceiling -= over + 0.1;
+        }
+        if off.abs() >= 0.4 {
+            gain += off;
+        }
     }
     Ok(())
 }
@@ -4480,6 +5485,64 @@ impl Issue {
     }
 }
 
+// The score from its JSON. A value of the wrong type is explained with its path ("sections[0].energy: invalid
+// type: string "high", expected f64"): serde names the type, so the key that fails is found by leaving keys out.
+fn score_from(file: &str, raw: Value) -> Result<Score> {
+    match serde_json::from_value::<Score>(raw.clone()) {
+        Ok(score) => Ok(score),
+        Err(error) => {
+            let path = error_path(&raw).map(|p| format!("{p}: ")).unwrap_or_default();
+            bail!("{file}: {path}{error}")
+        }
+    }
+}
+
+// The key whose value a score cannot read: the first one without which it reads (inside tracks, sections and
+// objects, the field).
+fn error_path(raw: &Value) -> Option<String> {
+    let reads = |v: &Value| serde_json::from_value::<Score>(v.clone()).is_ok();
+    let without = |path: &[&str], n: Option<usize>, field: &str| -> Value {
+        let mut copy = raw.clone();
+        let mut at = &mut copy;
+        for key in path {
+            at = &mut at[*key];
+        }
+        if let Some(n) = n {
+            at = &mut at[n];
+        }
+        if let Some(fields) = at.as_object_mut() {
+            fields.shift_remove(field);
+        }
+        copy
+    };
+    for (key, value) in raw.as_object()? {
+        if !reads(&without(&[], None, key)) {
+            continue;
+        }
+        match value {
+            Value::Array(items) => {
+                for (n, item) in items.iter().enumerate() {
+                    for field in item.as_object().into_iter().flatten().map(|(f, _)| f) {
+                        if reads(&without(&[key], Some(n), field)) {
+                            return Some(format!("{key}[{n}].{field}"));
+                        }
+                    }
+                }
+            }
+            Value::Object(fields) => {
+                for field in fields.keys() {
+                    if reads(&without(&[key], None, field)) {
+                        return Some(format!("{key}.{field}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Some(key.clone());
+    }
+    None
+}
+
 // Keys a score does not know (usually a typo: "volum", "melodie"), with their JSON path.
 fn lint_keys(raw: &Value) -> Vec<Issue> {
     let mut issues = Vec::new();
@@ -4511,6 +5574,26 @@ fn lint_keys(raw: &Value) -> Vec<Issue> {
             unknown("drums".to_string(), key, DRUM_KEYS);
         }
     }
+    // Per-section maps name sections: a name that is not one (a capital letter, a typo) is a part that never plays there.
+    let names: Vec<&str> = raw["sections"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str()).collect();
+    if !names.is_empty() {
+        for (n, part) in raw["tracks"].as_array().into_iter().flatten().enumerate() {
+            for field in ["melody", "chords", "rhythm", "filter"] {
+                for key in part[field].as_object().into_iter().flatten().map(|(k, _)| k) {
+                    if key != "default" && !names.contains(&key.as_str()) {
+                        let near = closest(key, &names).map(|k| format!(" (did you mean \"{k}\"?)")).unwrap_or_default();
+                        issues.push(Issue::new(
+                            "high",
+                            None,
+                            None,
+                            format!("tracks[{n}].{field}.\"{key}\" names no section{near}, so it never plays (section names are exact, capitals too)"),
+                            format!("sections: {}; or \"default\" for every section the map does not name", names.join(", ")),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     issues
 }
 
@@ -4532,6 +5615,275 @@ fn chords_played(events: &[Event]) -> Vec<(f64, Vec<f64>)> {
 
 fn mean(values: &[f64]) -> Option<f64> {
     if values.is_empty() { None } else { Some(values.iter().sum::<f64>() / values.len() as f64) }
+}
+
+// The chord (and the section) sounding at a beat: from the parts that play the harmony, else the section's.
+fn harmony_at(arranged: &Arranged, beat: f64) -> Option<&Chord> {
+    for p in arranged.parts.iter().filter(|p| matches!(p.plan.role, Role::Chords | Role::Pad | Role::Bass)) {
+        if let Some(k) = chord_at(&p.windows, beat) {
+            return Some(&p.windows[k].chord);
+        }
+    }
+    let span = arranged.spans.as_ref()?.iter().find(|s| beat >= s.start - 1e-6 && beat < s.start + s.beats - 1e-6)?;
+    chord_at(&span.harmony, beat).map(|k| &span.harmony[k].chord)
+}
+
+// A melody note that rubs against the chord: not one of its tones, a half step above one (an "avoid note": the 4th
+// over a major 3rd, a b6 over the 5th, a major 7th over a b7), except the b9 and b13 a dominant chord takes.
+fn rubs(pitch: f64, chord: &Chord) -> bool {
+    let tones: Vec<i32> = chord.tones.iter().map(|t| t.rem_euclid(12)).chain([(chord.bass_class() - chord.root).rem_euclid(12)]).collect();
+    let r = (pitch.round() as i32 - chord.root).rem_euclid(12);
+    let dominant = tones.contains(&4) && tones.contains(&10);
+    !tones.contains(&r) && tones.contains(&(r - 1).rem_euclid(12)) && !(dominant && [1, 8].contains(&r))
+}
+
+// The mistakes an agent writing a score makes, read from the score and its arrangement: melodies whose length was
+// miscounted (they loop off the bar line or are cut off), two leads at once, melody notes that rub against the
+// chord, bass lines that leap or miss the chord, a song that stops dead, notes and pickups that never play, uneven
+// chord bars, drum patterns that drift in odd meters, a sub buried under a ducked four-on-the-floor kick.
+fn check_writing(score: &Score, arranged: &Arranged, issues: &mut Vec<Issue>, measured: &mut Map<String, Value>) -> Result<()> {
+    let beats_per_bar = bar_beats(score)?;
+    let bar_of = |beat: f64| (beat / beats_per_bar).floor() + 1.0;
+    let label = |p: &Played| format!("track {} ({})", p.plan.index + 1, role_name(p.plan.role));
+    let motifs = score.motifs.clone().unwrap_or_default();
+    let song_key = score.key.as_deref().map(parse_key).transpose()?;
+    let on = |p: &Played, span: &Span| p.plan.part.sections.as_ref().is_none_or(|names| names.contains(&span.name));
+
+    // (a) Melody lengths against the section and the bar line.
+    if let Some(spans) = &arranged.spans {
+        let mut said: Vec<(usize, String)> = Vec::new();
+        for p in &arranged.parts {
+            let Some(melody) = &p.plan.part.melody else { continue };
+            for span in spans.iter().filter(|s| on(p, s)) {
+                let Some(text) = melody.get(Some(&span.name)).filter(|t| !t.trim().is_empty()) else { continue };
+                let key = span.key.clone().or(song_key.clone());
+                let Ok(phrase) = parse_melody(text, &motifs, key.as_ref(), 0) else { continue };
+                let length = phrase.length;
+                let room = span.beats - p.plan.part.start.unwrap_or(0.0);
+                if length <= 0.0 || said.contains(&(p.plan.index, text.clone())) {
+                    continue;
+                }
+                let r = |v: f64| js(round_to(v, 2));
+                let off_bar = (length / beats_per_bar - (length / beats_per_bar).round()).abs() > 1e-6;
+                // A last note slurred over the bar line ("G5:4_") rings into the next section on purpose.
+                let tied_over = phrase.tones.last().is_some_and(|t| t.legato && t.beat < room - 1e-6 && (t.beat + t.length - length).abs() < 1e-6);
+                let issue = if length > room + 1e-6 && !tied_over {
+                    let over = length - room;
+                    Some((
+                        if over < beats_per_bar { "high" } else { "medium" },
+                        span.start + room,
+                        format!("the \"{}\" melody is {} beats but the section has {}: its last {} beats are cut off", span.name, r(length), r(room), r(over)),
+                        "count the lengths again (each note is 1 beat unless :length, rests count), or make the section longer".to_string(),
+                    ))
+                } else if length < room - 1e-6 && off_bar {
+                    Some((
+                        "high",
+                        span.start + length,
+                        format!("the \"{}\" melody is {} beats, not whole bars: it loops {} beats off the bar line from bar {}", span.name, r(length), r(length - (length / beats_per_bar).floor() * beats_per_bar), bar_of(span.start + length)),
+                        format!("make it {} or {} beats (count the lengths again; a rest at the end keeps a phrase's length)", js((length / beats_per_bar).floor() * beats_per_bar), js((length / beats_per_bar).ceil() * beats_per_bar)),
+                    ))
+                } else if length < room - 1e-6 && (room / length - (room / length).round()).abs() > 1e-6 {
+                    Some((
+                        "medium",
+                        span.start + (room / length).floor() * length,
+                        format!("the \"{}\" melody ({} beats) loops {} times in the section: the last time is cut off", span.name, r(length), js(round_to(room / length, 2))),
+                        "write the melody for the whole section, or a length that divides it (4, 8, 16 or 32 beats in 4/4)".to_string(),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((severity, at, problem, fix)) = issue {
+                    said.push((p.plan.index, text.clone()));
+                    issues.push(Issue::new(severity, Some(bar_of(at)), Some(&label(p)), problem, fix));
+                }
+            }
+        }
+    }
+
+    // (c) Two leads at once, or a counter-line rubbing against the lead.
+    let leads: Vec<&Played> = arranged.parts.iter().filter(|p| p.plan.role == Role::Lead && p.plan.part.volume != Some(0.0)).collect();
+    let counters: Vec<&Played> = arranged.parts.iter().filter(|p| p.plan.role == Role::Counter && p.plan.part.volume != Some(0.0)).collect();
+    let overlap = |a: &Event, b: &Event| a.beat.max(b.beat) < (a.beat + a.length).min(b.beat + b.length) - 0.1;
+    let mut collision: Option<(f64, String)> = None;
+    for (i, a) in leads.iter().enumerate() {
+        for b in leads.iter().skip(i + 1).chain(counters.iter()) {
+            let counter = b.plan.role == Role::Counter;
+            let found = a.events.iter().filter(|x| x.beat < arranged.beats).find_map(|x| {
+                b.events.iter().find(|y| overlap(x, y) && (!counter || [0, 1, 13].contains(&((x.pitch - y.pitch).abs().round() as i32)))).map(|_| x.beat)
+            });
+            if let (Some(beat), None) = (found, &collision) {
+                collision = Some((beat, format!("{} and {}", label(a), label(b))));
+            }
+        }
+    }
+    if let Some((beat, who)) = collision {
+        issues.push(Issue::new("medium", Some(bar_of(beat)), None, format!("{who} play at once: the two lines collide (a held note under the next melody's pickup, or a unison or half step)"), "end the first line before the other comes in (shorten its last note, or leave a rest), or move one to \"role\": \"counter\" an octave away"));
+    }
+
+    // (d) Melody notes that rub against the chord, on the beat and held.
+    let mut held = 0;
+    let mut rubbing: Vec<f64> = Vec::new();
+    for p in &leads {
+        for e in p.events.iter().filter(|e| e.length >= 0.5 && e.beat < arranged.beats) {
+            let origin = arranged.spans.as_ref().and_then(|s| s.iter().find(|s| e.beat >= s.start - 1e-6 && e.beat < s.start + s.beats)).map_or(0.0, |s| s.start);
+            if ((e.beat - origin) % 1.0).abs() > 1e-6 {
+                continue;
+            }
+            let Some(chord) = harmony_at(arranged, e.beat) else { continue };
+            held += 1;
+            if rubs(e.pitch, chord) {
+                rubbing.push(e.beat);
+            }
+        }
+    }
+    if held > 0 {
+        let share = rubbing.len() as f64 / f64::from(held);
+        measured.insert("melodyClashes".into(), json!(round_to(share, 2)));
+        if rubbing.len() >= 2 && share >= 0.06 {
+            issues.push(Issue::new(
+                if share >= 0.15 { "high" } else { "medium" },
+                Some(bar_of(rubbing[0])),
+                leads.first().map(|p| label(p)).as_deref(),
+                format!("{} melody notes on the beat rub a half step against the chord ({}% of the held ones)", rubbing.len(), js(round(share * 100.0))),
+                "on the beat, use a chord tone (or the 9th, 6th, a #11): move the note a step, put it off the beat as a passing note, or change the chord",
+            ));
+        }
+    }
+
+    // (e) Bass lines: leaps wider than a 9th, notes off the chord on beats 1 and 3.
+    for p in arranged.parts.iter().filter(|p| p.plan.role == Role::Bass) {
+        let mut line: Vec<Event> = Vec::new();
+        for e in p.events.iter().filter(|e| e.beat < arranged.beats) {
+            match line.last_mut() {
+                Some(last) if (last.beat - e.beat).abs() < 0.05 => last.pitch = last.pitch.min(e.pitch),
+                _ => line.push(*e),
+            }
+        }
+        if line.len() < 8 {
+            continue;
+        }
+        let leaps: Vec<f64> = line.windows(2).filter(|w| (w[1].pitch - w[0].pitch).abs() > 14.0).map(|w| w[1].beat).collect();
+        let strong: Vec<&Event> = line
+            .iter()
+            .filter(|e| {
+                let position = e.beat % beats_per_bar;
+                e.length >= 0.5 && (position.abs() < 1e-6 || (beats_per_bar == 4.0 && (position - 2.0).abs() < 1e-6))
+            })
+            .collect();
+        let off: Vec<f64> = strong
+            .iter()
+            .filter(|e| harmony_at(arranged, e.beat).is_some_and(|c| {
+                let tones: Vec<i32> = c.tones.iter().map(|t| t.rem_euclid(12)).chain([(c.bass_class() - c.root).rem_euclid(12)]).collect();
+                !tones.contains(&(e.pitch.round() as i32 - c.root).rem_euclid(12))
+            }))
+            .map(|e| e.beat)
+            .collect();
+        let leap_share = leaps.len() as f64 / (line.len() - 1) as f64;
+        let off_share = off.len() as f64 / strong.len().max(1) as f64;
+        measured.insert("bassLeaps".into(), json!(round_to(leap_share.max(measured.get("bassLeaps").and_then(Value::as_f64).unwrap_or(0.0)), 2)));
+        measured.insert("bassOffChord".into(), json!(round_to(off_share.max(measured.get("bassOffChord").and_then(Value::as_f64).unwrap_or(0.0)), 2)));
+        if leaps.len() >= 3 && leap_share > 0.04 {
+            issues.push(Issue::new("medium", Some(bar_of(leaps[0])), Some(&label(p)), format!("{}% of the bass line's steps leap more than a 9th", js(round(leap_share * 100.0))), "keep the bass within an octave from note to note: \"rhythm\": \"lock\", \"root\" or \"walking\", or a lower \"octave\" for the high notes"));
+        }
+        if off.len() >= 3 && off_share > 0.08 {
+            issues.push(Issue::new("medium", Some(bar_of(off[0])), Some(&label(p)), format!("{}% of the bass notes on beats 1 and 3 are not in the chord", js(round(off_share * 100.0))), "land on the root, 3rd or 5th on the strong beats; passing notes go on beats 2 and 4"));
+        }
+    }
+
+    // (f) The ending: a song cut on the bar line stops on a short chord.
+    if ending_of(score)? == "cut" {
+        let comps: Vec<&Played> = arranged.parts.iter().filter(|p| matches!(p.plan.role, Role::Chords | Role::Pad) && !p.events.is_empty()).collect();
+        let last = comps.iter().flat_map(|p| p.events.iter()).map(|e| e.beat).fold(f64::NEG_INFINITY, f64::max);
+        let longest = comps.iter().flat_map(|p| p.events.iter()).filter(|e| e.beat >= last - 0.07).map(|e| e.length).fold(0.0, f64::max);
+        if last.is_finite() && longest < 1.0 {
+            issues.push(Issue::new("medium", Some(bar_of(last)), None, format!("the song stops dead: its last chord lasts {} of a beat", js(round_to(longest, 2))), "leave \"ending\" out (the default \"ring\" lands a final chord that rings out), or end on a held chord"));
+        }
+    }
+
+    // Exact notes and pickups that never play.
+    if let Some(spans) = &arranged.spans {
+        for p in &arranged.parts {
+            let part = &p.plan.part;
+            let playing: Vec<&Span> = spans.iter().filter(|s| on(p, s)).collect();
+            if let Some(notes) = part.notes.as_ref().filter(|n| !n.is_empty()) {
+                let song_beats = part.at.as_deref() == Some("song");
+                let longest = playing.iter().map(|s| s.beats).fold(0.0, f64::max);
+                if let Some(n) = notes.iter().find(|n| n.beat() < 0.0) {
+                    issues.push(Issue::new("medium", None, Some(&label(p)), format!("a note at beat {} is before the start, so it never plays", js(n.beat())), "beats count from 0"));
+                }
+                if !song_beats {
+                    if let Some(n) = notes.iter().find(|n| n.beat() >= longest) {
+                        issues.push(Issue::new(
+                            "medium",
+                            None,
+                            Some(&label(p)),
+                            format!("a note at beat {} never plays: with sections, notes count from each section's start, and this part's sections are at most {} beats", js(n.beat()), js(longest)),
+                            "add \"at\": \"song\" to the part for beats from the song's start, or write each section's notes from its own beat 0",
+                        ));
+                    }
+                    if part.repeat.is_some() {
+                        issues.push(Issue::new("medium", None, Some(&label(p)), "\"repeat\" does nothing in a song with sections: the notes loop through each section on their own".into(), "leave out \"repeat\" (or use \"at\": \"song\" with \"repeat\" and \"length\" for exact repeats)"));
+                    }
+                }
+            }
+            if let Some(pickup) = part.pickup.filter(|p| *p > 0.0) {
+                if playing.first().is_some_and(|s| s.start == 0.0) && part.melody.is_some() {
+                    issues.push(Issue::new("medium", Some(1.0), Some(&label(p)), format!("the {}-beat pickup of the first section would start before the song: it is left out", js(pickup)), "start the song with a bar of intro (a section without this part), or put the pickup notes in the melody after a rest"));
+                }
+                if let Some(s) = playing.iter().find(|s| pickup >= s.beats) {
+                    issues.push(Issue::new("medium", None, Some(&label(p)), format!("\"pickup\" is {} beats, as long as section \"{}\" ({} beats)", js(pickup), s.name, js(s.beats)), "a pickup is the beat or two before the bar line: 0.5, 1 or 2"));
+                }
+            }
+        }
+    }
+
+    // Bars with chords that do not divide the bar (three in 4/4 get 1⅓ beats each).
+    let mut lines: Vec<String> = score.chords.iter().cloned().collect();
+    lines.extend(score.sections.iter().flatten().filter_map(|s| s.chords.clone()));
+    for part in score.tracks.iter().flatten() {
+        lines.extend(part.chords.iter().flat_map(|c| c.values().into_iter().cloned()));
+    }
+    if let Some((text, count)) = lines.iter().filter(|l| l.contains('|')).find_map(|l| {
+        l.split('|').map(|b| b.split_whitespace().count()).find(|n| *n > 0 && ((beats_per_bar / *n as f64) * 2.0).fract() > 1e-6).map(|n| (l.clone(), n))
+    }) {
+        issues.push(Issue::new(
+            "medium",
+            None,
+            None,
+            format!("a bar of \"{text}\" has {count} chords: each gets {} beats", js(round_to(beats_per_bar / count as f64, 2))),
+            "say how the bar is shared with \".\" (hold): \"C . F G\" is 2 + 1 + 1 beats",
+        ));
+    }
+
+    // Drum patterns that drift across the bar line in an odd meter.
+    let per_bar = (beats_per_bar * 4.0).round() as usize;
+    let mut patterns: Vec<(String, String)> = score.drums.iter().flat_map(|d| d.pattern.iter().flatten()).map(|(k, v)| (format!("drums.pattern.{k}"), v.clone())).collect();
+    for s in score.sections.iter().flatten() {
+        if let Some(SectionDrums::Pattern(p)) = &s.drums {
+            patterns.extend(p.iter().map(|(k, v)| (format!("section \"{}\" drums.{k}", s.name), v.clone())));
+        }
+    }
+    if let Some((name, steps)) = patterns.iter().find(|(_, v)| {
+        let n = v.chars().count();
+        n > 0 && !n.is_multiple_of(per_bar) && !n.is_multiple_of(16) && !per_bar.is_multiple_of(n)
+    }) {
+        issues.push(Issue::new("medium", None, None, format!("{name} is {} steps, not whole bars of {per_bar}: it drifts across the bar line", steps.chars().count()), format!("write {per_bar} steps per bar (a 16th each)")));
+    }
+
+    // A bass locked to a four-on-the-floor kick under a strong duck: every note starts exactly where the kick ducks it.
+    let duck = master_settings(score.master.as_ref())?.map_or(0.0, |m| m.duck);
+    if duck >= 3.0 {
+        let kicks: Vec<f64> = arranged.drums.iter().filter(|e| e.pitch == drum("kick")).map(|e| e.beat).collect();
+        for p in arranged.parts.iter().filter(|p| p.plan.role == Role::Bass) {
+            let locked = p.plan.part.rhythm.as_ref().is_none_or(|r| r.values().iter().any(|v| ["lock", "bass"].contains(&v.as_str())));
+            let on_kick = p.events.iter().filter(|e| kicks.iter().any(|k| (k - e.beat).abs() < 0.01)).count();
+            let every_beat = kicks.iter().filter(|k| (*k % 1.0).abs() < 1e-6).count() as f64 >= 0.9 * kicks.len() as f64 && kicks.len() as f64 >= arranged.beats * 0.4;
+            if locked && every_beat && p.events.len() >= 8 && on_kick as f64 >= 0.8 * p.events.len() as f64 {
+                issues.push(Issue::new("medium", None, Some(&label(p)), format!("the bass starts every note on a four-on-the-floor kick that ducks it {} dB: each note's attack is buried", js(duck)), "\"rhythm\": \"offbeat\" (between the kicks) or \"pedal\" (held: it pumps with the kick)"));
+            }
+        }
+    }
+    Ok(())
 }
 
 // The writing, measured: voice movement, melody rhythm and register, bass and kick, harmony across the song,
@@ -4753,9 +6105,11 @@ fn check_arranged(score: &Score, arranged: &Arranged) -> Result<(Vec<Issue>, Map
     for p in parts {
         let (low, high) = instrument_range(&p.plan.source);
         if let Some(e) = p.events.iter().find(|e| e.pitch < low - 1e-6 || e.pitch > high + 1e-6) {
-            issues.push(Issue::new("medium", Some(bar_of(e.beat)), Some(&label(p)), format!("note {} is outside this instrument's range", js(e.pitch)), "move it by an octave, or choose an instrument that reaches it"));
+            issues.push(Issue::new("medium", Some(bar_of(e.beat)), Some(&label(p)), format!("note {} is outside this instrument's range ({} to {})", note_name(e.pitch), note_name(low), note_name(high)), "move it by an octave, or choose an instrument that reaches it"));
         }
     }
+
+    check_writing(score, arranged, &mut issues, &mut measured)?;
 
     // The whole band repeating itself exactly for 16 bars or more.
     let mut signature: Vec<Vec<(i64, i64, i64)>> = vec![Vec::new(); arranged.bars.max(1.0) as usize];
@@ -4780,7 +6134,7 @@ fn check_arranged(score: &Score, arranged: &Arranged) -> Result<(Vec<Issue>, Map
     }
     measured.insert("identicalBars".into(), json!(longest));
     if longest >= 16 {
-        issues.push(Issue::new("low", None, None, format!("the whole arrangement repeats itself note for note for {longest} bars"), "vary the repeat: a counter-line, a different drum section, the melody up an octave, a new chord at the end"));
+        issues.push(Issue::new("medium", None, None, format!("the whole arrangement repeats itself note for note for {longest} bars"), "vary the repeat: a counter-line, a different drum section, the melody up an octave, a new chord at the end"));
     }
     Ok((issues, measured))
 }
@@ -4791,7 +6145,7 @@ fn check_arranged(score: &Score, arranged: &Arranged) -> Result<(Vec<Issue>, Map
 pub fn check(score_file: &str) -> Result<Answer> {
     let raw = read_json(score_file)?;
     let mut issues = lint_keys(&raw);
-    let score: Score = serde_json::from_value(raw).map_err(|error| anyhow!("{score_file}: {error}"))?;
+    let score = score_from(score_file, raw)?;
     let arranged = arrange(&score)?;
     let (found, measured) = check_arranged(&score, &arranged)?;
     issues.extend(found);
@@ -4835,6 +6189,11 @@ pub const GENRES: &[(&str, f64, f64, f64, bool, bool)] = &[
     ("cinematic", -1.0, -3.0, -6.0, false, false),
     ("orchestral", -3.0, -3.0, -10.0, false, false),
     ("ambient", -2.0, -2.0, -5.0, false, true),
+    ("funk", 0.5, 1.0, -1.0, false, false),
+    ("synthwave", 1.5, 0.0, -1.0, true, false),
+    ("ballad", -3.0, -1.0, -3.0, false, false),
+    ("corporate", 0.0, 0.5, 0.0, false, false),
+    ("dnb", 3.0, 0.0, 0.0, true, false),
 ];
 
 // A 12-note profile (C, C#, … B) of each stretch of a sound: how much of each pitch it has, 80 Hz-2 kHz.
@@ -4940,10 +6299,67 @@ fn onsets_of(mono: &[f32]) -> Vec<f64> {
     out
 }
 
-/// What a producer would hear: a score 0-10 and what to fix. Mix checks (loudness, tonal balance for the genre or
-/// a reference, width, build and drops, the start and the ending) and musical ones: the harmony looping one short
-/// progression the whole way, and, with the stems folder from compose --stems, the melody's level against the
-/// band, the tuning of each melodic part, and whether the bass lands with the kick.
+// How far one line stands out of a mix (dB), heard from the mix alone. In each 85 ms stretch the strongest pitch
+// (a harmonic series rooted from G3 to C7, weighted the way loudness is heard) is found and its harmonics taken
+// away; then the strongest pitch left (the loudest note of the chords under it) is found the same way. A tune on top
+// of the band stands well clear of the next voice; when a chord's top note is the strongest thing, the next voice is
+// close behind it. The measure is how clear the strongest line is at its clearest (the clearest tenth of the loud
+// stretches): about 10 dB and more with a tune on top, 7 and under when it is buried or there is none. An estimate:
+// a loud, bright voicing or a doubled line can pass for a melody.
+fn melody_prominence(mono: &[f32]) -> Option<f64> {
+    use rustfft::{FftPlanner, num_complex::Complex};
+    const SIZE: usize = 4096;
+    let rate = f64::from(RATE);
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(SIZE);
+    let window: Vec<f64> = (0..SIZE).map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (SIZE - 1) as f64).cos()).collect();
+    let bin = |f: f64| (f * SIZE as f64 / rate).round() as usize;
+    let loudest = mono.chunks(SIZE).map(|c| c.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>()).fold(0.0, f64::max);
+    let mut values = Vec::new();
+    for frame in mono.chunks_exact(SIZE) {
+        if frame.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() < loudest * 1e-3 {
+            continue;
+        }
+        let mut buffer: Vec<Complex<f64>> = frame.iter().zip(&window).map(|(v, w)| Complex::new(f64::from(*v) * w, 0.0)).collect();
+        fft.process(&mut buffer);
+        // Weighted the way loudness is heard: the low mids count less than the presence range.
+        let mut power: Vec<f64> = buffer[..SIZE / 2].iter().enumerate().map(|(k, c)| c.norm_sqr() * (k as f64 * rate / SIZE as f64 / 1500.0).powi(2).min(1.0)).collect();
+        let strongest = |power: &[f64], skip: Option<usize>| -> (usize, f64) {
+            let peak = |f: f64| {
+                let k = bin(f);
+                if k + 2 >= power.len() { 0.0 } else { power[k.saturating_sub(1)..k + 2].iter().cloned().fold(0.0, f64::max) }
+            };
+            (55..=96usize)
+                .filter(|n| skip.is_none_or(|s| n.abs_diff(s) > 1))
+                .map(|n| (n, (1..=5).map(|h| 0.8f64.powi(h - 1) * peak(hz(n as f64) * f64::from(h))).sum::<f64>()))
+                .fold((0, 0.0), |best, (n, s)| if s > best.1 { (n, s) } else { best })
+        };
+        let (top, best) = strongest(&power, None);
+        if best <= 0.0 {
+            continue;
+        }
+        // Take the strongest pitch's harmonics away, then find the next voice.
+        for h in 1..=12 {
+            let k = bin(hz(top as f64) * f64::from(h));
+            for b in k.saturating_sub(2)..(k + 3).min(power.len()) {
+                power[b] = 0.0;
+            }
+        }
+        let (_, next) = strongest(&power, Some(top));
+        values.push(10.0 * (best / next.max(best * 1e-3)).log10());
+    }
+    if values.len() < 8 {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    Some(values[values.len() * 9 / 10])
+}
+
+/// What a producer would hear, in two parts: the `mix` (loudness, tonal balance for the genre or a reference,
+/// width, the start) and the `music` (the build and the ending, the harmony looping one short progression, whether a
+/// melody stands out; with the stems folder from compose --stems: the melody's level against the band, notes that
+/// rub against the chords, a melody stuck on the beat, the tuning of each melodic part, and whether the bass lands
+/// with the kick). Each part says how sure it is: without stems the music is heard from the mix alone. There is no
+/// single score: listen to what it names and decide.
 pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: Option<&str>) -> Result<Answer> {
     require_file(input)?;
     let genre = match genre.filter(|g| !g.is_empty()) {
@@ -4962,9 +6378,8 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
         (None, Some(g)) => format!("a typical {} mix", g.0),
         _ => "a typical pop mix".to_string(),
     };
-    let tone = if reference.is_some() { 2.0 } else { 1.0 }; // how much tonal problems count: less against the rough built-in balance
-    let mut issues: Vec<(String, String, f64)> = Vec::new();
-    let mut add = |weight: f64, problem: String, fix: String| issues.push((problem, fix, weight));
+    let mut mix: Vec<(String, String)> = Vec::new();
+    let mut music: Vec<(String, String)> = Vec::new();
     let file = serde_json::to_string(input)?;
     let channels = sound::decode(input, 0.0, None)?;
     let length = channels[0].len() as f64 / f64::from(RATE);
@@ -4976,15 +6391,14 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     // Loudness: the level online video aims for, without clipping.
     let level = listen::loudness(input)?;
     for issue in &level.issues {
-        add(2.0, issue.problem.clone(), issue.fix.clone());
+        mix.push((issue.problem.clone(), issue.fix.clone()));
     }
     let squashed_ok = genre.is_some_and(|g| g.4);
     if level.lufs > -60.0 && level.range < 2.0 && !squashed_ok {
-        add(
-            1.0,
+        mix.push((
             format!("squashed: hardly any loud and quiet parts (range {} LU)", js(level.range)),
             "let the verses be quieter than the choruses (lower energy, or fewer parts) instead of everything at full level".into(),
-        );
+        ));
     }
 
     // Tonal balance, against the reference (or a typical mix of the genre).
@@ -4994,27 +6408,27 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     let (low, mud, presence, air) = (off(1, 2), off(3, 4), off(6, 7), off(8, 9));
     let r1 = |v: f64| js(round_to(v, 1));
     if low < -8.0 {
-        add(tone, format!("thin low end ({} dB under {than} below 150 Hz)", r1(low)), format!("{CLI} sound eq {file} fuller.wav --bass 4   (or a louder bass part / kick)"));
+        mix.push((format!("thin low end ({} dB under {than} below 150 Hz)", r1(low)), format!("{CLI} sound eq {file} fuller.wav --bass 4   (or a louder bass part / kick)")));
     }
     if low > 6.0 {
-        add(tone, format!("boomy low end ({} dB over {than} below 150 Hz)", r1(low)), format!("{CLI} sound eq {file} tighter.wav --bass -4"));
+        mix.push((format!("boomy low end ({} dB over {than} below 150 Hz)", r1(low)), format!("{CLI} sound eq {file} tighter.wav --bass -4")));
     }
     if mud > 5.0 {
-        add(tone, format!("muddy low-mids ({} dB over {than} at 250-500 Hz)", r1(mud)), "fewer parts in the same octave (raise the chords' \"octave\"), or \"fx\": {\"eq\": {\"low\": -4}} on pads and keys".into());
+        mix.push((format!("muddy low-mids ({} dB over {than} at 250-500 Hz)", r1(mud)), "fewer parts in the same octave (raise the chords' \"octave\"), or \"fx\": {\"eq\": {\"low\": -4}} on pads and keys".into()));
     }
     if presence < -7.0 {
-        add(tone, format!("dull: little bite at 2-4 kHz ({} dB under {than})", r1(presence)), format!("{CLI} sound eq {file} brighter.wav --treble 4   (or \"fx\": {{\"eq\": {{\"high\": 3}}}} on the lead)"));
+        mix.push((format!("dull: little bite at 2-4 kHz ({} dB under {than})", r1(presence)), format!("{CLI} sound eq {file} brighter.wav --treble 4   (or \"fx\": {{\"eq\": {{\"high\": 3}}}} on the lead)")));
     }
     if presence > 6.0 {
-        add(tone, format!("harsh 2-4 kHz ({} dB over {than})", r1(presence)), format!("{CLI} sound eq {file} softer.wav --treble -3"));
+        mix.push((format!("harsh 2-4 kHz ({} dB over {than})", r1(presence)), format!("{CLI} sound eq {file} softer.wav --treble -3")));
     }
     if air < -10.0 {
-        add(1.0, format!("no air: little above 8 kHz ({} dB under {than})", r1(air)), "add hi-hats, shakers or a brighter reverb; or: sound eq --treble 3".into());
+        mix.push((format!("no air: little above 8 kHz ({} dB under {than})", r1(air)), "add hi-hats, shakers or a brighter reverb; or: sound eq --treble 3".into()));
     }
     if let Some(reference) = reference
         && low.abs().max(mud.abs()).max(presence.abs()).max(air.abs()) > 4.0
     {
-        add(0.0, "the tonal balance differs from the reference".into(), format!("{CLI} sound match {file} matched.wav --reference {}", serde_json::to_string(reference)?));
+        mix.push(("the tonal balance differs from the reference".into(), format!("{CLI} sound match {file} matched.wav --reference {}", serde_json::to_string(reference)?)));
     }
 
     // Stereo width: how alike the left and right sides are (1 = the same, mono).
@@ -5029,10 +6443,10 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
         let alike = both / (left * right + 1e-12).sqrt();
         measured.insert("width".into(), json!(round_to(alike, 2)));
         if alike > 0.97 {
-            add(1.0, "mono: left and right are the same, so it sounds small".into(), "pan parts apart (\"pan\": -0.4 / 0.4), \"double\": true on guitars or keys, or more \"space\"".into());
+            mix.push(("mono: left and right are the same, so it sounds small".into(), "pan parts apart (\"pan\": -0.4 / 0.4), \"double\": true on guitars or keys, or more \"space\"".into()));
         }
         if alike < 0.2 {
-            add(1.0, "very wide or out of phase: it may sound hollow, and parts vanish on a phone speaker".into(), "pan parts closer to the middle; keep bass and kick centred".into());
+            mix.push(("very wide or out of phase: it may sound hollow, and parts vanish on a phone speaker".into(), "pan parts closer to the middle; keep bass and kick centred".into()));
         }
     }
 
@@ -5049,29 +6463,28 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     let at = |share: f64| sorted[(sorted.len() as f64 * share).floor() as usize];
     let contrast = if sorted.is_empty() { 0.0 } else { round_to(at(0.9) - at(0.1), 1) };
     if length >= 20.0 && contrast < 3.0 && !genre.is_some_and(|g| g.5) {
-        add(
-            2.0,
+        music.push((
             format!("flat: the energy stays the same all the way ({} dB between the quiet and loud parts)", js(contrast)),
             "give it sections: a sparser intro and verse, a fuller chorus, a break; bring parts in and out every 8 bars".into(),
-        );
+        ));
     }
     // The start and the ending.
     let quiet_start = full.iter().position(|v| *v > -50.0).map_or(-1.0, |i| i as f64) * 0.5;
     if quiet_start > 1.0 {
-        add(1.0, format!("{} s of silence before the music starts", js(quiet_start)), format!("{CLI} sound trim {file} trimmed.wav --start {} --end {}", js(quiet_start), js(round(length))));
+        mix.push((format!("{} s of silence before the music starts", js(quiet_start)), format!("{CLI} sound trim {file} trimmed.wav --start {} --end {}", js(quiet_start), js(round(length)))));
     }
     let end = full.iter().rev().take(2).sum::<f64>() / 2.0;
     let middle = if sorted.is_empty() { -60.0 } else { at(0.5) };
     if length >= 10.0 && end > middle - 3.0 {
-        add(1.0, "it stops abruptly at full level".into(), format!("end on a held chord or let it ring out; or: {CLI} sound fade {file} ending.wav --out 2"));
+        music.push(("it stops abruptly at full level".into(), format!("end on a held chord that rings out (compose: leave \"ending\" at \"ring\"); or: {CLI} sound fade {file} ending.wav --out 2")));
     }
 
     // Harmony: the same short progression all the way through (the loop that makes music sound generated).
+    let mono: Vec<f32> = channels[0].iter().zip(channels.get(1).unwrap_or(&channels[0])).map(|(l, r)| (l + r) / 2.0).collect();
     if length >= 30.0
         && let Ok(beats) = listen::beats(input, 4)
         && beats.downbeats.len() >= 16
     {
-        let mono: Vec<f32> = channels[0].iter().zip(&channels[1]).map(|(l, r)| (l + r) / 2.0).collect();
         let profiles = chroma(&mono, &beats.downbeats);
         let alike = |a: &[f64; 12], b: &[f64; 12]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
         let sounding: Vec<usize> = (0..profiles.len()).filter(|k| profiles[*k].iter().any(|v| *v > 0.0)).collect();
@@ -5090,19 +6503,42 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
         }
         measured.insert("harmonyLoopBars".into(), json!(loop_bars));
         if let Some(p) = loop_bars.filter(|p| *p <= 4 && profiles.len() >= 24) {
-            add(
-                2.0,
+            music.push((
                 format!("the harmony is one {p}-bar loop from start to end ({} bars): it sounds like a demo loop, not a song", profiles.len()),
                 "write sections with their own chords (score sections \"chords\"): a verse, a lift, a chorus that lands somewhere new".into(),
-            );
+            ));
+        }
+    }
+    // A melody on top, estimated from the mix itself.
+    if let Some(prominence) = melody_prominence(&mono) {
+        measured.insert("melodyProminence".into(), json!(round_to(prominence, 1)));
+        if stems.is_none() && prominence < 7.0 {
+            music.push((
+                format!("no line clearly on top: at its clearest the strongest line is only {} dB over the next voice (an estimate from the mix; compose --stems and review --stems measure the melody)", r1(prominence)),
+                "if there is a melody, turn it up (\"volume\" 1-1.2), move it up an octave, or thin the parts in its register".into(),
+            ));
         }
     }
 
-    // With stems: is the melody heard, are the melodic parts in tune, does the bass land with the kick?
-    if let Some(folder) = stems.filter(|s| !s.is_empty()) {
+    // With stems: is the melody heard and in tune, does it rub against the chords or sit only on the beat, does the
+    // bass land with the kick?
+    let with_stems = stems.filter(|s| !s.is_empty());
+    if let Some(folder) = with_stems {
         let manifest = read_json(&path_string(Path::new(folder).join("stems.json"))).context("--stems is the folder compose --stems wrote (with stems.json)")?;
+        let tempo = manifest["tempo"].as_f64().unwrap_or(120.0);
         let mut loaded: Vec<(String, sound::Channels)> = Vec::new();
         let mut locking: Vec<usize> = Vec::new(); // the bass stems meant to land with the kick
+        // The melody's written notes (seconds, MIDI note) when compose saved them.
+        let mut written: Vec<(f64, Option<f64>)> = manifest["stems"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["role"] == "lead")
+            .flat_map(|s| s["notes"].as_array().cloned().unwrap_or_default())
+            .filter_map(|n| Some((n[0].as_f64()?, n[1].as_f64())))
+            .collect();
+        written.sort_by(|a, b| a.0.total_cmp(&b.0));
+        written.dedup_by(|a, b| (a.0 - b.0).abs() < 0.03);
         for stem in manifest["stems"].as_array().into_iter().flatten() {
             let path = path_string(Path::new(folder).join(stem["file"].as_str().unwrap_or("")));
             if stem["role"] == "bass" && stem["locks"] != false {
@@ -5110,6 +6546,16 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
             }
             loaded.push((stem["role"].as_str().unwrap_or("").to_string(), sound::decode(&path, 0.0, None)?));
         }
+        let mono_of_roles = |roles: &[&str]| -> Vec<f32> {
+            let size = loaded.iter().map(|(_, c)| c[0].len()).max().unwrap_or(0);
+            let mut out = vec![0f32; size];
+            for (_, c) in loaded.iter().filter(|(r, _)| roles.contains(&r.as_str())) {
+                for (i, (l, r)) in c[0].iter().zip(c.get(1).unwrap_or(&c[0])).enumerate() {
+                    out[i] += (l + r) / 2.0;
+                }
+            }
+            out
+        };
         let levels: Vec<(String, Vec<f64>)> = loaded.iter().map(|(role, c)| (role.clone(), block_levels(c))).collect();
         // The melody against everything else, where it plays.
         let mut gaps = Vec::new();
@@ -5126,8 +6572,53 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
             gaps.sort_by(f64::total_cmp);
             let gap = gaps[gaps.len() / 2];
             measured.insert("melodyOverBand".into(), json!(round_to(gap, 1)));
-            if gap < -9.0 {
-                add(2.0, format!("the melody is buried: {} dB under the rest of the band where it plays", r1(gap)), "turn the lead up (\"volume\" 1 or more), thin the chords under it, or move it up an octave".into());
+            if gap < -7.0 {
+                music.push((format!("the melody is buried: {} dB under the rest of the band where it plays", r1(gap)), "turn the lead up (\"volume\" 1 or more), thin the chords under it, or move it up an octave".into()));
+            }
+        }
+        // The melody's rhythm and notes: where its notes start against the beat, and their pitch against the chords.
+        let lead = mono_of_roles(&["lead"]);
+        if lead.iter().any(|v| *v != 0.0) {
+            // Where its notes start: the written notes, else heard from the stem.
+            let starts: Vec<(f64, Option<f64>)> = if written.is_empty() { onsets_of(&lead).into_iter().map(|t| (t, None)).collect() } else { written.clone() };
+            let rate = f64::from(RATE);
+            if starts.len() >= 12 {
+                let off = starts.iter().filter(|(t, _)| {
+                    let beat = *t * tempo / 60.0;
+                    (beat - beat.round()).abs() > 0.08
+                });
+                let share = off.count() as f64 / starts.len() as f64;
+                measured.insert("melodyOffbeat".into(), json!(round_to(share, 2)));
+                if share < 0.08 {
+                    music.push(("every melody note starts on the beat: it sounds mechanical".into(), "start phrases on an \"and\" (- :0.5 first), anticipate the downbeat, use dotted rhythms and pickups".into()));
+                }
+            }
+            let band = mono_of_roles(&["chords", "pad", "bass"]);
+            let (mut pitched, mut rubbing) = (0, 0);
+            for (t, note) in &starts {
+                let from = ((t + 0.06) * rate) as usize;
+                if from + 4096 > lead.len() || from + 12000 > band.len() {
+                    continue;
+                }
+                let Some(pitch) = note.or_else(|| pitch_of(&lead[from..from + 4096]).map(|f| 69.0 + 12.0 * (f / 440.0).log2())) else { continue };
+                let class = (pitch.round() as i64).rem_euclid(12) as usize;
+                let profile = chroma(&band, &[t + 0.06, t + 0.06 + 0.25]);
+                let Some(p) = profile.first() else { continue };
+                let top = p.iter().cloned().fold(0.0, f64::max);
+                if top <= 0.0 {
+                    continue;
+                }
+                pitched += 1;
+                if p[class] < 0.3 * top && p[(class + 11) % 12] >= 0.6 * top {
+                    rubbing += 1;
+                }
+            }
+            if pitched >= 10 {
+                let share = f64::from(rubbing) / f64::from(pitched);
+                measured.insert("melodyClashes".into(), json!(round_to(share, 2)));
+                if share >= 0.15 {
+                    music.push((format!("{}% of the melody notes rub a half step against the chords under them", js(round(share * 100.0))), "check those notes against the chords (music check names the bars): move them a step, or change the chord".into()));
+                }
             }
         }
         // Tuning of single-line parts (lead, counter, bass).
@@ -5149,7 +6640,7 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
             let median = cents[cents.len() / 2];
             measured.insert("tuningCents".into(), json!(round_to(median, 1)));
             if median.abs() > 7.0 {
-                add(2.0, format!("out of tune: the melodic parts sit {} cents {} the notes", r1(median.abs()), if median > 0.0 { "above" } else { "below" }), "re-render with the current version (the plucked string is tuned exactly now), or move the part to a SoundFont instrument".into());
+                music.push((format!("out of tune: the melodic parts sit {} cents {} the notes", r1(median.abs()), if median > 0.0 { "above" } else { "below" }), "re-render with the current version (the plucked string is tuned exactly now), or move the part to a SoundFont instrument".into()));
             }
         }
         // Bass and kick together.
@@ -5169,20 +6660,12 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
                 let together = notes.iter().filter(|n| kicks.iter().any(|k| (*k - **n).abs() < 0.035)).count() as f64 / notes.len() as f64;
                 measured.insert("bassKickLock".into(), json!(round_to(together, 2)));
                 if together < 0.35 {
-                    add(1.0, format!("the bass and kick rarely land together ({}% of bass notes)", js(round(together * 100.0))), "\"rhythm\": \"lock\" on the bass".into());
+                    music.push((format!("the bass and kick rarely land together ({}% of bass notes)", js(round(together * 100.0))), "\"rhythm\": \"lock\" on the bass".into()));
                 }
             }
         }
     }
 
-    let score = 0f64.max(10.0 - issues.iter().map(|(_, _, weight)| weight).sum::<f64>());
-    let verdict = if score >= 9.0 {
-        "ready to use"
-    } else if score >= 6.0 {
-        "good, with a few fixes"
-    } else {
-        "needs work"
-    };
     measured.insert("lufs".into(), json!(level.lufs));
     measured.insert("peak".into(), json!(level.peak));
     measured.insert("range".into(), json!(level.range));
@@ -5191,14 +6674,32 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     measured.insert("lowMids".into(), json!(round_to(mud, 1)));
     measured.insert("presence".into(), json!(round_to(presence, 1)));
     measured.insert("air".into(), json!(round_to(air, 1)));
+    let listed = |issues: &[(String, String)]| issues.iter().map(|(problem, fix)| json!({ "problem": problem, "fix": fix })).collect::<Vec<_>>();
+    let heard = if with_stems.is_some() {
+        "from the mix and each stem: the melody's level, its notes against the chords, its rhythm, tuning and the bass with the kick are measured"
+    } else if length >= 30.0 {
+        "from the mix alone: a buried melody, wrong notes or a melody stuck on the beat can be missed (compose --stems, then review --stems)"
+    } else {
+        "from a short mix alone: too short to hear the harmony's form; a buried melody, wrong notes or a melody stuck on the beat can be missed"
+    };
+    let count = |n: usize, what: &str| if n == 1 { format!("1 {what} problem") } else { format!("{n} {what} problems") };
+    let summary = format!("{} and {} heard (music {heard})", count(mix.len(), "mix"), count(music.len(), "music"));
+    let mut all: Vec<Value> = listed(&mix).into_iter().map(|mut i| {
+        i["area"] = json!("mix");
+        i
+    }).collect();
+    all.extend(listed(&music).into_iter().map(|mut i| {
+        i["area"] = json!("music");
+        i
+    }));
     answer(json!({
-        "score": score,
-        "verdict": verdict,
+        "summary": summary,
+        "mix": { "confidence": "high", "issues": listed(&mix) },
+        "music": { "confidence": if with_stems.is_some() { "high" } else { "low" }, "heard": heard, "issues": listed(&music) },
+        "issues": all,
         "measured": measured,
-        "issues": issues.iter().map(|(problem, fix, _)| json!({ "problem": problem, "fix": fix })).collect::<Vec<_>>(),
     }))
 }
-
 
 /// Everything the instruments command lists: instrument names, synths, drum sounds, kits, drum styles, rhythms,
 /// voicings, roles, chords, amps, feels, section changes, genres and master presets.
@@ -5316,35 +6817,54 @@ fn with_seed(args: &[String], seed: Option<f64>) -> Vec<String> {
     all
 }
 
-// Make `takes` versions (seeds seed, seed+1, … or random ones), listen to each with review, keep the best.
-// make(seed) runs one take and returns the pack's result with its file; finish(file) writes the output.
-fn best_take(takes: f64, seed: Option<f64>, mut make: impl FnMut(Option<f64>) -> Result<Value>, finish: impl FnOnce(&str) -> Result<()>) -> Result<Value> {
+// The file of take n next to the output: song.wav → song-take2.wav.
+fn take_file(output: &str, n: usize) -> String {
+    let path = Path::new(output);
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "take".to_string());
+    let name = match path.extension() {
+        Some(ext) => format!("{stem}-take{n}.{}", ext.to_string_lossy()),
+        None => format!("{stem}-take{n}"),
+    };
+    path_string(path.with_file_name(name))
+}
+
+// Make `takes` versions (seeds seed, seed+1, … or random ones). With more than one, every take is kept next to the
+// output (song-take1.wav …) with what review hears in it, for the agent to listen and choose; the output is the take
+// with the fewest problems review names (mix first, then music; the first take wins a tie): a named rule, not a score.
+// make(seed) runs one take and returns the pack's result with its file; finish(file, path) writes a take to a path.
+fn best_take(takes: f64, seed: Option<f64>, output: &str, mut make: impl FnMut(Option<f64>) -> Result<Value>, finish: impl Fn(&str, &str) -> Result<()>) -> Result<Value> {
     if !(takes.fract() == 0.0 && (1.0..=8.0).contains(&takes)) {
         bail!("--takes is 1 to 8.");
     }
-    let mut heard: Vec<(Value, f64, String, Value)> = Vec::new(); // seed, score, file, result
+    let mut heard: Vec<(Value, String, Value, Value)> = Vec::new(); // seed, kept file, review, result
     for n in 0..takes as usize {
         let mut result = make(seed.map(|s| s + n as f64))?;
         let file = match result.as_object_mut().and_then(|r| r.shift_remove("file")) {
             Some(Value::String(file)) => file,
             _ => bail!("The song pack did not say which file it made."),
         };
-        let score = if takes > 1.0 { review(&file, None, None, None)?["score"].as_f64().unwrap_or(0.0) } else { 0.0 };
-        heard.push((result["seed"].clone(), score, file, result));
+        if takes == 1.0 {
+            finish(&file, output)?;
+            return Ok(result);
+        }
+        let kept = take_file(output, n + 1);
+        finish(&file, &kept)?;
+        let heard_in = Value::Object(review(&kept, None, None, None)?);
+        heard.push((result["seed"].clone(), kept, heard_in, result));
     }
-    // The best score wins; the first take wins a tie.
+    let problems = |review: &Value, area: &str| -> Vec<Value> { review[area]["issues"].as_array().into_iter().flatten().map(|i| i["problem"].clone()).collect() };
+    let rank = |review: &Value| (problems(review, "mix").len(), problems(review, "music").len());
     let mut best = 0;
     for (k, take) in heard.iter().enumerate() {
-        if take.1 > heard[best].1 {
+        if rank(&take.2) < rank(&heard[best].2) {
             best = k;
         }
     }
-    finish(&heard[best].2)?;
+    std::fs::copy(&heard[best].1, output)?;
     let mut result = heard[best].3.clone();
-    if takes > 1.0 {
-        result["takes"] = Value::Array(heard.iter().map(|(seed, score, _, _)| json!({ "seed": seed, "score": score })).collect());
-        result["kept"] = heard[best].0.clone();
-    }
+    result["takes"] = Value::Array(heard.iter().map(|(seed, file, review, _)| json!({ "seed": seed, "file": file, "mix": problems(review, "mix"), "music": problems(review, "music") })).collect());
+    result["kept"] = heard[best].0.clone();
+    result["choose"] = json!("Every take is saved: listen to them and copy the one you like over the output. The output is the take with the fewest problems review names (mix, then music), not a judgement of which sounds best.");
     Ok(result)
 }
 
@@ -5372,8 +6892,9 @@ pub fn song(output: &str, prompt: &str, options: &SongOptions) -> Result<Answer>
         let result = best_take(
             options.takes.unwrap_or(1.0),
             options.seed,
+            output,
             |seed| run_pack("song", &with_seed(&args, seed)),
-            |file| sound::normalize(file, output).map(|_| ()),
+            |file, to| sound::normalize(file, to).map(|_| ()),
         )?;
         let mut result = with_duration(result, output)?;
         if let Some(bpm) = options.bpm {
@@ -5403,6 +6924,7 @@ pub fn sing(instrumental: &str, output: &str, lyrics: &str, prompt: &str, option
         let mut result = best_take(
             options.takes.unwrap_or(1.0),
             options.seed,
+            output,
             |seed| {
                 let mut take = run_pack("song", &with_seed(&args, seed))?;
                 // The voice, sat on the instrumental: the instrumental a little under, in 32-bit float (no clipping
@@ -5414,7 +6936,7 @@ pub fn sing(instrumental: &str, output: &str, lyrics: &str, prompt: &str, option
                 take["file"] = json!(mixed);
                 Ok(take)
             },
-            |file| sound::normalize(file, output).map(|_| ()),
+            |file, to| sound::normalize(file, to).map(|_| ()),
         )?;
         let voice = result.as_object_mut().and_then(|r| r.shift_remove("voice"));
         if let Some(vocals) = vocals {
@@ -5449,8 +6971,9 @@ pub fn repaint(input: &str, output: &str, start: f64, end: f64, prompt: &str, op
         let result = best_take(
             options.takes.unwrap_or(1.0),
             options.seed,
+            output,
             |seed| run_pack("song", &with_seed(&args, seed)),
-            |file| splice(&source, file, start, end, output),
+            |file, to| splice(&source, file, start, end, to),
         )?;
         answer(with_duration(result, output)?)
     })
@@ -5518,8 +7041,9 @@ pub fn produce(input: &str, output: &str, prompt: &str, options: &SongOptions) -
         let result = best_take(
             options.takes.unwrap_or(1.0),
             options.seed,
+            output,
             |seed| run_pack("song", &with_seed(&args, seed)),
-            |file| sound::normalize(file, output).map(|_| ()),
+            |file, to| sound::normalize(file, to).map(|_| ()),
         )?;
         answer(with_duration(result, output)?)
     })
@@ -5562,7 +7086,7 @@ pub fn commands() -> Commands {
         ),
         (
             "check",
-            Command::new("check <score.json>  → what to fix in the writing (one chord loop everywhere, jumpy chords, a buried or on-the-beat melody, bass off the kick, mud, ranges, typos), with bars; no sound needed", |a| {
+            Command::new("check <score.json>  → what to fix in the writing (miscounted melodies, section names that match nothing, colliding leads, notes that rub, a leaping bass, one chord loop everywhere, jumpy chords, a buried or on-the-beat melody, bass off the kick, mud, ranges, typos), with bars; no sound needed", |a| {
                 check(&require_file(a.arg(0))?)
             }),
         ),
@@ -5597,7 +7121,7 @@ pub fn commands() -> Commands {
         (
             "review",
             Command::new(
-                "review <song> [--reference track.mp3] [--genre pop|lofi|edm|rock|jazz|...] [--stems folder]  → score 0-10 and what a producer would fix: mix (loudness, muddy/thin/dull/harsh, width, build, ending) and music (one chord loop all through; with compose's --stems folder: a buried melody, out-of-tune parts, bass off the kick)",
+                "review <song> [--reference track.mp3] [--genre pop|lofi|edm|rock|jazz|...] [--stems folder]  → what a producer would fix, as mix (loudness, muddy/thin/dull/harsh, width) and music (build, ending, one chord loop all through, no melody on top; with compose's --stems folder: a buried melody, notes rubbing against the chords, a melody on the beat, out-of-tune parts, bass off the kick), each with how sure it is",
                 |a| review(&require_file(a.arg(0))?, a.flag("reference"), a.flag("genre"), a.flag("stems")),
             ),
         ),
@@ -5693,12 +7217,12 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
                         { "id": "bass", "instrument": "finger bass", "rhythm": "lock", "sections": ["verse", "pre", "chorus", "verse2", "pre2", "chorus2"] },
                         { "id": "strings", "instrument": "strings", "role": "pad", "sections": ["chorus", "pre2", "chorus2", "outro"] },
                         { "id": "verse-melody", "instrument": "synth:keys", "role": "lead", "sections": ["verse", "pre", "verse2", "pre2", "outro"], "melody": {
-                            "default": "-:0.5 E5:0.5 E5:0.5 D5:0.5 C5:1 A4:1 -:0.5 C5:0.5 C5:0.5 A4:0.5 G4:0.5 A4:1.5 -:0.5 G4:0.5 E5:1 D5:0.5 C5:0.5 D5:1 B4:1.5 G4:0.5 -:2 -:0.5 E5:0.5 E5:0.5 D5:0.5 C5:0.5 D5:0.5 E5:1 F5:1 E5:0.5 D5:0.5 C5:1 A4:1 G4:0.5 C5:1 D5:0.5 E5:1 D5:1 D5:2 -:2",
-                            "pre": "$climb $climb+1 $climb+2 G5:2 F5:0.5 D5:1.5",
-                            "pre2": "$climb $climb+1 $climb+2 G5:2 F5:0.5 D5:1.5",
+                            "default": "-:0.5 E5:0.5 E5:0.5 D5:0.5 C5:1 A4:1 -:0.5 C5:0.5 C5:0.5 A4:0.5 G4:0.5 A4:1.5 -:0.5 G4:0.5 E5:1 D5:0.5 C5:0.5 D5:1 B4:1.5 G4:0.5 -:2 -:0.5 E5:0.5 E5:0.5 D5:0.5 C5:0.5 D5:0.5 E5:1 F5:1 E5:0.5 D5:0.5 C5:1 A4:1 G4:0.5 C5:1 D5:0.5 E5:1 D5:1 B4:2 -:2",
+                            "pre": "$climb $climb+1 $climb+2 G5:2 F5:0.5 D5:0.5 -:1",
+                            "pre2": "$climb $climb+1 $climb+2 G5:2 F5:0.5 D5:0.5 -:1",
                             "outro": "$hook[:4] C5:1.5 C5:4 -:8"
                         } },
-                        { "id": "hook", "instrument": "synth:lead", "role": "lead", "pickup": 1, "sections": ["chorus", "chorus2"], "melody": "C5:0.5 D5:0.5 $hook D5:1.5 B4:0.5 G4:1 -:1 E5:0.5 C5:1 C5:0.5 B4:0.5 A4:1 B4:0.5 C5:1.5 A4:0.5 G4:2 $hook D5:1.5 G5:0.5 G5:1 -:1 A5:1 G5:0.5 F5:0.5 E5:1 C5:1 D5:1 C5:1 D5:1" },
+                        { "id": "hook", "instrument": "synth:lead", "role": "lead", "pickup": 1, "sections": ["chorus", "chorus2"], "melody": "C5:0.5 D5:0.5 $hook D5:1.5 B4:0.5 G4:1 -:1 E5:0.5 C5:1 C5:0.5 B4:0.5 A4:1 B4:0.5 C5:1.5 A4:0.5 G4:2 $hook D5:1.5 G5:0.5 G5:1 -:1 A5:1 G5:0.5 F5:0.5 E5:1 C5:1 D5:1 B4:1 G4:1" },
                         { "id": "counter", "instrument": "synth:pluck", "role": "counter", "sections": ["chorus2"], "melody": "-:3 G5:0.5 A5:0.5 B5:1 -:3 -:3 E5:0.5 G5:0.5 A5:2 -:2 -:3 G5:0.5 A5:0.5 B5:1 -:3 -:2 C6:1 A5:1 F5:2 -:2" }
                     ],
                     "drums": { "style": "pop" }
@@ -5757,7 +7281,7 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
                           "filter": { "intro": [300, 1200], "build": [1200, 9000], "build2": [2000, 12000], "outro": [6000, 500], "default": 16000 } },
                         { "id": "pad", "instrument": "synth:pad", "role": "pad", "sections": ["intro", "break"] },
                         { "id": "bass", "instrument": "synth:saw", "rhythm": { "build": "root", "build2": "root", "default": "offbeat" }, "octave": 2, "sections": ["build", "drop", "build2", "drop2"] },
-                        { "id": "sub", "instrument": "synth:sub", "rhythm": "lock", "volume": 0.6, "sections": ["drop", "drop2"] },
+                        { "id": "sub", "instrument": "synth:sub", "rhythm": "pedal", "volume": 0.6, "sections": ["drop", "drop2"] },
                         { "id": "hook", "instrument": "synth:pluck", "role": "lead", "sections": ["drop", "drop2"], "melody": "$hook $hook+1 -:0.5 G5:0.5 B5:0.75 G5:0.25 E5:0.5 G5:1 B5:0.5 C6:1.5 B5:0.5 A5:2 $hook $hook+1 -:0.5 G5:0.5 B5:0.75 C6:0.25 D6:0.5 E6:1.5 E6:1 D6:0.5 C6:0.5 A5:2 $hi $hi+1 -:0.5 B5:0.5 E6:0.75 B5:0.25 G5:0.5 B5:1 D6:0.5 E6:1.5 D6:0.5 C6:1 A5:1 C6:0.5 A5:0.5 C6:0.5 F6:1 E6:0.5 C6:1 D6:0.5 B5:0.5 D6:0.5 G6:1 F6:0.5 D6:1 B5:1 G5:0.5 B5:0.5 E6:2 E6:1 C6:0.5 B5:0.5 A5:2" },
                         { "id": "break-lead", "instrument": "synth:lead", "role": "lead", "sections": ["break"], "melody": "$hook*2 -:1 G5:1 B5:1.5 G5:0.5 E5:1 G5:2 A5:1 $hook*2 -:1 G5:1 B5:1.5 D6:0.5 C6:1 B5:1 A5:2" }
                     ],
@@ -5769,7 +7293,7 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
             "jazz",
             (
                 "Jazz: an AABA tune in F for alto sax with a minor ii-V bridge, rootless piano comping, walking bass, ride and hi-hat on 2 and 4, a sax solo chorus and a tag ending",
-                "Harmony: A is I-VI7b9-ii-V twice through (Fmaj7 D7b9 Gm7 C7 Am7 D7 Gm7 C7); the bridge goes to the IV through its own ii-V (Cm7 F7 Bbmaj7) and a minor iv (Bbm6). Melody: the head ($head) is the same six bars with two endings; the solo is 8th-note lines that outline each chord with chromatic passing notes. The piano plays rootless voicings in Charleston and syncopated patterns under the sax; the bass walks with half-step approaches.",
+                "Harmony: A is I-VI7b9-ii-V twice through (Fmaj7 D7b9 Gm7 C7 Am7 D7 Gm7 C7); the bridge goes to the IV through its own ii-V (Cm7 F7 Bbmaj7) and a minor iv (Bbm6). Melody: the head ($head) is the same six bars with two endings; the solo is 16 bars of 8th-note lines that outline each chord with chromatic passing notes, its second half answering the first from the low register up. The piano plays rootless voicings in Charleston and syncopated patterns under the sax; the bass walks: chord tones on 1 and 3, scale steps between, a half or whole step into each new chord, its shape changing from bar to bar.",
                 json!({
                     "tempo": 132, "key": "F major", "swing": 0.62, "feel": "loose", "master": "jazz", "space": "room",
                     "motifs": { "head": "-:0.5 A4:0.5 C5:0.5 E5:1.5 D5:0.5 C5:0.5 Eb5:1.5 D5:0.5 C5:0.5 A4:1 F#4:0.5 G4:1 -:0.5 Bb4:0.5 D5:0.5 F5:1 E5:0.5 E5:2 -:1 C5:0.5 D5:0.5 E5:0.5 G5:1 E5:0.5 C5:1 A4:1 F#5:1.5 E5:0.5 D5:0.5 C5:1 A4:0.5" },
@@ -5789,7 +7313,7 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
                             "A2": "$head Bb4:0.5 D5:0.5 F5:0.5 A5:1.5 G5:0.5 F5:0.5 E5:1 D5:0.5 C5:2.5",
                             "A3": "$head Bb4:0.5 D5:0.5 F5:0.5 A5:1.5 G5:0.5 F5:0.5 E5:1 D5:0.5 C5:2.5",
                             "bridge": "-:0.5 G4:0.5 Bb4:0.5 D5:0.5 Eb5:1.5 D5:0.5 C5:1 A4:0.5 Eb5:1.5 D5:0.5 C5:0.5 D5:3 -:1 -:0.5 Db5:0.5 F5:0.5 G5:1.5 F5:0.5 Db5:0.5 C5:1 E5:0.5 G5:1.5 E5:0.5 C5:0.5 Eb5:1.5 C5:0.5 A4:1 F#4:1 -:0.5 D5:0.5 F5:0.5 A5:1 G5:0.5 F5:1 E5:1 Db5:0.5 Bb4:0.5 Ab4:2",
-                            "solo": "C5:0.5 D5:0.5 E5:0.5 G5:0.5 A5:0.5 G5:0.5 E5:0.5 C5:0.5 Eb5:0.5 D5:0.5 C5:0.5 A4:0.5 F#4:1 -:0.5 A4:0.5 Bb4:0.5 C5:0.5 D5:0.5 F5:0.5 A5:1 G5:0.5 F5:0.5 E5:0.5 G5:0.5 A5:0.5 G5:0.5 E5:0.5 Db5:0.5 C5:0.5 Bb4:0.5 -:0.5 C5:0.5 E5:0.5 G5:0.5 A5:1.5 G5:0.5 A5:0.5 F#5:0.5 D5:0.5 C5:0.5 A4:1 -:1 -:0.5 Bb4:0.5 D5:0.5 F5:0.5 E5:0.5 D5:0.5 C#5:0.5 D5:0.5 E5:1.5 C5:0.5 G4:2",
+                            "solo": "C5:0.5 D5:0.5 E5:0.5 G5:0.5 A5:0.5 G5:0.5 E5:0.5 C5:0.5 Eb5:0.5 D5:0.5 C5:0.5 A4:0.5 F#4:1 -:0.5 A4:0.5 Bb4:0.5 C5:0.5 D5:0.5 F5:0.5 A5:1 G5:0.5 F5:0.5 E5:0.5 G5:0.5 A5:0.5 G5:0.5 E5:0.5 Db5:0.5 C5:0.5 Bb4:0.5 -:0.5 C5:0.5 E5:0.5 G5:0.5 A5:1.5 G5:0.5 A5:0.5 F#5:0.5 D5:0.5 C5:0.5 A4:1 -:1 -:0.5 Bb4:0.5 D5:0.5 F5:0.5 E5:0.5 D5:0.5 C#5:0.5 D5:0.5 E5:1.5 C5:0.5 G4:2 -:0.5 F4:0.5 A4:0.5 C5:0.5 E5:1 D5:0.5 C5:0.5 A4:0.5 F#4:0.5 Eb5:0.5 D5:0.5 C5:0.5 A4:0.5 F#4:1 G4:0.5 Bb4:0.5 D5:0.5 F5:0.5 A5:1 G5:0.5 F5:0.5 E5:0.5 G5:0.5 Bb4:0.5 Db5:0.5 C5:1 Bb4:0.5 G4:0.5 A5:1.5 G5:0.5 E5:0.5 C5:0.5 D5:0.5 E5:0.5 F#5:0.5 A5:0.5 F#5:0.5 D5:0.5 C5:1 A4:1 -:0.5 Bb4:0.5 D5:0.5 F5:0.5 E5:0.5 D5:0.5 Db5:0.5 C5:0.5 Bb4:1 A4:0.5 G4:0.5 E4:1 -:1",
                             "tag": "Bb4:0.5 D5:0.5 F5:0.5 A5:1.5 G5:1 E5:2 C5:2 A4:4 -:4"
                         } }
                     ],
@@ -5917,7 +7441,7 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
                 "Orchestral: an A-B-A form in C with a descending bass line, flute theme, an A-minor oboe B section over harp, pizzicato, a horn counter-melody when A returns, and a plagal-perfect cadence",
                 "Harmony: A walks the bass down C B A G F E D to G7 (C G/B Am Em/G F C/E Dm7 G7); B turns to A minor with its own walk (Am E/G# Am/G D/F# F C/E Dm E7); the coda closes Fmaj7, Dm7-G7, C. Melody: the flute theme answers its first 4 bars a fourth higher; the oboe takes B; when A returns a horn plays a slow counter-line under the flute (common tones, the 7th of G7 resolving). Strings swell, the cellos carry the bass line, pizzicato and harp keep the 8ths moving.",
                 json!({
-                    "tempo": 96, "key": "C major", "master": { "preset": "cinematic", "high": 4 }, "sounds": "musescore", "space": "hall",
+                    "tempo": 96, "key": "C major", "master": "cinematic", "sounds": "musescore", "space": "hall",
                     "sections": [
                         { "name": "A", "bars": 8, "chords": "C | G/B | Am | Em/G | F | C/E | Dm7 | G7", "energy": 2 },
                         { "name": "B", "bars": 8, "chords": "Am | E/G# | Am/G | D/F# | F | C/E | Dm | E7", "energy": 4 },
@@ -6013,7 +7537,10 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
                     "tracks": [
                         { "id": "choir", "instrument": "choir", "role": "pad", "octave": 4 },
                         { "id": "808", "instrument": "synth:808", "rhythm": "808", "sections": ["hook", "verse", "hook2"] },
-                        { "id": "bell", "instrument": "synth:bell", "role": "lead", "sections": ["intro", "hook", "hook2", "outro"], "melody": { "hook2": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1 F6:0.75 C6:0.75 Ab5:0.5 Bb5:0.75 C6:0.75 G5:0.5 Ab5:1.5 F5:0.5 Db6:2 Db6:0.75 F6:0.75 Db6:0.5 Bb5:0.75 Ab5:0.75 F5:0.5 G5:2 E5:1 C5:1", "default": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1 C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 Ab5:1.5 F5:0.5 C5:2 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 C6:2 -:2" } },
+                        { "id": "bell", "instrument": "synth:bell", "role": "lead", "sections": ["intro", "hook", "hook2", "outro"], "melody": {
+                            "intro": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1",
+                            "outro": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 C6:2 F5:2",
+                            "hook2": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1 F6:0.75 C6:0.75 Ab5:0.5 Bb5:0.75 C6:0.75 G5:0.5 Ab5:1.5 F5:0.5 Db6:2 Db6:0.75 F6:0.75 Db6:0.5 Bb5:0.75 Ab5:0.75 F5:0.5 G5:2 E5:1 C5:1", "default": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1 C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 Ab5:1.5 F5:0.5 C5:2 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 C6:2 -:2" } },
                         { "id": "fills", "instrument": "synth:pluck", "role": "counter", "sections": ["verse"], "melody": "-:14 C6:0.5 Bb5:0.5 Ab5:0.5 G5:0.5 -:14 E6:0.5 Db6:0.5 C6:0.5 Bb5:0.5" }
                     ],
                     "drums": { "style": "trap" }
@@ -6106,7 +7633,7 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
                 "Piano ballad: broken-chord piano, a singing piano melody that rises into the chorus, strings that enter with the chorus, a cello counter-line in the second verse",
                 "Harmony: the verse walks C G/B Am7 Em/G F C/E Dm7 to Gsus4-G; the chorus starts on the IV (F G Em7 Am7 Dm7 G/F) and turns Em7-A7 into Dm7-G7. Melody: the verse phrase starts after the beat and is sequenced a step higher in bar 5; the chorus climbs to C6 and D6. The piano's left hand holds the bass (root and fifth in the last chorus) and is pedalled at each chord change; the strings swell in the chorus; the cello answers the melody in verse 2.",
                 json!({
-                    "tempo": 72, "key": "C major", "master": { "preset": "acoustic", "high": 5 }, "space": "hall",
+                    "tempo": 72, "key": "C major", "master": "acoustic", "space": "hall",
                     "sections": [
                         { "name": "intro", "bars": 4, "chords": "F | C/E | Dm7 | Gsus4 G", "energy": 2 },
                         { "name": "verse", "bars": 8, "chords": "C | G/B | Am7 | Em/G | F | C/E | Dm7 | Gsus4 G", "energy": 2 },
