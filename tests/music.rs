@@ -136,7 +136,6 @@ fn build_and_drop(master: &str) -> Value {
 }
 
 #[test]
-#[ignore = "needs sound::write_wav and sound::decode (sound.rs, being written in parallel)"]
 fn master_every_preset_lands_on_its_loudness_with_peaks_under_minus_1_db_a_riser_builds_into_the_drop() {
     if !has_instruments() {
         return skip("instruments asset missing");
@@ -316,7 +315,6 @@ fn every_starter_score_sounds_finished() {
 }
 
 #[test]
-#[ignore = "needs sound::write_wav (sound.rs, being written in parallel)"]
 fn sounds_a_score_can_play_with_musescore_general_or_any_soundfont_file() {
     let instruments = lib().join(".assets").join("instruments");
     if !instruments.join("MuseScore_General.sf3").exists() {

@@ -199,7 +199,6 @@ fn update_refuses_a_source_checkout() {
 // ---------- packs and installs ----------
 
 #[test]
-#[ignore = "needs the music area (music compose)"]
 fn a_drums_only_score_exports_to_audio_with_the_default_master() {
     if !has_asset("instruments") {
         return skip("instruments asset missing");
