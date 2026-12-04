@@ -1,0 +1,552 @@
+//! The video area: trims, sizes, joins, fades, overlays, text, grades and effects, cuts, reframes, captions,
+//! AI interpolation and upscaling. Run with: cargo test --test video
+
+mod common;
+
+use common::*;
+use joedit::areas::{picture, sound, video};
+use joedit::core::shared::{concat_line, probe};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+
+// The details of a video made by a test.
+fn info(path: &str) -> video::VideoInfo {
+    video::info(path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+#[test]
+fn info_reports_size_rate_sound_and_length() {
+    setup();
+    let result = ok_json(&["video", "info", &file("in.mp4")]);
+    assert_eq!(result["width"], 320);
+    assert_eq!(result["height"], 240);
+    assert_eq!(result["fps"], 30);
+    assert_eq!(result["hasAudio"], true);
+    near(result["duration"].as_f64().unwrap(), 3.0, 0.15);
+}
+
+#[test]
+fn trim() {
+    setup();
+    ok(&["video", "trim", &file("in.mp4"), &file("trim.mp4"), "--start", "1", "--end", "2"]);
+    near(info(&file("trim.mp4")).duration, 1.0, 0.15);
+}
+
+#[test]
+fn resize_keeps_aspect_ratio() {
+    setup();
+    ok(&["video", "resize", &file("in.mp4"), &file("resize.mp4"), "--width", "160"]);
+    let result = info(&file("resize.mp4"));
+    assert_eq!((result.width, result.height), (160, 120));
+}
+
+#[test]
+fn crop() {
+    setup();
+    ok(&["video", "crop", &file("in.mp4"), &file("crop.mp4"), "--x", "0", "--y", "0", "--width", "100", "--height", "80"]);
+    let result = info(&file("crop.mp4"));
+    assert_eq!((result.width, result.height), (100, 80));
+}
+
+#[test]
+fn rotate_90_swaps_width_and_height() {
+    setup();
+    ok(&["video", "rotate", &file("in.mp4"), &file("rotate.mp4"), "--degrees", "90"]);
+    let result = info(&file("rotate.mp4"));
+    assert_eq!((result.width, result.height), (240, 320));
+}
+
+#[test]
+fn rotate_rejects_45_degrees() {
+    setup();
+    assert_eq!(cli(&["video", "rotate", &file("in.mp4"), &file("x.mp4"), "--degrees", "45"]).code, 1);
+}
+
+#[test]
+fn flip() {
+    setup();
+    ok(&["video", "flip", &file("in.mp4"), &file("flip.mp4"), "--direction", "horizontal"]);
+    assert_eq!(info(&file("flip.mp4")).width, 320);
+}
+
+#[test]
+fn speed_2x_halves_duration() {
+    setup();
+    ok(&["video", "speed", &file("in.mp4"), &file("fast.mp4"), "--factor", "2"]);
+    near(info(&file("fast.mp4")).duration, 1.5, 0.15);
+}
+
+#[test]
+fn speed_works_on_video_with_no_sound() {
+    setup();
+    ok(&["video", "speed", &file("silent.mp4"), &file("slow.mp4"), "--factor", "0.5"]);
+    near(info(&file("slow.mp4")).duration, 4.0, 0.15);
+}
+
+#[test]
+fn mute() {
+    setup();
+    ok(&["video", "mute", &file("in.mp4"), &file("mute.mp4")]);
+    assert!(!info(&file("mute.mp4")).has_audio);
+}
+
+#[test]
+fn extract_audio() {
+    setup();
+    ok(&["video", "extract-audio", &file("in.mp4"), &file("audio.mp3")]);
+    near(info(&file("audio.mp3")).duration, 3.0, 0.2);
+}
+
+#[test]
+fn extract_audio_fails_when_there_is_no_sound() {
+    setup();
+    assert_eq!(cli(&["video", "extract-audio", &file("silent.mp4"), &file("x.mp3")]).code, 1);
+}
+
+#[test]
+fn add_audio() {
+    setup();
+    ok(&["video", "add-audio", &file("silent.mp4"), &file("dub.mp4"), "--audio", &file("sound.mp3")]);
+    let result = info(&file("dub.mp4"));
+    assert!(result.has_audio);
+    near(result.duration, 2.0, 0.2);
+}
+
+#[test]
+fn concat_with_sound() {
+    setup();
+    ok(&["video", "concat", &file("in.mp4"), &file("in.mp4"), &file("concat.mp4")]);
+    let result = info(&file("concat.mp4"));
+    assert!(result.has_audio);
+    near(result.duration, 6.0, 0.2);
+}
+
+#[test]
+fn concat_different_sizes_one_without_sound_keeps_the_sound() {
+    setup();
+    ok(&["video", "concat", &file("in.mp4"), &file("silent.mp4"), &file("concat2.mp4")]);
+    let result = info(&file("concat2.mp4"));
+    assert_eq!((result.width, result.height), (320, 240));
+    assert!(result.has_audio); // silence fills in for the silent clip
+    near(result.duration, 5.0, 0.2);
+    assert!(loudness(&file("concat2.mp4"), 0.0) > -40.0, "the first clip's sound is lost");
+}
+
+#[test]
+fn concat_with_two_silent_clips_gives_each_its_own_silence() {
+    // (TypeScript counted the inputs wrongly after the first silence; the port counts them one by one.)
+    setup();
+    ok(&["video", "concat", &file("in.mp4"), &file("silent.mp4"), &file("silent.mp4"), &file("concat4.mp4")]);
+    let result = info(&file("concat4.mp4"));
+    assert!(result.has_audio);
+    near(result.duration, 7.0, 0.2);
+}
+
+#[test]
+fn concat_fits_a_clip_of_another_shape_inside_without_stretching() {
+    setup();
+    // A tall white clip after a wide one: it keeps its shape, with black bars at the sides.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=white:size=120x240:rate=30", "-t", "1", "-pix_fmt", "yuv420p", &file("tall.mp4")]);
+    ok(&["video", "concat", &file("in.mp4"), &file("tall.mp4"), &file("concat3.mp4")]);
+    frame_at(&file("concat3.mp4"), 3.5, &file("concat3.png"));
+    assert!(mean(&file("concat3.png"), Some("40x40+140+100")) > 0.9, "the middle should be the white clip");
+    assert!(mean(&file("concat3.png"), Some("40x40+0+100")) < 0.1, "the sides should be black bars");
+}
+
+#[test]
+fn fade_reverse_stabilize() {
+    setup();
+    ok(&["video", "fade", &file("in.mp4"), &file("faded.mp4"), "--in", "1", "--out", "1"]);
+    frame_at(&file("faded.mp4"), 0.02, &file("faded-start.png"));
+    frame_at(&file("faded.mp4"), 1.5, &file("faded-middle.png"));
+    assert!(mean(&file("faded-start.png"), None) < 0.05, "should start from black");
+    assert!(mean(&file("faded-middle.png"), None) > 0.2);
+    assert!(loudness(&file("faded.mp4"), 0.3) < loudness(&file("faded.mp4"), 0.0) - 6.0, "the sound fades in too");
+    assert_eq!(cli(&["video", "fade", &file("in.mp4"), &file("x.mp4")]).code, 1);
+
+    // Reversed: the last frame of the original is the first frame of the result.
+    ok(&["video", "reverse", &file("in.mp4"), &file("reversed.mp4")]);
+    frame_at(&file("in.mp4"), 2.95, &file("in-end.png"));
+    frame_at(&file("reversed.mp4"), 0.0, &file("reversed-start.png"));
+    assert!(region_diff(&file("in-end.png"), &file("reversed-start.png"), "320x240+0+0") < 0.05);
+    assert!(info(&file("reversed.mp4")).has_audio);
+
+    ok(&["video", "stabilize", &file("in.mp4"), &file("stable.mp4"), "--strength", "1"]);
+    let stable = info(&file("stable.mp4"));
+    assert_eq!((stable.width, stable.height), (320, 240));
+    near(stable.duration, 3.0, 0.15);
+}
+
+#[test]
+fn reverse_of_a_long_video_goes_piece_by_piece() {
+    // Longer than 10 seconds: reversed 5 seconds at a time, then joined last piece first.
+    setup();
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30", "-f", "lavfi", "-i", "sine=frequency=440",
+        "-t", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("long.mp4"),
+    ]);
+    ok(&["video", "reverse", &file("long.mp4"), &file("long-back.mp4")]);
+    let made = info(&file("long-back.mp4"));
+    near(made.duration, 12.0, 0.2);
+    assert!(made.has_audio);
+    frame_at(&file("long.mp4"), 11.95, &file("long-end.png"));
+    frame_at(&file("long-back.mp4"), 0.0, &file("long-back-start.png"));
+    assert!(region_diff(&file("long-end.png"), &file("long-back-start.png"), "160x120+0+0") < 0.05);
+}
+
+#[test]
+fn overlay_puts_a_picture_on_top_only_while_asked() {
+    setup();
+    paint(&file("dot.png"), 50, 50, |_, _| RED);
+    ok(&[
+        "video", "overlay", &file("in.mp4"), &file("dot.png"), &file("dotted.mp4"),
+        "--x", "0.75", "--y", "0.5", "--width", "0.25", "--at", "1", "--duration", "1",
+    ]);
+    // Is the dot there? Compare its spot with the same moment of the original.
+    let shown = |time: f64| {
+        frame_at(&file("dotted.mp4"), time, &file("dotted.png"));
+        frame_at(&file("in.mp4"), time, &file("undotted.png"));
+        region_diff(&file("dotted.png"), &file("undotted.png"), "30x30+225+105") > 0.2
+    };
+    assert!(!shown(0.5), "shown too early");
+    assert!(shown(1.5), "not shown at 1.5 s");
+    assert!(!shown(2.5), "shown too late");
+}
+
+#[test]
+fn a_sound_file_given_to_video_frame_says_it_has_no_picture() {
+    setup();
+    let result = cli(&["video", "frame", &file("sound.mp3"), &file("x.png"), "--time", "1"]);
+    assert_eq!(result.code, 1);
+    assert!(result.stderr.contains("no picture"), "{}", result.stderr);
+    assert!(cli(&["picture", "resize", &file("in.mp4"), &file("x.png"), "--width", "10"]).stderr.contains("not a picture"));
+}
+
+#[test]
+fn trim_past_the_end_fails_instead_of_making_an_empty_file() {
+    setup();
+    let result = cli(&["video", "trim", &file("in.mp4"), &file("x.mp4"), "--start", "60", "--end", "70"]);
+    assert_eq!(result.code, 1);
+    assert!(result.stderr.contains("after the end"), "{}", result.stderr);
+}
+
+#[test]
+fn frame() {
+    setup();
+    ok(&["video", "frame", &file("in.mp4"), &file("frame.png"), "--time", "1.5"]);
+    let result = picture::info(&file("frame.png")).unwrap();
+    assert_eq!((result.width, result.height, result.format.as_str()), (320, 240, "PNG"));
+}
+
+#[test]
+fn gif() {
+    setup();
+    ok(&["video", "gif", &file("in.mp4"), &file("anim.gif"), "--fps", "5", "--width", "160"]);
+    let result = picture::info(&file("anim.gif")).unwrap();
+    assert_eq!(result.format, "GIF");
+    assert_eq!(result.width, 160);
+}
+
+#[test]
+fn text_keeps_size_and_sound() {
+    setup();
+    ok(&["video", "text", &file("in.mp4"), &file("text.mp4"), "--text", "Hello world", "--x", "20", "--y", "20"]);
+    let result = info(&file("text.mp4"));
+    assert_eq!(result.width, 320);
+    assert!(result.has_audio);
+    // The text area should look different from the original frame.
+    video::frame(&file("in.mp4"), &file("before.png"), 1.0).unwrap();
+    video::frame(&file("text.mp4"), &file("after.png"), 1.0).unwrap();
+    assert_ne!(mean(&file("before.png"), None), mean(&file("after.png"), None));
+}
+
+#[test]
+fn convert_to_webm() {
+    setup();
+    ok(&["video", "convert", &file("in.mp4"), &file("out.webm")]);
+    near(info(&file("out.webm")).duration, 3.0, 0.2);
+}
+
+#[test]
+fn grade_keeps_length_and_sound_half_strength_mixes_with_the_original() {
+    setup();
+    ok(&["video", "grade", &file("in.mp4"), &file("graded.mp4"), "--look", "teal-orange"]);
+    ok(&["video", "grade", &file("in.mp4"), &file("graded-half.mp4"), "--look", "noir", "--strength", "0.5"]);
+    near(info(&file("graded.mp4")).duration, 3.0, 0.1);
+    assert!(info(&file("graded.mp4")).has_audio);
+    near(info(&file("graded-half.mp4")).duration, 3.0, 0.1);
+}
+
+#[test]
+fn effects_letterbox_puts_black_bars_on_every_frame() {
+    setup();
+    ok(&["video", "effects", &file("in.mp4"), &file("bars.mp4"), "--letterbox", "2.39", "--grain", "0.3"]);
+    frame_at(&file("bars.mp4"), 2.0, &file("bars.png"));
+    assert!(mean(&file("bars.png"), None) > 0.1);
+    let color = pixel(&file("bars.png"), 160, 5);
+    let rgb: Vec<f64> = regex::Regex::new(r"[\d.]+").unwrap().find_iter(&color).map(|m| m.as_str().parse().unwrap()).collect();
+    assert!(rgb[0] < 30.0 && rgb[1] < 30.0 && rgb[2] < 30.0, "top bar not black: {color}");
+}
+
+#[test]
+fn remove_silence_cuts_out_the_pause() {
+    setup();
+    // 7s video whose sound is: 2s tone, 3s silence, 2s tone.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30", "-i", &file("gap.wav"),
+        "-t", "7", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("gap.mp4"),
+    ]);
+    let result = ok_json(&["video", "remove-silence", &file("gap.mp4"), &file("tight.mp4"), "--min", "1"]);
+    assert_eq!(result["cuts"], 1);
+    // 2s + 2s of tone, plus 0.1s of pause kept on each side.
+    near(info(&file("tight.mp4")).duration, 4.2, 0.2);
+}
+
+#[test]
+#[ignore = "needs listen::mono_samples and listen::speech_pauses (listen area)"]
+fn remove_fillers_cuts_um_and_stutters_with_the_pause_after_them() {
+    setup();
+    // Tones stand in for words: "so" 0-1, "um" 1.3-1.6, "I" 1.9-2.2, "I" 2.4-2.7, "agree" 3-4.
+    let on = "lt(t,1)+between(t,1.3,1.6)+between(t,1.9,2.2)+between(t,2.4,2.7)+between(t,3,4)";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc='0.5*sin(2*PI*300*t)*({on})':d=4.3"), &file("filler.wav")]);
+    let words: Vec<_> = [("so", 0.0, 1.0), ("um,", 1.3, 1.6), ("I", 1.9, 2.2), ("I", 2.4, 2.7), ("agree.", 3.0, 4.0)]
+        .iter()
+        .map(|(word, start, end)| json!({ "word": word, "start": start, "end": end }))
+        .collect();
+    fs::write(file("filler.json"), json!({ "language": "en", "text": "", "words": words, "segments": [] }).to_string()).unwrap();
+    let result = ok_json(&["video", "remove-fillers", &file("filler.wav"), &file("no-filler.wav"), "--transcript", &file("filler.json")]);
+    let removed: Vec<&str> = result["removed"].as_array().unwrap().iter().map(|r| r["word"].as_str().unwrap()).collect();
+    assert_eq!(removed, ["um,", "I"]);
+    // Each cut runs to the end of the pause after the word: 0.3 + 0.3 and 0.3 + 0.2 seconds (minus a tiny margin).
+    near(sound::info(&file("no-filler.wav")).unwrap().duration, 4.3 - 1.04, 0.1);
+}
+
+#[test]
+#[ignore = "needs listen::mono_samples and listen::speech_pauses (listen area)"]
+fn remove_fillers_with_nothing_to_cut_copies_the_file() {
+    // No filler and no stutter: the file is copied as it is.
+    setup();
+    fs::write(file("clean.json"), json!({ "words": [{ "word": "hello", "start": 0.2, "end": 0.8 }, { "word": "there.", "start": 1.0, "end": 1.6 }] }).to_string()).unwrap();
+    let result = ok_json(&["video", "remove-fillers", &file("in.mp4"), &file("clean.mp4"), "--transcript", &file("clean.json")]);
+    assert_eq!(result["count"], 0);
+    assert_eq!(result["removed"], json!([]));
+    near(info(&file("clean.mp4")).duration, 3.0, 0.15);
+}
+
+#[test]
+fn reframe_crops_to_a_phone_shape() {
+    setup();
+    ok(&["video", "reframe", &file("in.mp4"), &file("phone.mp4"), "--aspect", "9:16"]);
+    let details = info(&file("phone.mp4"));
+    assert_eq!(details.height, 240);
+    near(f64::from(details.width) / f64::from(details.height), 9.0 / 16.0, 0.02);
+    assert_eq!(cli(&["video", "reframe", &file("in.mp4"), &file("x.mp4"), "--aspect", "wide"]).code, 1);
+}
+
+#[test]
+#[ignore = "needs picture::subject_mask (picture area)"]
+fn reframe_follow_keeps_a_moving_subject_in_the_crop() {
+    if !has_model("cutout") {
+        return skip("cutout model not installed");
+    }
+    setup();
+    // A red ball moving from the left to the right of a wide video.
+    paint(&file("ball-small.png"), 100, 100, |x, y| if in_circle(x, y, 50.0, 50.0, 45.0) { RED } else { CLEAR });
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xDDDDDD:s=640x360:r=30:d=3", "-i", &file("ball-small.png"),
+        "-filter_complex", "[0][1]overlay=x='20+t*170':y=130,format=yuv420p", &file("moving.mp4"),
+    ]);
+    let result = ok_json(&["video", "reframe", &file("moving.mp4"), &file("follow.mp4"), "--aspect", "9:16", "--follow", "--smooth", "1"]);
+    assert_eq!((result["width"].as_u64(), result["height"].as_u64()), (Some(202), Some(360)));
+    // The crop moves right with the ball, and the ball is near the middle of the crop halfway through.
+    let path = result["path"].as_array().unwrap();
+    let x = |point: &serde_json::Value| point["x"].as_f64().unwrap();
+    assert!(x(path.last().unwrap()) > x(&path[0]) + 200.0, "{}", result["path"]);
+    frame_at(&file("follow.mp4"), 1.5, &file("follow-mid.png"));
+    let middle = pixel(&file("follow-mid.png"), 101, 180);
+    assert!(regex::Regex::new(r"^srgb\(2[0-5]\d,[0-4]?\d,[0-4]?\d\)$").unwrap().is_match(&middle), "{middle}");
+    // Where the ball is was cached: the same clip again (another shape) finds it without looking.
+    let again = ok_json(&["video", "reframe", &file("moving.mp4"), &file("follow-square.mp4"), "--aspect", "1:1", "--follow"]);
+    let (cached, samples) = (again["cached"].as_u64().unwrap(), again["samples"].as_u64().unwrap());
+    assert!(result["cached"] == 0 && cached + 1 >= samples, "first {} again {cached} samples {samples}", result["cached"]);
+}
+
+#[test]
+fn paths_with_quotes_work_in_commands_that_list_files_for_ffmpeg() {
+    setup();
+    let folder = file("it's here");
+    fs::create_dir_all(&folder).unwrap();
+    let clip = Path::new(&folder).join("clip.mp4").to_string_lossy().into_owned();
+    let back = Path::new(&folder).join("back.mp4").to_string_lossy().into_owned();
+    ok(&["video", "trim", &file("in.mp4"), &clip, "--start", "0", "--end", "2"]);
+    ok(&["video", "reverse", &clip, &back]);
+    near(info(&back).duration, 2.0, 0.15);
+    assert_eq!(concat_line("/a/it's.mp4"), "file '/a/it'\\''s.mp4'");
+}
+
+#[test]
+fn a_clip_with_two_sound_tracks_keeps_only_the_first() {
+    // Like iPhone spatial audio.
+    setup();
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=320x240:d=2", "-f", "lavfi", "-i", "sine=f=440:d=2", "-f", "lavfi", "-i", "sine=f=1000:d=2",
+        "-map", "0", "-map", "1", "-map", "2", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("two-tracks.mp4"),
+    ]);
+    ok(&["video", "grade", &file("two-tracks.mp4"), &file("two-graded.mp4"), "--look", "warm"]);
+    let streams = probe(&file("two-graded.mp4")).unwrap().streams;
+    assert_eq!(streams.iter().filter(|s| s.codec_type == "audio").count(), 1);
+}
+
+#[test]
+fn edits_are_tagged_bt709_and_can_replace_their_input() {
+    setup();
+    fs::copy(file("in.mp4"), file("same.mp4")).unwrap();
+    ok(&["video", "flip", &file("same.mp4"), &file("same.mp4"), "--direction", "vertical"]);
+    let made = info(&file("same.mp4"));
+    assert_eq!((made.width, made.height, made.has_audio), (320, 240, true));
+    let output = std::process::Command::new(joedit::core::shared::FFPROBE.as_str())
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_space,color_primaries,color_transfer", "-of", "csv=p=0", &file("same.mp4")])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "bt709,bt709,bt709");
+}
+
+#[test]
+fn generate_explains_what_it_needs() {
+    setup();
+    let result = cli(&["video", "generate", &file("x.mp4")]);
+    assert_eq!(result.code, 1);
+    assert!(result.stderr.contains("--prompt"), "{}", result.stderr);
+}
+
+#[test]
+fn pip_puts_a_small_video_in_a_corner() {
+    setup();
+    ok(&["video", "pip", &file("in.mp4"), &file("silent.mp4"), &file("pip.mp4"), "--corner", "top-left", "--size", "0.4"]);
+    assert_eq!(info(&file("pip.mp4")).width, 320);
+    frame_at(&file("in.mp4"), 1.0, &file("pip-before.png"));
+    frame_at(&file("pip.mp4"), 1.0, &file("pip-after.png"));
+    assert!(region_diff(&file("pip-before.png"), &file("pip-after.png"), "100x60+20+20") > 0.05, "top-left corner unchanged");
+    assert!(region_diff(&file("pip-before.png"), &file("pip-after.png"), "100x60+210+170") < 0.03, "bottom-right corner changed");
+}
+
+#[test]
+fn interpolate_raises_the_frame_rate() {
+    setup();
+    let result = ok_json(&["video", "interpolate", &file("silent.mp4"), &file("smooth.mp4"), "--fps", "60", "--method", "motion"]);
+    assert_eq!(result["method"], "motion");
+    assert_eq!(info(&file("smooth.mp4")).fps, 60.0);
+}
+
+#[test]
+fn interpolate_with_ai_keeps_the_length_and_the_sound() {
+    if !has_asset("interpolator") {
+        return skip("interpolator asset not installed");
+    }
+    setup();
+    let result = ok_json(&["video", "interpolate", &file("in.mp4"), &file("smooth-ai.mp4"), "--fps", "48"]);
+    assert_eq!(result["method"], "ai");
+    let made = info(&file("smooth-ai.mp4"));
+    assert_eq!(made.fps, 48.0);
+    near(made.duration, info(&file("in.mp4")).duration, 0.1);
+    assert!(made.has_audio);
+}
+
+#[test]
+fn upscale_makes_a_video_bigger_with_ai_detail_keeping_its_sound() {
+    if !has_asset("upscaler") {
+        return skip("upscaler asset not installed");
+    }
+    setup();
+    let result = ok_json(&["video", "upscale", &file("in.mp4"), &file("big.mp4"), "--width", "640", "--style", "fast"]);
+    let made = info(&file("big.mp4"));
+    assert_eq!((made.width, made.height, result["style"].as_str()), (640, 480, Some("fast"))); // in.mp4 is 4:3
+    assert!(made.has_audio);
+    assert_eq!(cli(&["video", "upscale", &file("in.mp4"), &file("x.mp4"), "--width", "100"]).code, 1); // not bigger
+}
+
+#[test]
+fn generate_makes_a_clip_from_a_description_on_this_gpu() {
+    if !has_pack("videogen") {
+        return skip("videogen pack not installed");
+    }
+    setup();
+    // 256x240 renders as 256x256 (blocks of 32): the file must still be exactly the size asked for, as reported.
+    let result = ok_json(&[
+        "video", "generate", &file("gen.mp4"), "--prompt", "waves rolling onto a beach at sunset",
+        "--seconds", "1", "--width", "256", "--height", "240", "--seed", "1",
+    ]);
+    assert_eq!(
+        [&result["frames"], &result["rendered"]["width"], &result["rendered"]["height"], &result["width"], &result["height"]],
+        [&json!(25), &json!(256), &json!(256), &json!(256), &json!(240)]
+    );
+    assert!(["full", "gpu", "offload", "small", "mps", "cpu"].contains(&result["memory"].as_str().unwrap_or("")));
+    let made = info(&file("gen.mp4"));
+    assert_eq!((made.width, made.height), (256, 240));
+    near(made.duration, 1.04, 0.05);
+}
+
+#[test]
+#[ignore = "needs graphics::captions_overlay (graphics area)"]
+fn captions_from_a_transcript_appear_at_the_bottom() {
+    setup();
+    let words = json!({ "words": [
+        { "word": "Hello", "start": 0.2, "end": 0.7 },
+        { "word": "there", "start": 0.8, "end": 1.3 },
+        { "word": "friends.", "start": 1.4, "end": 2.2 },
+    ] });
+    fs::write(file("words.json"), words.to_string()).unwrap();
+    let result = ok_json(&["video", "captions", &file("in.mp4"), &file("captioned.mp4"), "--transcript", &file("words.json"), "--style", "bold"]);
+    assert_eq!(result["words"], 3);
+    near(info(&file("captioned.mp4")).duration, 3.0, 0.1);
+    frame_at(&file("in.mp4"), 1.0, &file("cap-before.png"));
+    frame_at(&file("captioned.mp4"), 1.0, &file("cap-after.png"));
+    // The top half is untouched, the bottom third has the words.
+    assert!(region_diff(&file("cap-before.png"), &file("cap-after.png"), "320x100+0+0") < 0.03);
+    assert!(region_diff(&file("cap-before.png"), &file("cap-after.png"), "320x80+0+160") > 0.03);
+}
+
+#[test]
+#[ignore = "needs graphics::captions_overlay (graphics area)"]
+fn captions_speakers_colors_each_speakers_words() {
+    setup();
+    // Two speakers, one word each, on a black clip; minimal style so no word is highlighted.
+    let words = json!({ "words": [
+        { "word": "HELLO.", "start": 0, "end": 1, "speaker": "A" }, // the full stop ends the caption
+        { "word": "HELLO", "start": 1.5, "end": 2.5, "speaker": "B" },
+    ] });
+    fs::write(file("speakers.json"), words.to_string()).unwrap();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:size=320x240:rate=30", "-t", "3", "-pix_fmt", "yuv420p", &file("black.mp4")]);
+    ok(&["video", "captions", &file("black.mp4"), &file("spk.mp4"), "--transcript", &file("speakers.json"), "--style", "minimal", "--speakers"]);
+    frame_at(&file("spk.mp4"), 0.5, &file("spk-a.png"));
+    frame_at(&file("spk.mp4"), 2.0, &file("spk-b.png"));
+    // The average color of the bright (letter) pixels in the bottom part.
+    let color_of = |path: &str| {
+        let pixels = rgba(path, Some("320x80+0+160"));
+        let (mut r, mut b, mut count) = (0.0, 0.0, 0.0);
+        for p in pixels.chunks(4) {
+            if p[1] < 150 {
+                continue; // not a letter
+            }
+            r += f64::from(p[0]);
+            b += f64::from(p[2]);
+            count += 1.0;
+        }
+        assert!(count > 50.0, "no caption letters found");
+        (r / count, b / count)
+    };
+    // Speaker A is white (red and blue alike); speaker B is light blue (much more blue than red).
+    let a = color_of(&file("spk-a.png"));
+    let b = color_of(&file("spk-b.png"));
+    assert!((a.0 - a.1).abs() < 10.0, "speaker A not white: {a:?}");
+    assert!(b.1 > b.0 + 15.0, "speaker B not blue: {b:?}");
+}
+
+#[test]
+fn errors_missing_file_and_help() {
+    setup();
+    assert_eq!(cli(&["video", "trim", &file("nope.mp4"), &file("x.mp4"), "--start", "0", "--end", "1"]).code, 1);
+    assert_eq!(cli(&["video", "trim", &file("in.mp4"), &file("x.mp4"), "--start", "2", "--end", "1"]).code, 1);
+    assert_eq!(cli(&["video"]).code, 0);
+}
