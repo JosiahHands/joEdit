@@ -98,11 +98,11 @@ parallax <in> <out.mp4> [--motion dolly|orbit|pan-left|pan-right|rise|fall] [--d
 
 **video** (FFmpeg)
 ```
-info <in>                                   → duration, width, height, fps, hasAudio
-trim <in> <out> --start S --end S
+info <in>                                   → duration, width, height, fps, hasAudio, rate (exact, "30000/1001"), avgFps, vfr, hdr, codec, pixFmt, audioCodec
+trim <in> <out> --start S --end S           frame-exact, and fast at any point of a long file
 resize | crop | flip                        same flags as picture
 rotate <in> <out> --degrees 90|180|270
-speed <in> <out> --factor 0.5..100          2 = twice as fast (sound too)
+speed <in> <out> --factor 0.5..100          2 = twice as fast (sound too); the frame rate stays the clip's own
 mute <in> <out>                             remove the sound
 extract-audio <in> <out.mp3|.wav|.m4a>
 add-audio <in> <out> --audio FILE           replaces the sound; stops at the shorter one
@@ -111,30 +111,35 @@ fade <in> <out> [--in S] [--out S] [--color black|white]   picture and sound tog
 reverse <in> <out>                          plays backwards (any length)
 stabilize <in> <out> [--strength 0..1] [--zoom 0.05]   calms shaky handheld video
 overlay <in> <picture|video> <out> [--x 0..1] [--y 0..1] [--width 0..1] [--at S] [--duration S] [--opacity 0..1] [--fade S]
-                                            a logo, watermark, sticker or second video on top; x/y = its centre
-frame <in> <out.png> --time S               one still picture
+                                            a logo, watermark, sticker or second video on top; x/y = its centre;
+                                            a layer the video's size (a graphics lower third) covers the frame; --width 0 = its own size
+frame <in> <out.png|.jpg> --time S          one still picture; the duration (or past the picture's end) gives the last frame
 gif <in> <out.gif> [--fps 10] [--width 480]
-text <in> <out> --text "words" [same styling flags as picture text]   on the whole video
-convert <in> <out>
+text <in> <out> --text "words" [--at S] [--duration S] [--fade S] [same styling flags as picture text]   whole video, or only a while
+convert <in> <out>                          copies the picture when the new container takes it as it is
 grade <in> <out> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid [--strength 0..1]
 effects <in> <out> [--grain 0..1] [--vignette 0..1] [--letterbox 2.39] [--glow 0..1] [--chromatic PX] [--sharpen 0..1]
-captions <in> <out> [--transcript words.json] [--style karaoke|pop|bold|minimal] [--position bottom|center|top] [--speakers] [--brand brand.json]
+captions <in> <out> [--transcript words.json] [--style karaoke|pop|bold|minimal] [--position bottom|center|top] [--animation none|fade|pop]
+         [--font "Bebas Neue"] [--size N] [--color white] [--highlight "#FFD166"] [--box "rgba(0,0,0,0.6)"|none] [--uppercase]
+         [--max-chars N] [--max-lines 2] [--margin 0.12] [--speakers] [--brand brand.json]   (the same look flags as graphics captions)
 remove-silence <in> <out> [--min 0.6] [--db -35] [--pad 0.1]   automatic jump cuts: removes every pause longer than --min
 remove-fillers <in> <out> [--transcript words.json] [--words um,uh,...] [--repeats true|false]   cuts um, uh and stutters
 blur-faces <in> <out> [--every 0.2] [--strength 1] [--pad 0.3]   follows and blurs every face
-reframe <in> <out> --aspect 9:16|1:1|4:5|16:9 [--x 0..1] [--y 0..1]   crop to a new shape; --x 0 = keep left, 1 = keep right
-reframe <in> <out> --aspect 9:16 --follow [--smooth 2] [--every 0.5]   the crop follows the main subject as it moves
+reframe <in> <out> --aspect 9:16|1:1|4:5|16:9 [--x 0..1] [--y 0..1] [--width 1080]   crop to a new shape; --x 0 = keep left, 1 = keep right
+reframe <in> <out> --aspect 9:16 --follow [--smooth 2] [--every 0.5] [--width 1080]   the crop follows the main subject as it moves
 pip <main> <small> <out> [--corner bottom-right] [--size 0.3]   picture-in-picture (sound from main)
 interpolate <in> <out> [--fps 60] [--method auto|ai|motion]   invents in-between frames: smoother motion, or slow motion with `speed`
 upscale <in> <out> [--scale 2|3|4] [--width 1920] [--style photo|art|fast]   bigger, with AI-restored detail
 generate <out.mp4> --prompt "..." [--image start.png] [--seconds 5] [--width 1280] [--height 720] [--seed N] [--upscale fast|photo|art|none]   AI video clip
 ```
-- `captions` makes its own transcript (`install whisper`) when none is given. A transcript is any JSON with `{"words": [{"word", "start", "end"}]}`, so you can fix spellings in it, or write one by hand, before burning it in. Styles: `karaoke` lights each word as it is spoken, `pop` puts the spoken word on a colored tag, `bold` is big outlined capitals, `minimal` is plain subtitles on a dark box. `--speakers` gives each speaker their own color; use a transcript from `listen speakers` (its words carry a `speaker`).
-- `remove-fillers` and `remove-silence` together make a talk tight in two commands.
+- Every video a command writes plays everywhere (QuickTime, Safari, phones, TVs, browsers): 8-bit 4:2:0 H.264 at CRF 18 with the index at the front for the web (VP9 + Opus in `.webm`), even width and height (an odd size loses its last row or column), the exact frame rate of the input (24000/1001 stays exact). iPhone HDR (HLG or PQ, `info` says `hdr: true`) is tone-mapped to normal colours instead of coming out grey and washed out. Phone footage whose frame rate changes (`vfr: true`) is made steady and keeps its length (also in `upscale` and `interpolate`).
+- `captions` makes its own transcript (`install whisper`) when none is given. A transcript is any JSON with `{"words": [{"word", "start", "end"}]}`, so you can fix spellings in it, or write one by hand, before burning it in. Styles: `karaoke` lights each word as it is spoken, `pop` puts the spoken word on a colored tag, `bold` is big outlined capitals, `minimal` is plain subtitles on a dark box. `--speakers` gives each speaker their own color; use a transcript from `listen speakers` (its words carry a `speaker`). The look flags work as in `graphics captions`. A transcript made for another (or an uncut) version of the file is refused: after `remove-silence` or `remove-fillers`, transcribe the result again. No speech (music only) is an error, not an invented word on screen.
+- `remove-fillers` and `remove-silence` together make a talk tight in two commands. Cuts land on frame boundaries and the sound is cut at exactly the same moments with a 5 ms fade, so picture and sound stay in sync through hundreds of cuts (lip sync holds). `after` is the real length of the result. `remove-fillers` starts and ends each cut at the quietest moment around the word, so the next word is not clipped.
 - `overlay` takes a see-through PNG as it is, so a `picture cutout`, a `graphics lower-third` still (always see-through) or a logo all sit cleanly on the video. A video on top is silent; the main video's sound is kept.
 - `concat` keeps the sound even when some clips have none (they get silence).
-- `blur-faces` (`install faces`) is for privacy: bystanders, kids, people who did not agree to be shown.
-- `reframe --follow` (`install cutout`) finds the subject every `--every` seconds and glides the crop along its path like a camera operator; `--smooth` is seconds of smoothing (bigger = calmer). The result includes the crop `path`. Where the subject is found is cached per clip (`.joedit-cache/follow/` next to it), so a second reframe of the same clip, or of part of it, takes a moment, and a longer range only looks at the times not seen yet. Each sample is one run of the cutout model (about 2 seconds on a laptop), so `--every 1` halves the time for slow-moving subjects. The subject is the cutout model's main subject; for another thing, use `look track` and steer the crop yourself.
+- `blur-faces` (`install faces`) is for privacy: bystanders, kids, people who did not agree to be shown. Faces are followed between checks (one blur that moves with the face), a weak detection seen only once is ignored, and the blur is strong (the face is shrunk 8 times, 16 at `--strength 2`). About 2x real time for 1080p on a laptop.
+- `reframe --follow` (`install objects`; `install cutout` is used where it finds nothing, or alone) finds the subject every `--every` seconds and glides the crop along its path like a camera operator; `--smooth` is seconds of smoothing (bigger = calmer). The subject is the biggest person (aimed at the upper body, and it stays with the same person), else the biggest thing. The result includes the crop `path`. Where the subject is found is cached per clip (`.joedit-cache/follow/` next to it), so a second reframe of the same clip, or of part of it, takes a moment, and a longer range only looks at the times not seen yet. A 16 s 1080p clip takes about 4 seconds on a laptop. For another thing, use `look track` and steer the crop yourself. `--width 1080` sizes the result (a 9:16 crop of 1080p is 606x1080; `--width 1080` makes 1080x1920).
+- `stabilize` uses ffmpeg's deshake: good for walking and handheld wobble, not a full gimbal.
 - `generate` (`install videogen`, FastWan 2.2 TI2V-5B, ~24 GB of models) makes a clip from a description, or animates `--image`, in 3 steps. It runs on NVIDIA GPUs from 8 GB and on Apple Silicon: it picks a memory plan from the hardware (`--memory`: `full` 24 GB+, `gpu` 14–24 GB, `offload` 10–14 GB streams the model onto the GPU layer by layer, `small` under 10 GB uses 4-bit models; the result reports the plan as `memory`). Each plan renders as big as it does well (480p on small GPUs, `rendered` in the result), then the clip is upscaled to `--width`x`--height` (`--upscale fast` by default with `install upscaler`; `photo` is slower and sharper; `none` keeps the rendered size). Clips longer than 5 seconds are made in 5-second pieces, each continuing from the last frame of the one before with matched colours; `--prompt "a dog runs to the door | the door opens | it runs outside"` gives each piece its own direction. The same prompt again is quicker (it is remembered), so try several `--seed`s and keep the best. Describe motion and camera (`"slow push in"`, `"handheld follow"`), not only the scene. A subject that rushes into close-up can come back looking different, so keep it at a steady distance, or start the next piece from a picture of it (`--image`). Measured on an M5 Pro Mac with 24 GB: about 4 minutes for a 5 s 720p clip, 7 minutes for 8 s; run it with `--background` and keep working.
 - `upscale` (`install upscaler`) works on any video: `photo` for real footage, `art` for drawn and animated, `fast` for a quick pass. `interpolate` uses AI (`install interpolator`, RIFE) when it is installed: smooth 24 → 60 fps, or slow motion when followed by `speed`; `--method motion` uses ffmpeg's motion interpolation instead.
 
@@ -142,11 +147,12 @@ generate <out.mp4> --prompt "..." [--image start.png] [--seconds 5] [--width 128
 ```
 info <in>                                   → duration, sampleRate, channels, codec
 trim <in> <out> --start S --end S
-volume <in> <out> --factor N                2 = louder, 0.5 = quieter
+volume <in> <out> --factor N                2 = louder, 0.5 = quieter; never clips (a limiter holds the peaks) → peak
 fade <in> <out> [--in S] [--out S]
 speed <in> <out> --factor 0.5..100          pitch stays the same
 pitch <in> <out> --semitones -12..12        length stays the same
-reverse | normalize | convert               (all: <in> <out>) normalize = -14 LUFS, the online standard
+normalize <in> <out> [--lufs -14] [--peak -1.5]   -14 online video, -16 podcasts, -23 broadcast → before, after, peak, reached
+reverse | convert                           (both: <in> <out>)
 loop <in> <out> --times N
 concat <in1> <in2> [...] <out>              one after another
 mix <in1> <in2> [...] <out>                 at the same time (e.g. voice over music)
@@ -156,14 +162,17 @@ design <script.js> <out> [--duration S]     your own sound, built from Web Audio
 tone <out> [--frequency 440] [--duration 1]
 sfx <out.wav> --type whoosh|swoosh|hit|boom|riser|pop|click|typewriter|ding|glitch [--duration S]
 duck <music> <voice> <out> [--amount 12]    music dips whenever the voice speaks
-denoise <in> <out> [--amount 20]            removes steady hiss/hum/fan; measures the noise itself
+denoise <in> <out> [--amount 1..40]         removes steady hiss/fan (20 ≈ 19 dB less in the pauses) and mains hum (50/60 Hz, found itself)
 eq <in> <out> [--bass DB] [--treble DB]     e.g. --bass 4 --treble -2
 match <in> <out> --reference ref.wav [--strength 1]   EQ toward the bass/middle/treble balance of a reference track
 ```
+- A video given to a sound command keeps its picture untouched (copied, not re-encoded) when the output's container takes it; `.webm` outputs get VP9 and Opus.
+- `normalize` turns the sound up or down to the target and holds true peaks 0.5 dB under `--peak` with a limiter at 4x the sample rate, so they stay under it after AAC/MP3 encoding (it measures the file it wrote and tightens once more if needed). A quiet voice with a few loud bangs is limited, never left quieter; `after` is the result's real loudness and `reached` says whether it hit the target.
+- `duck` (and `timeline`, and movie ducking) judges each voice against its own level, so a quiet lavalier ducks the music as well as a loud one. Level very different voices first (`normalize` each), so the mix sounds balanced.
 - `match` measures both sounds per octave (`listen bands`), sets an equalizer (at most ±12 dB per band) that moves `<in>` toward the reference, and returns the balance before and after. `--strength 0.5` goes half way. A video keeps its picture.
-- `timeline` takes a list of clips: `[{"file": "music.mp3", "role": "music", "loop": true, "fadeOut": 2}, {"file": "voice.wav", "at": 1.5, "reverb": "room"}, {"file": "whoosh.wav", "at": 3, "role": "effect", "pan": -0.5}]`. Keys: `file, at, from, to, volume, fadeIn, fadeOut, loop, pan, reverb, role` (`voice`, `music` or `effect`). Music dips a moment before anyone speaks and comes back after.
+- `timeline` takes a list of clips: `[{"file": "music.mp3", "role": "music", "loop": true, "fadeOut": 2}, {"file": "voice.wav", "at": 1.5, "reverb": "room"}, {"file": "whoosh.wav", "at": 3, "role": "effect", "pan": -0.5}]`. Keys: `file, at, from, to, volume, fadeIn, fadeOut, loop, pan, reverb, role` (`voice`, `music` or `effect`); an unknown key, a capitalised role or impossible numbers are errors. A negative `at` starts the clip that far into its file. Music dips a moment before anyone speaks and comes back after. Only the part of each file that is heard is read, so long mixes fit in memory (a 40-minute mix needs about 1.8 GB).
 - `fx --voice` shapes speech: `podcast` (close and clear), `warm`, `radio`, `telephone`, `megaphone`. A video input keeps its picture.
-- `design` runs your script with a Web Audio `OfflineAudioContext`: `export default ({ ctx, duration, noise }) => { const o = ctx.createOscillator(); o.frequency.setValueAtTime(80, 0); o.frequency.exponentialRampToValueAtTime(30, duration); o.connect(ctx.destination); o.start(0); }`. `noise(seconds, "white"|"pink"|"brown")` gives a noise buffer (wind, rain, rumble). Oscillators, filters, gains with automation, delays, convolvers, wave shapers and panners all work: risers, drones, UI sounds, ambiences. The script runs in joEdit's own JavaScript engine (no Node needed): it can import other files next to it, read a sample with `readFileSync` from `node:fs` and `ctx.decodeAudioData`, but not npm packages.
+- `design` runs your script with a Web Audio `OfflineAudioContext`: `export default ({ ctx, duration, noise }) => { const o = ctx.createOscillator(); o.frequency.setValueAtTime(80, 0); o.frequency.exponentialRampToValueAtTime(30, duration); o.connect(ctx.destination); o.start(0); }`. `noise(seconds, "white"|"pink"|"brown")` gives a noise buffer (wind, rain, rumble). Oscillators, filters, gains with automation, delays, convolvers, wave shapers and panners all work: risers, drones, UI sounds, ambiences. The script runs in joEdit's own JavaScript engine (no Node needed): it can import other files next to it, read a sample with `readFileSync` from `node:fs` and `ctx.decodeAudioData`, but not npm packages. A script that runs longer than 120 seconds (an endless loop) is stopped with an error.
 - Sound effects from `sfx` are made from scratch and all peak at the same level. Ideas: `whoosh`/`swoosh` on transitions, `hit`/`boom` on a title landing, `riser` before a reveal, `pop`/`click` when captions or icons appear.
 
 **look**: pictures of video, to read
@@ -192,19 +201,19 @@ index <folder> [--output index.json] [--every 2] [--only cuts,colors,things,face
 **listen**: sound as numbers, text and pictures
 ```
 wave <sound> <out.png>                      waveform with a time ruler (tall = loud, flat = silent)
-spectrum <sound> <out.png>                  spectrogram (pitch over time)
-loudness <sound>                            → lufs, peak, verdict, suggested fixes
+spectrum <sound> <out.png>                  spectrogram (pitch over time, each octave the same height)
+loudness <sound>                            → lufs, peak, verdict, suggested fixes (under 0.4 s: peak and rms instead)
 silences <sound> [--db -35] [--min 0.5]     → silent parts (start, end)
-beats <sound> [--beats-per-bar 4]          → bpm, the time of every beat, downbeats (beat 1 of each bar) and bars
+beats <sound> [--beats-per-bar 4]          → bpm, confidence, the time of every beat, downbeats (beat 1 of each bar) and bars
 bands <sound> [--reference ref.wav]         → bass/middle/treble balance per octave in dB; with a reference, the difference
-energy <sound> [--every 0.1]                → loudness over time (full and low end) and the biggest jumps (drops, hits)
-transcribe <sound> <out.json|.srt|.vtt> [--model tiny|base|small|turbo] [--language en]   → every word with its time
-subtitles <words.json> <out.srt|.vtt> [--max-chars 42]   a subtitle file from a transcript
+energy <sound> [--every 0.1]                → loudness over time (full and low end) and the biggest jumps (drops, hits); at most 1200 values
+transcribe <sound> <out.json|.srt|.vtt|.txt> [--model tiny|base|small|turbo] [--language en]   → every word with its time
+subtitles <words.json> <out.srt|.vtt|.txt> [--max-chars 42]   a subtitle file from a transcript
 find <sound|video> --query "dog barking" [--top 5] [--window 4]   search sounds by meaning
 speakers <sound> <out.json> [--transcript words.json] [--speakers N]   who speaks when
 ```
-- `transcribe` needs `install whisper` (`whisper-small` or `whisper-turbo` for harder audio). The language is found automatically. A `.srt` or `.vtt` output is a subtitle file for YouTube, Vimeo, players and the web (burned-in captions are `video captions`). `subtitles` makes one from any words file, e.g. after you fix spellings, or from `voice speak --words`.
-- `beats` finds the downbeat from where the low end (kick, bass) is strongest; music with a kick on every beat (four-on-the-floor, constant double kick) can fool it, so treat `downbeats` there as a best guess and check against `energy`.
+- `transcribe` needs `install whisper` (`whisper-small` or `whisper-turbo` for harder audio). The language is found automatically, from up to five parts of the sound, so a music or noise intro does not decide it. Long recordings are read 30 seconds after another without losing or doubling sentences at the joins. Music, tones and noise give no words (and a `note`) instead of invented ones like "Thank you."; a no-speech stretch inside a longer file is left out and counted in `note`. A `.srt` or `.vtt` output is a subtitle file for YouTube, Vimeo, players and the web (burned-in captions are `video captions`); `.txt` is the plain text. `subtitles` makes one from any words file, e.g. after you fix spellings, or from `voice speak --words`: up to two balanced lines of `--max-chars`, broken at sentence ends, pauses and commas, tiny one-word cues joined to a neighbour, each on screen at least a second.
+- `beats` finds the downbeat from where the low end (kick, bass) is strongest; music with a kick on every beat (four-on-the-floor, constant double kick) can fool it, so treat `downbeats` there as a best guess and check against `energy`. `confidence` says how clear the pulse is (music with drums about 0.4 and up); silence, speech and free-time sound give `bpm: 0`, no beats and a `note`. When the tempo changes (live music, a song that speeds up) the beats follow it and `tempo` lists [time, bpm] every 4 seconds.
 - `bands` answers "why does this sound thin or muddy": compare a mix with a reference track you like, then fix with `sound eq`, `sound match` or a part's `fx.eq` in a score. `energy` shows where a song builds and drops, to cut picture to it.
 - `find` (`install sounds`) works best with short labels: `"applause"`, `"glass breaking"`, `"siren"`, `"laughter"`.
 - `speakers` (`install speakers`) saves the transcript with a `speaker` on every word and segment, plus how long each person talks: ready for `video captions --speakers`, or to cut to whoever is speaking.
