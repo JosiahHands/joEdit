@@ -734,8 +734,8 @@ fn ends_sentence(text: &str) -> bool {
     text.ends_with(['.', '?', '!'])
 }
 
-// Group words into sentences: a new one after . ? ! or a pause longer than 0.8 s.
-fn sentences(words: &[Word]) -> Vec<Segment> {
+/// Group words into sentences (a transcript's segments): a new one after . ? ! or a pause longer than 0.8 s.
+pub fn sentences(words: &[Word]) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut current: Vec<&Word> = Vec::new();
     for (n, word) in words.iter().enumerate() {
@@ -944,6 +944,14 @@ pub fn subtitles(transcript: &str, output: &str, max_chars: usize) -> Result<Ans
     answer(json!({ "lines": subtitle_cues(&words, max_chars).len(), "format": format }))
 }
 
+/// A transcript as words.json: language, duration (seconds of the file it was made from), text, words and segments.
+pub fn transcript_json(transcript: &Transcript, duration: f64) -> Value {
+    json!({
+        "language": transcript.language, "duration": round_to(duration, 3), "text": transcript.text,
+        "words": transcript.words, "segments": transcript.segments,
+    })
+}
+
 /// What `transcribe` made. note: said when no speech was found, or when stretches were left out as not speech.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Transcribed {
@@ -986,12 +994,14 @@ pub fn transcribe(input: &str, output: &str, model: &str, language: &str) -> Res
     let words: Vec<Word> = align_words(&words, &audio).into_iter().map(|w| Word { end: w.end.min(round(w.start + 2.0)), ..w }).collect();
     let text = words.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ");
     let transcript = Transcript { language: spoken, text, segments: sentences(&words), words };
-    // A .srt or .vtt output is a subtitle file, .txt is the plain text; anything else gets the full transcript as JSON.
+    // A .srt or .vtt output is a subtitle file, .txt is the plain text; anything else gets the full transcript as JSON,
+    // with the length of what was heard (`duration`), so a transcript of another (or an uncut) version is noticed.
     let format = subtitle_format(output);
     let contents = if format == "txt" {
         transcript.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n") + "\n"
     } else if format.is_empty() {
-        json_pretty(&transcript)
+        let duration = probe(input).map(|p| p.duration()).unwrap_or(audio.len() as f64 / 16000.0);
+        json_pretty(&transcript_json(&transcript, duration))
     } else {
         subtitle_text(&transcript.words, format, 42)
     };
@@ -999,8 +1009,9 @@ pub fn transcribe(input: &str, output: &str, model: &str, language: &str) -> Res
     let preview = if transcript.text.chars().count() > 200 { format!("{}...", transcript.text.chars().take(200).collect::<String>()) } else { transcript.text.clone() };
     let note = if transcript.words.is_empty() {
         Some("No speech was found (music, tones, noise or silence).".to_string())
-    } else if dropped > 0 {
-        Some(format!("{dropped} stretch(es) of 30 s without speech (music, noise) were left out."))
+    } else if !dropped.is_empty() {
+        let stretches: Vec<String> = dropped.iter().map(|[from, to]| format!("{}-{} s", round_to(*from, 1), round_to(*to, 1))).collect();
+        Some(format!("No speech in {} (music or noise there was left out).", stretches.join(", ")))
     } else {
         None
     };
@@ -1615,8 +1626,8 @@ impl Whisper {
     /// segment, go on from where the last one ended (so nothing is heard twice and no sentence is lost between
     /// windows), until the end. A window where Whisper is sure nobody speaks and unsure of what it wrote (music,
     /// tones, noise: where it invents "you" or "Thank you."), or where it repeats itself, gives no words.
-    /// Answers the words and how many windows were dropped that way.
-    fn recognize(&self, audio: &[f32], features: &[f32], frames: usize, language: &str) -> Result<(Vec<HeardWord>, usize)> {
+    /// Answers the words and the stretches (seconds from, to) dropped that way.
+    fn recognize(&self, audio: &[f32], features: &[f32], frames: usize, language: &str) -> Result<(Vec<HeardWord>, Vec<[f64; 2]>)> {
         let mut init = vec![self.start_token];
         if self.multilingual {
             let token = format!("<|{}|>", whisper_language_code(language)?);
@@ -1627,7 +1638,7 @@ impl Whisper {
         let segment = 2 * self.positions; // 3000 frames = 30 s
         let audio_frames = audio.len().div_ceil(self.hop);
         let mut words: Vec<HeardWord> = Vec::new();
-        let mut dropped = 0;
+        let mut dropped: Vec<[f64; 2]> = Vec::new();
         let mut seek = 0;
         while seek < audio_frames {
             let end = (seek + segment).min(audio_frames);
@@ -1669,10 +1680,15 @@ impl Whisper {
             // real speech, even noisy or quiet, scored under 0.1 and above -0.8.) Whisper's favourite inventions
             // ("Thank you.", "you") count as no speech whenever it was not sure there was speech.
             let said = self.decode(&text).trim().to_lowercase();
-            let invented = no_speech > 0.3 && HALLUCINATIONS.contains(&said.trim_end_matches(['.', '!', '?']));
+            let invented = no_speech > 0.3 && HALLUCINATIONS.contains(&said.trim_end_matches(['.', '!', '?', '。', '！', '？']));
             let hallucinated = (no_speech > 0.4 && avg_logprob < -1.0) || (no_speech > 0.85 && avg_logprob < -0.5) || looping(&text) || invented;
             if hallucinated {
-                dropped += 1;
+                let seconds = |frame: usize| (frame * self.hop) as f64 / 16000.0;
+                let stretch = [seconds(seek), seconds((seek + advance).min(audio_frames))];
+                match dropped.last_mut() {
+                    Some(last) if (last[1] - stretch[0]).abs() < 0.01 => last[1] = stretch[1],
+                    _ => dropped.push(stretch),
+                }
             } else if keep > 0 {
                 let piece = HeardPiece { tokens: generated[..keep].to_vec(), times: token_times[..keep].iter().map(|t| round(*t)).collect(), stride: [(end - seek) as f64 / 100.0, 0.0, 0.0] };
                 let offset = seek as f64 * self.hop as f64 / 16000.0;
@@ -1862,7 +1878,13 @@ impl Whisper {
 }
 
 // What Whisper writes for music, noise and silence (it was trained on subtitles that end that way).
-const HALLUCINATIONS: &[&str] = &["you", "thank you", "thanks for watching", "thank you for watching", "i'm sorry", "bye", "so", "okay", "uh", "um", "hmm"];
+const HALLUCINATIONS: &[&str] = &[
+    "you", "thank you", "thanks for watching", "thank you for watching", "i'm sorry", "bye", "so", "okay", "uh", "um", "hmm",
+    // The same in other languages: the subtitle credits and sign-offs its training videos ended with.
+    "ご視聴ありがとうございました", "チャンネル登録よろしくお願いします", "字幕由amara.org社区提供", "продолжение следует",
+    "sous-titres réalisés para la communauté d'amara.org", "untertitel der amara.org-community", "untertitel im auftrag des zdf, 2017",
+    "gracias por ver el video", "obrigado por assistir", "grazie per la visione",
+];
 
 // True when Whisper is stuck in a loop: a short run of tokens (up to 8: "you", "2 tbps.") said 4 times or more in
 // a row, covering half the text. (openai-whisper checks the gzip ratio; that also catches a speaker who really

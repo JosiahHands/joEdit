@@ -260,6 +260,10 @@ fn transcribe_gives_words_with_times() {
     ok(&["listen", "transcribe", &file("speech.aiff"), &file("speech.txt")]);
     let text = fs::read_to_string(file("speech.txt")).unwrap();
     assert!(text.to_lowercase().contains("hello") && !text.contains('{'), "{text}");
+    // The transcript says how long the file it was made from is (so a cut version is noticed).
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("speech.json")).unwrap()).unwrap();
+    let length = joedit::core::shared::probe(&file("speech.aiff")).unwrap().duration();
+    assert!((saved["duration"].as_f64().unwrap() - length).abs() < 0.01, "{}", saved["duration"]);
 }
 
 // ---------- v3 audit fixes ----------
@@ -334,6 +338,9 @@ fn transcribe_finds_the_language_from_the_speech_not_a_noisy_intro() {
     let result = ok_json(&["listen", "transcribe", &file("noisy-intro.wav"), &file("noisy-intro.json")]);
     assert_eq!(result["language"], "en", "{result}");
     assert!(result["text"].as_str().unwrap().to_lowercase().contains("broken motor"), "{result}");
+    // The note says where there was no speech (not "a stretch of 30 s").
+    let note = result["note"].as_str().unwrap_or_default();
+    assert!(note.starts_with("No speech in 0-"), "{result}");
 }
 
 #[test]

@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use joedit::areas::{picture, sound, video};
+use joedit::areas::{look, picture, sound, video};
 use joedit::core::shared::{concat_line, probe};
 use serde_json::json;
 use std::fs;
@@ -344,8 +344,8 @@ fn reframe_crops_to_a_phone_shape() {
 
 #[test]
 fn reframe_follow_keeps_a_moving_subject_in_the_crop() {
-    if !has_model("cutout") {
-        return skip("cutout model not installed");
+    if !has_model("objects") {
+        return skip("objects model not installed");
     }
     setup();
     // A red ball moving from the left to the right of a wide video.
@@ -354,19 +354,36 @@ fn reframe_follow_keeps_a_moving_subject_in_the_crop() {
         "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xDDDDDD:s=640x360:r=30:d=3", "-i", &file("ball-small.png"),
         "-filter_complex", "[0][1]overlay=x='20+t*170':y=130,format=yuv420p", &file("moving.mp4"),
     ]);
-    let result = ok_json(&["video", "reframe", &file("moving.mp4"), &file("follow.mp4"), "--aspect", "9:16", "--follow", "--smooth", "1"]);
-    assert_eq!((result["width"].as_u64(), result["height"].as_u64()), (Some(202), Some(360)));
-    // The crop moves right with the ball, and the ball is near the middle of the crop halfway through.
+    // --width gives exactly the asked size (the 202x360 crop scaled to 270 wide is 270x480, not 270x482).
+    let result = ok_json(&["video", "reframe", &file("moving.mp4"), &file("follow.mp4"), "--aspect", "9:16", "--follow", "--smooth", "1", "--width", "270"]);
+    assert_eq!((result["width"].as_u64(), result["height"].as_u64()), (Some(270), Some(480)));
+    // The crop moves right with the ball (the objects model is not sure what a red ball is, and still follows it),
+    // steadily, and the ball is near the middle of the crop halfway through.
+    assert!(result["found"].as_u64().unwrap() >= 4, "{result}");
     let path = result["path"].as_array().unwrap();
     let x = |point: &serde_json::Value| point["x"].as_f64().unwrap();
     assert!(x(path.last().unwrap()) > x(&path[0]) + 200.0, "{}", result["path"]);
+    assert!(path.windows(2).all(|pair| x(&pair[1]) >= x(&pair[0])), "the crop went back and forth: {}", result["path"]);
     frame_at(&file("follow.mp4"), 1.5, &file("follow-mid.png"));
-    let middle = pixel(&file("follow-mid.png"), 101, 180);
+    let middle = pixel(&file("follow-mid.png"), 135, 240);
     assert!(regex::Regex::new(r"^srgb\(2[0-5]\d,[0-4]?\d,[0-4]?\d\)$").unwrap().is_match(&middle), "{middle}");
     // Where the ball is was cached: the same clip again (another shape) finds it without looking.
     let again = ok_json(&["video", "reframe", &file("moving.mp4"), &file("follow-square.mp4"), "--aspect", "1:1", "--follow"]);
     let (cached, samples) = (again["cached"].as_u64().unwrap(), again["samples"].as_u64().unwrap());
     assert!(result["cached"] == 0 && cached + 1 >= samples, "first {} again {cached} samples {samples}", result["cached"]);
+}
+
+#[test]
+fn reframe_follow_with_nothing_to_follow_holds_still() {
+    if !has_model("objects") {
+        return skip("objects model not installed");
+    }
+    // Soft gray noise: no person, no thing. The crop stays put (it used to search with the 9 GB cutout model).
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x808080:s=640x360:r=30:d=3", "-vf", "noise=alls=8:allf=t,format=yuv420p", &file("empty.mp4")]);
+    let result = ok_json(&["video", "reframe", &file("empty.mp4"), &file("empty-follow.mp4"), "--aspect", "9:16", "--follow"]);
+    let path = result["path"].as_array().unwrap();
+    assert!(path.iter().all(|point| point["x"] == path[0]["x"]), "{result}");
+    assert_eq!(result["found"], 0, "{result}");
 }
 
 #[test]
@@ -680,6 +697,12 @@ fn phone_footage_with_a_changing_frame_rate_keeps_its_length() {
     let details = ok_json(&["video", "info", &file("vfr.mp4")]);
     assert_eq!(details["vfr"], true, "{details}");
     assert!(details["avgFps"].as_f64().unwrap() < 45.0, "{details}");
+    // Plain edits make it steady at the rate the phone states, with picture and sound equally long.
+    ok(&["video", "trim", &file("vfr.mp4"), &file("vfr-trim.mp4"), "--start", "1", "--end", "4"]);
+    let trimmed = ok_json(&["video", "info", &file("vfr-trim.mp4")]);
+    assert!(trimmed["vfr"] == false && trimmed["rate"] == "60/1", "{trimmed}");
+    let streams = probe(&file("vfr-trim.mp4")).unwrap();
+    near(streams.video().unwrap().duration.unwrap(), 3.0, 0.03);
     // Slow motion keeps the clip's frame rate (not half of it).
     ok(&["video", "speed", &file("in.mp4"), &file("slow-30.mp4"), "--factor", "0.5"]);
     assert!(picture_stream(&file("slow-30.mp4")).ends_with(",30/1"), "{}", picture_stream(&file("slow-30.mp4")));
@@ -723,6 +746,9 @@ fn mute_and_convert_make_webm_and_gif() {
     setup();
     ok(&["video", "mute", &file("in.mp4"), &file("muted.webm")]);
     assert!(picture_stream(&file("muted.webm")).starts_with("vp9,"));
+    let webm = probe(&file("muted.webm")).unwrap();
+    let tags = webm.video().map(|v| (v.color_transfer.clone(), v.color_primaries.clone()));
+    assert_eq!(tags, Some((Some("bt709".to_string()), Some("bt709".to_string()))), "a .webm says which colours it has");
     ok(&["video", "concat", &file("in.mp4"), &file("silent.mp4"), &file("joined.gif")]);
     assert_eq!(picture::info(&file("joined.gif")).unwrap().format, "GIF");
 }
@@ -750,8 +776,7 @@ fn reframe_can_make_a_full_size_phone_video() {
     setup();
     ok(&["video", "reframe", &file("in.mp4"), &file("phone-1080.mp4"), "--aspect", "9:16", "--width", "270"]);
     let made = info(&file("phone-1080.mp4"));
-    assert_eq!(made.width, 270);
-    near(f64::from(made.height), 480.0, 6.0);
+    assert_eq!((made.width, made.height), (270, 480));
 }
 
 #[test]
@@ -763,6 +788,136 @@ fn transcripts_for_another_file_are_refused() {
     assert!(run.code == 1 && run.stderr.contains("another"), "{}", run.stderr);
     let run = cli(&["video", "captions", &file("in.mp4"), &file("x.mp4"), "--transcript", &file("late.json")]);
     assert!(run.code == 1 && run.stderr.contains("another"), "{}", run.stderr);
+    // Words that fit, but the transcript says it was made for a longer file (the uncut one, with an outro): refused.
+    let words = json!({ "duration": 4.5, "words": [{ "word": "early", "start": 0.5, "end": 0.9 }] });
+    fs::write(file("uncut.json"), words.to_string()).unwrap();
+    let run = cli(&["video", "captions", &file("in.mp4"), &file("x.mp4"), "--transcript", &file("uncut.json")]);
+    assert!(run.code == 1 && run.stderr.contains("4.5s long"), "{}", run.stderr);
+}
+
+#[test]
+fn cuts_keep_a_fixed_transcript_in_step_with_transcript_out() {
+    setup();
+    // Tones stand in for words: "so" 0-1, "um" 1.3-1.6, "we" 1.9-2.2, "agree" 3-4, then a 2 s outro of silence.
+    let on = "lt(t,1)+between(t,1.3,1.6)+between(t,1.9,2.2)+between(t,3,4)";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc='0.5*sin(2*PI*300*t)*({on})':d=6"), &file("outro.wav")]);
+    let words: Vec<_> = [("So", 0.0, 1.0), ("um,", 1.3, 1.6), ("we", 1.9, 2.2), ("agree.", 3.0, 4.0)]
+        .iter()
+        .map(|(word, start, end)| json!({ "word": word, "start": start, "end": end, "speaker": "S1" }))
+        .collect();
+    fs::write(file("outro.json"), json!({ "language": "en", "duration": 6.0, "text": "", "words": words, "segments": [] }).to_string()).unwrap();
+    ok(&["video", "remove-fillers", &file("outro.wav"), &file("outro-cut.wav"), "--transcript", &file("outro.json"), "--transcript-out", &file("outro-cut.json")]);
+    let length = sound::info(&file("outro-cut.wav")).unwrap().duration;
+    // The old transcript no longer fits the cut file (its words are still inside it, but late): refused.
+    let run = cli(&["video", "remove-silence", &file("outro-cut.wav"), &file("x.wav"), "--transcript", &file("outro.json"), "--transcript-out", &file("x.json")]);
+    assert!(run.code == 1 && run.stderr.contains("6s long"), "{}", run.stderr);
+    // The saved one does: the um is gone, later words moved earlier by the cut, speakers and spellings kept.
+    let cut = read_json_file(&file("outro-cut.json"));
+    near(cut["duration"].as_f64().unwrap(), length, 0.01);
+    let said: Vec<&str> = cut["words"].as_array().unwrap().iter().map(|w| w["word"].as_str().unwrap()).collect();
+    assert_eq!(said, ["So", "we", "agree."]);
+    let agree = &cut["words"][2];
+    near(agree["start"].as_f64().unwrap(), 3.0 - (6.0 - length), 0.06);
+    assert_eq!(agree["speaker"], "S1");
+    // remove-silence keeps it in step too: the outro goes, the words stay where they are.
+    ok(&["video", "remove-silence", &file("outro-cut.wav"), &file("outro-tight.wav"), "--min", "1", "--transcript", &file("outro-cut.json"), "--transcript-out", &file("outro-tight.json")]);
+    let tight = read_json_file(&file("outro-tight.json"));
+    near(tight["duration"].as_f64().unwrap(), sound::info(&file("outro-tight.wav")).unwrap().duration, 0.01);
+    near(tight["words"][2]["start"].as_f64().unwrap(), agree["start"].as_f64().unwrap(), 0.06);
+}
+
+// A JSON file read back.
+fn read_json_file(path: &str) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn blur_faces_skips_weak_faces_that_do_not_last_and_fades_blurs() {
+    let face = |x: f64, score: f64| look::Thing { label: "face".into(), score, x, y: 100.0, width: 80.0, height: 100.0 };
+    let checks: Vec<look::Seen> = (0..8)
+        .map(|k| {
+            let mut things = Vec::new();
+            if k == 2 || k == 3 {
+                things.push(face(500.0, 0.65)); // weak, two checks: a shoulder or a title letter
+            }
+            if (4..7).contains(&k) {
+                things.push(face(100.0, 0.65)); // weak, three checks in a row: a real face
+            }
+            if k == 1 {
+                things.push(face(900.0, 0.95)); // sure: kept even on its own
+            }
+            look::Seen { time: f64::from(k) * 0.2, things }
+        })
+        .collect();
+    let times = [0.25, 0.45, 0.65, 0.9, 1.2, 0.61, 0.39];
+    let blurs = video::face_blurs(&checks, &times, 0.1);
+    let at = |n: usize, x: f64| blurs[n].iter().find(|(b, _)| (b[0] - x).abs() < 1.0).map(|(_, weight)| *weight);
+    assert!(at(1, 500.0).is_none() && at(2, 500.0).is_none(), "a weak face seen twice was blurred: {blurs:?}");
+    assert_eq!(at(3, 100.0), Some(1.0), "{blurs:?}");
+    assert_eq!(at(4, 100.0), Some(1.0), "{blurs:?}");
+    assert_eq!(at(0, 900.0), Some(1.0), "{blurs:?}");
+    // Fading: 0.01 s after the check before a face shows, its blur is just starting; 0.01 s before it is gone, nearly gone.
+    assert!(at(5, 100.0).is_some_and(|w| w > 0.0 && w < 0.2), "{blurs:?}");
+    assert!(at(6, 900.0).is_some_and(|w| w > 0.0 && w < 0.2), "{blurs:?}");
+}
+
+#[test]
+fn edits_with_sound_can_make_a_still_picture() {
+    setup();
+    ok(&["video", "resize", &file("in.mp4"), &file("still-resize.png"), "--width", "32"]);
+    assert_eq!(picture::info(&file("still-resize.png")).unwrap().width, 32);
+    ok(&["video", "fade", &file("in.mp4"), &file("still-fade.png"), "--in", "0.2"]);
+    assert!(fs::metadata(file("still-fade.png")).unwrap().len() > 0);
+}
+
+#[test]
+fn an_hdr_video_on_top_of_hdr_footage_gets_the_same_colours() {
+    setup();
+    // One colour, made into an iPhone-like HLG clip, put on top of itself: the frame must stay one colour.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xb04030:s=160x120:r=30:d=1",
+        "-vf", "zscale=tin=bt709:min=bt709:pin=bt709:rin=tv:t=arib-std-b67:p=bt2020:m=bt2020nc:r=tv:npl=203,format=yuv420p10le",
+        "-c:v", "libx265", "-x265-params", "log-level=error", "-tag:v", "hvc1",
+        "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc", &file("hlg-flat.mp4"),
+    ]);
+    if !Path::new(&file("hlg-flat.mp4")).exists() {
+        return skip("this ffmpeg cannot make an HLG test clip");
+    }
+    ok(&["video", "overlay", &file("hlg-flat.mp4"), &file("hlg-flat.mp4"), &file("hlg-on-hlg.mp4"), "--width", "0.5"]);
+    frame_at(&file("hlg-on-hlg.mp4"), 0.5, &file("hlg-on-hlg.png"));
+    let (outside, inside) = (rgba(&file("hlg-on-hlg.png"), Some("10x10+5+55")), rgba(&file("hlg-on-hlg.png"), Some("10x10+75+55")));
+    let channel = |pixels: &[u8], c: usize| pixels.chunks(4).map(|p| f64::from(p[c])).sum::<f64>() / (pixels.len() / 4) as f64;
+    for c in 0..3 {
+        assert!((channel(&outside, c) - channel(&inside, c)).abs() < 8.0, "channel {c}: outside {} vs on top {}", channel(&outside, c), channel(&inside, c));
+    }
+}
+
+#[test]
+fn slow_motion_keeps_sharp_sounds_in_sync() {
+    // A beep every 0.8 s; after half speed each beep's sound must be centred where the slowed time puts it.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=64x48:r=60:d=6",
+        "-f", "lavfi", "-i", "aevalsrc='0.6*sin(2*PI*1000*t)*lt(mod(t,0.8),0.1)':s=48000:d=6",
+        "-map", "0", "-map", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", &file("beeps60.mkv"),
+    ]);
+    ok(&["video", "speed", &file("beeps60.mkv"), &file("beeps-slow.mkv"), "--factor", "0.5"]);
+    let samples = std::process::Command::new(joedit::core::shared::FFMPEG.as_str())
+        .args(["-loglevel", "error", "-i", &file("beeps-slow.mkv"), "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
+        .output()
+        .unwrap()
+        .stdout;
+    let energy: Vec<f64> = samples.chunks_exact(4).map(|b| f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])).powi(2)).collect();
+    let offsets: Vec<f64> = (1..6)
+        .map(|k| {
+            let expected = (f64::from(k) * 0.8 + 0.05) / 0.5;
+            let (from, to) = (((expected - 0.5) * 48000.0) as usize, ((expected + 0.5) * 48000.0) as usize);
+            let part = &energy[from..to.min(energy.len())];
+            let centre = part.iter().enumerate().map(|(i, e)| (from + i) as f64 / 48000.0 * e).sum::<f64>() / part.iter().sum::<f64>();
+            centre - expected
+        })
+        .collect();
+    let mean = offsets.iter().sum::<f64>() / offsets.len() as f64;
+    assert!(mean.abs() < 0.008, "the slowed sound is {:.1} ms off: {offsets:?}", mean * 1000.0);
 }
 
 #[test]

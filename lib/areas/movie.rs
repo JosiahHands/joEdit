@@ -466,7 +466,7 @@ const BLENDS: &[(&str, BlendMode)] = &[
     ("luminosity", BlendMode::Luminosity),
 ];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 6; // bump to throw away old cached scenes after changing how scenes render
+const CACHE_VERSION: u32 = 7; // bump to throw away old cached scenes after changing how scenes render
 
 // A blend mode by name (TypeScript's BLENDS[name]).
 fn blend(name: &str) -> Option<BlendMode> {
@@ -962,8 +962,10 @@ impl Checker<'_> {
         if scene.get("reframe").is_some() && scene["reframe"].as_str() != Some("follow") {
             self.error(format!("{place}: reframe is \"follow\" (crop to the movie's shape, following the subject)."));
         }
-        if truthy(scene.get("reframe")) && !is_model_installed("cutout") {
-            self.error(format!("{place}: reframe \"follow\" finds the subject with the cutout model. Run: {CLI} install cutout"));
+        if truthy(scene.get("reframe"))
+            && let Err(error) = video::require_follow()
+        {
+            self.error(format!("{place}: reframe \"follow\": {error}"));
         }
         let motions = image_motions();
         if truthy(scene.get("motion")) && !motions.iter().any(|m| Some(m.as_str()) == scene["motion"].as_str()) {
@@ -1205,12 +1207,30 @@ struct Ctx {
     temp: String,
     music: Option<String>, // the movie's music file, for canvas scenes that react to it
     look: Option<(String, f64)>, // the film's look and its strength (footage scenes take it)
+    effects: Option<Effects>,    // the film's effects but letterbox (footage scenes take them; grain sized for this render)
 }
 
 // Footage (video and picture scenes) takes the film's look; titles, canvas, html and color scenes keep their exact
 // (brand) colors, and so does text drawn over footage.
 fn film_look<'a>(scene: &Scene, ctx: &'a Ctx) -> Option<&'a (String, f64)> {
     ctx.look.as_ref().filter(|_| scene.video.is_some() || scene.image.is_some())
+}
+
+// The same for the film's effects (vignette, grain, glow, chromatic, sharpen): footage only, under the text, so a
+// brand-colored title, chart or page keeps its exact colors. A letterbox frames the whole film (film_frame).
+fn film_effects<'a>(scene: &Scene, ctx: &'a Ctx) -> Option<&'a Effects> {
+    ctx.effects.as_ref().filter(|_| scene.video.is_some() || scene.image.is_some())
+}
+
+// The film's effects split in two: the ones footage takes (all but letterbox), and the letterbox that frames the
+// whole film. None for a part with nothing in it. unit: this render's size / the full size (grain stays as fine).
+fn split_effects(effects: Option<&Effects>, unit: f64) -> (Option<Effects>, Option<Effects>) {
+    let given = |value: Option<f64>| value.is_some_and(|v| v != 0.0 && !v.is_nan());
+    let Some(effects) = effects else { return (None, None) };
+    let footage = Effects { letterbox: None, grain: effects.grain.map(|grain| grain * unit), ..effects.clone() };
+    let any = [footage.grain, footage.vignette, footage.glow, footage.chromatic, footage.sharpen].into_iter().any(given);
+    let frame = Effects { letterbox: effects.letterbox, ..Effects::default() };
+    (any.then_some(footage), given(frame.letterbox).then_some(frame))
 }
 
 impl Ctx {
@@ -1234,19 +1254,9 @@ fn encoder(ctx: &Ctx, last: bool) -> Vec<String> {
     strings!["-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"]
 }
 
-// Sound at another speed (atempo takes 0.5 and up per step, so slow motion chains a few). "" for normal speed.
+// Sound at another speed (video's tempo_filter: atempo, kept in sync), ending in ","; "" for normal speed.
 fn tempo_filter(speed: f64) -> String {
-    if speed == 1.0 {
-        return String::new();
-    }
-    let mut steps = Vec::new();
-    let mut rest = speed;
-    while rest < 0.5 {
-        steps.push("atempo=0.5".to_string());
-        rest /= 0.5;
-    }
-    steps.push(format!("atempo={}", num(round_to(rest, 4))));
-    format!("{},", steps.join(","))
+    if speed == 1.0 { String::new() } else { format!("{},", video::tempo_filter(speed)) }
 }
 
 // Scale and crop (cover) or fit with a blurred background (contain) to the movie size.
@@ -1314,11 +1324,11 @@ fn used_files(file: &Path, found: &mut Vec<String>) {
     }
 }
 
-// A canvas module that reacts to sound (it reads info.audio) gets the movie's music at the scene's moment.
+// A canvas module that reacts to sound (it reads info.audio or info.level) gets the movie's music at the scene's moment.
 fn listens(script: &str) -> bool {
     let mut files = vec![script.to_string()];
     used_files(Path::new(script), &mut files);
-    files.iter().filter(|f| has_extension(f, &["mjs", "js", "cjs"])).any(|f| fs::read_to_string(f).is_ok_and(|text| text.contains("audio")))
+    files.iter().filter(|f| has_extension(f, &["mjs", "js", "cjs"])).any(|f| fs::read_to_string(f).is_ok_and(|text| text.contains("audio") || text.contains("level")))
 }
 
 // A fingerprint of everything that changes how a scene looks, so unchanged scenes can be reused.
@@ -1343,7 +1353,7 @@ fn scene_key(scene: &Scene, start: f64, duration: f64, ctx: &Ctx) -> Result<Stri
     let look = Scene { transition: None, ..scene.clone() };
     let recipe = json!({
         "scene": look, "duration": duration, "files": files, "music": music, "width": ctx.width, "height": ctx.height, "fps": ctx.fps,
-        "draft": ctx.draft, "brand": ctx.brand, "filmLook": film_look(scene, ctx), "CACHE_VERSION": CACHE_VERSION,
+        "draft": ctx.draft, "brand": ctx.brand, "filmLook": film_look(scene, ctx), "filmEffects": film_effects(scene, ctx), "CACHE_VERSION": CACHE_VERSION,
     });
     Ok(fingerprint(&json_text(&recipe)))
 }
@@ -1538,7 +1548,8 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     // graph of its own, so ffmpeg runs them at the same time on their own threads.
     let mut label = "v".to_string();
     let graded = film_look(scene, ctx);
-    if scene.text.is_some() || scene.look.is_some() || graded.is_some() {
+    let effects = film_effects(scene, ctx);
+    if scene.text.is_some() || scene.look.is_some() || graded.is_some() || effects.is_some() {
         let last = graphs.pop().unwrap_or_default();
         graphs.push(format!("{}[base]", last.strip_suffix("[v]").context("A scene graph must end in [v].")?));
         label = "base".into();
@@ -1547,6 +1558,11 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     if let Some((look, strength)) = graded {
         graphs.push(unique_labels(&video::grade_graph(look, *strength, &label, "film")?, &label, "film", "film"));
         label = "film".into();
+    }
+    // The film's effects (vignette, grain ...), also under the text.
+    if let Some(effects) = effects {
+        graphs.push(unique_labels(&video::effects_graph(effects, &label, "filmfx")?, &label, "filmfx", "filmfx"));
+        label = "filmfx".into();
     }
     for (k, overlay) in scene.text.iter().flatten().enumerate() {
         let file = ctx.temp_file(&format!("text-{n}-{k}.mov"));
@@ -1585,7 +1601,7 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     let partial = ctx.temp_file(&format!("partial-{n}.mkv"));
     let layers = scene.layers.clone().unwrap_or_default();
     if layers.is_empty() && scene.fx.is_none() {
-        let plain = scene.text.is_none() && scene.look.is_none() && graded.is_none();
+        let plain = scene.text.is_none() && scene.look.is_none() && graded.is_none() && effects.is_none();
         match made.filter(|made| plain && ready_as_made(made, ctx)) {
             // A generator's picture is already final: add the silence, copying the picture as it is.
             Some(made) => {
@@ -2349,9 +2365,63 @@ fn caption_layout(options: &CaptionsSpec) -> CaptionLayout {
     }
 }
 
-// The burned-in captions as a see-through overlay video (cached by its words and look).
-fn caption_overlay(movie: &Movie, words: &[CaptionWord], length: f64, ctx: &Ctx) -> Result<String> {
-    let options = caption_settings(movie);
+// When a scene's lower third (text without "style": "title", at the bottom) is on screen, in film seconds.
+fn lower_third_times(movie: &Movie, lengths: &[f64]) -> Vec<[f64; 2]> {
+    let starts = scene_starts(movie, lengths);
+    let mut times = Vec::new();
+    for (n, scene) in movie.scenes.iter().enumerate() {
+        for overlay in scene.text.iter().flatten() {
+            let position = overlay.layout.as_ref().and_then(|l| l.position.as_deref()).unwrap_or("bottom");
+            if overlay.style.as_deref() != Some("title") && position == "bottom" {
+                let at = starts[n] + overlay.at.unwrap_or(0.0);
+                times.push([at, at + overlay.duration.unwrap_or(DEFAULT_DURATION)]);
+            }
+        }
+    }
+    times
+}
+
+// The burned-in captions as see-through overlay videos. Captions at the bottom move to the top of the frame while a
+// lower third is on screen (as TV subtitles do), so they never cover a name or its subtitle: those words get an
+// overlay of their own.
+fn caption_overlays(movie: &Movie, words: &[CaptionWord], length: f64, lengths: &[f64], ctx: &Ctx) -> Result<Vec<String>> {
+    let position = caption_settings(movie).position.unwrap_or_else(|| "bottom".to_string());
+    let busy = if position == "bottom" { lower_third_times(movie, lengths) } else { Vec::new() };
+    // Whole sentences move (a sentence ends at . ! ? or a pause), so a caption is never split between the two places.
+    let mut runs: Vec<Vec<CaptionWord>> = Vec::new();
+    for (n, word) in words.iter().enumerate() {
+        let starts_run = n == 0 || words[n - 1].word.trim_end().ends_with(['.', '!', '?', '…']) || word.start - words[n - 1].end > 0.4;
+        if starts_run {
+            runs.push(Vec::new());
+        }
+        runs.last_mut().expect("a run").push(word.clone());
+    }
+    let shown_during = |run: &[CaptionWord]| run.iter().any(|w| busy.iter().any(|[a, b]| w.end > a - 0.3 && w.start < b + 0.3));
+    let (mut moved, mut kept) = (Vec::new(), Vec::new());
+    for (n, run) in runs.iter().enumerate() {
+        let mut run = run.clone();
+        let goes_up = shown_during(&run);
+        // A caption stays up 0.4 s after its last word: end it in time for the next sentence when that one shows in
+        // the other place, so the two never show at once.
+        if let Some(next) = runs.get(n + 1).filter(|next| shown_during(next) != goes_up)
+            && let Some(last) = run.last_mut()
+        {
+            last.end = last.end.min(next[0].start - 0.4).max(last.start);
+        }
+        if goes_up { moved.extend(run) } else { kept.extend(run) }
+    }
+    let mut files = Vec::new();
+    for (words, position) in [(kept, position.as_str()), (moved, "top")] {
+        if !words.is_empty() {
+            files.push(caption_overlay(movie, &words, position, length, ctx)?);
+        }
+    }
+    Ok(files)
+}
+
+// One see-through overlay video of captions at `position` (cached by its words and look).
+fn caption_overlay(movie: &Movie, words: &[CaptionWord], position: &str, length: f64, ctx: &Ctx) -> Result<String> {
+    let options = CaptionsSpec { position: Some(position.to_string()), ..caption_settings(movie) };
     let layout = caption_layout(&options);
     let recipe = json!({
         "words": words, "style": options.style, "position": options.position, "speakers": options.speakers, "layout": layout,
@@ -2375,25 +2445,24 @@ fn caption_overlay(movie: &Movie, words: &[CaptionWord], length: f64, ctx: &Ctx)
     let partial = ctx.temp_file("captions.mov");
     graphics::captions_overlay_with(words, &partial, &overlay, &layout)?;
     move_file(&partial, &file)?;
-    prune_cache(&ctx.cache, r"^captions-\w+\.mov$", 3, &[])?;
+    prune_cache(&ctx.cache, r"^captions-\w+\.mov$", 4, &[])?;
     Ok(file)
 }
 
 // The finished picture (no sound), in one encode at final quality: the joined scenes (read straight from the join
-// graph), the film-wide effects (ffmpeg), captions, then GPU fx and film layers.
-fn finish_picture(movie: &Movie, joined: &Joined, output: &str, length: f64, words: &[CaptionWord], ctx: &Ctx) -> Result<()> {
+// graph), the film's letterbox (the other effects went on the footage scenes), captions, then GPU fx and film layers.
+fn finish_picture(movie: &Movie, joined: &Joined, output: &str, length: f64, lengths: &[f64], words: &[CaptionWord], ctx: &Ctx) -> Result<()> {
     let mut inputs = joined.inputs.clone();
     let mut graphs = joined.picture.clone();
     let mut label = "joined".to_string();
-    if let Some(effects) = &movie.effects {
-        let effects = Effects { grain: effects.grain.map(|grain| grain * ctx.unit), ..effects.clone() }; // drafts: as fine as the film
-        graphs.push(video::effects_graph(&effects, &label, "fx")?);
+    if let (_, Some(frame)) = split_effects(movie.effects.as_ref(), ctx.unit) {
+        graphs.push(video::effects_graph(&frame, &label, "fx")?);
         label = "fx".into();
     }
-    if !words.is_empty() {
-        inputs.push(caption_overlay(movie, words, length, ctx)?);
-        graphs.push(format!("[{label}][{}:v]overlay=0:0:eof_action=pass[cap]", inputs.len() - 1));
-        label = "cap".into();
+    for (k, overlay) in caption_overlays(movie, words, length, lengths, ctx)?.into_iter().enumerate() {
+        inputs.push(overlay);
+        graphs.push(format!("[{label}][{}:v]overlay=0:0:eof_action=pass[cap{k}]", inputs.len() - 1));
+        label = format!("cap{k}");
     }
     let layers = movie.layers.clone().unwrap_or_default();
     if movie.fx.is_some() || !layers.is_empty() {
@@ -2691,7 +2760,8 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         let brand = load_brand(movie.brand.as_ref().map(|b| path_from(&base, b)).as_deref())?;
         let unit = f64::from(width) / f64::from(full_width);
         let look = movie.look.clone().map(|look| (look, movie.look_strength.unwrap_or(1.0)));
-        let mut ctx = Ctx { base: base.clone(), width, height, fps, draft, unit, brand, cache: cache.clone(), temp: path_string(temp), music: None, look };
+        let effects = split_effects(movie.effects.as_ref(), unit).0;
+        let mut ctx = Ctx { base: base.clone(), width, height, fps, draft, unit, brand, cache: cache.clone(), temp: path_string(temp), music: None, look, effects };
         // Music first when beatSync cuts to its beats or a canvas scene reacts to it; else it is made (and the
         // voice-over spoken) on a helper thread while the scenes render.
         let listening = movie.scenes.iter().any(|scene| scene.canvas.as_ref().is_some_and(|script| listens(&path_from(&base, script))));
@@ -2784,7 +2854,7 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
                         ));
                     }
                     let partial = ctx.temp_file("picture.mp4");
-                    finish_picture(&movie, joined, &partial, length, &tidy_words(words, length), &ctx)?;
+                    finish_picture(&movie, joined, &partial, length, &lengths, &tidy_words(words, length), &ctx)?;
                     move_file(&partial, &picture_file)?; // only finished pictures go into the cache
                 }
                 // The picture's part of the check (every frame read) is saved with the cached picture.
@@ -2817,12 +2887,15 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             };
             let end = track.at.unwrap_or(0.0) + to - track.from.unwrap_or(0.0);
             if end > length + 0.1 {
-                let name = if spoken.as_ref().is_some_and(|s| s.file == track.file) { "the voice-over".to_string() } else { track.file.clone() };
-                warnings.push(format!(
-                    "{name} ends at {}s but the film is {}s, so it is cut off. Make the scenes longer (or start it earlier).",
-                    num(round(end)),
-                    num(round(length))
-                ));
+                let voice = spoken.as_ref().is_some_and(|s| s.file == track.file);
+                let name = if voice { "the voice-over".to_string() } else { track.file.clone() };
+                // A music bed (ducked, or much longer than the film) is meant to end with the film: it needs a fade.
+                let advice = if !voice && (track.duck == Some(true) || end > length + 3.0) {
+                    format!("If it is music, give it \"fadeOut\": 2 (it then fades out as the film ends) or \"to\": {} (where to stop in the file); if it must be heard to the end, make the scenes longer.", num(round(track.from.unwrap_or(0.0) + length - track.at.unwrap_or(0.0))))
+                } else {
+                    "Make the scenes longer (or start it earlier).".to_string()
+                };
+                warnings.push(format!("{name} ends at {}s but the film is {}s, so it is cut off. {advice}", num(round(end)), num(round(length))));
             }
         }
 
@@ -2873,7 +2946,16 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             })
             .collect();
         if let Some(sheet) = sheet {
-            look::sheet(output, sheet, 12, 320)?;
+            sheet_of(output, sheet)?;
+        }
+        // Grain (and fine noise in general) is very costly to encode: say so when the file came out huge.
+        let bitrate = fs::metadata(output)?.len() as f64 * 8.0 / length.max(0.1) / 1e6;
+        if bitrate > 25.0 {
+            warnings.push(format!(
+                "The film is {} Mbit/s ({} MB), big for sharing (most sites re-encode at 8 to 16). Film grain costs the most: lower \"effects\": {{\"grain\"}} (0.05 to 0.1 looks like film), or compress it with: {CLI} video convert <film> <smaller.mp4>.",
+                num(round_to(bitrate, 1)),
+                num(round(fs::metadata(output)?.len() as f64 / 1e6))
+            ));
         }
         let mut quality = json!({ "passed": problems.is_empty(), "problems": problems });
         if !expected.is_empty() {
@@ -2897,6 +2979,25 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             result["sheet"] = json!(sheet);
         }
         answer(result)
+    })
+}
+
+// A contact sheet of the film, titled with its real name: the film is written under a temporary name
+// (".joedit-k3x9q2-ad.mp4") until the command finishes, so the sheet reads a link (or copy) named "ad.mp4".
+fn sheet_of(output: &str, sheet: &str) -> Result<()> {
+    let name = Path::new(output).file_name().map(path_string).unwrap_or_default();
+    let real = regex::Regex::new(r"^\.joedit-[a-z0-9]+-").expect("pattern").replace(&name, "").into_owned();
+    if real == name {
+        look::sheet(output, sheet, 12, 320)?;
+        return Ok(());
+    }
+    with_temp_dir(|folder| {
+        let named = file_in(folder, &real);
+        if fs::hard_link(output, &named).is_err() {
+            fs::copy(output, &named)?;
+        }
+        look::sheet(&named, sheet, 12, 320)?;
+        Ok(())
     })
 }
 
@@ -3016,7 +3117,7 @@ fn template_list() -> [(&'static str, &'static str, Value); 6] {
         ),
         (
             "ad",
-            "Wide product ad (16:9): product photos with camera moves, headline, price counter page, end card, music",
+            "Wide product ad (16:9): product photos with camera moves, a headline, a name tag, an end card, music",
             json!({
                 "notes": "Replace product1.jpg, product2.jpg and music.mp3. Put your colors and fonts in brand.json and add \"brand\": \"brand.json\".",
                 "size": "1920x1080",
@@ -3077,13 +3178,13 @@ fn template_list() -> [(&'static str, &'static str, Value); 6] {
                 "size": "1920x1080",
                 "look": "noir",
                 "lookStrength": 0.4,
-                "effects": { "grain": 0.2, "vignette": 0.5 },
+                "effects": { "grain": 0.06, "vignette": 0.5 },
                 "scenes": [
                     { "image": "background1.jpg", "motion": "zoom-in", "duration": 15 },
                     { "image": "background2.jpg", "motion": "zoom-out", "duration": 15, "transition": { "type": "fade", "duration": 1.5 } },
                 ],
                 "audio": [{ "file": "song.mp3", "fadeOut": 2 }],
-                "captions": { "style": "karaoke", "position": "center" },
+                "captions": { "style": "karaoke", "position": "center", "size": 110, "maxChars": 22 },
             }),
         ),
         (

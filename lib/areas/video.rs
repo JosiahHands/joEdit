@@ -5,7 +5,7 @@
 //! CLI:     joedit video <command> <input> <output> [--flags]
 //! Library: joedit::areas::video::trim(...)
 
-use crate::areas::{graphics, listen, look, picture};
+use crate::areas::{graphics, listen, look};
 use crate::core::shared::*;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -79,19 +79,41 @@ pub fn info(input: &str) -> Result<VideoInfo> {
 // picture copy it when the container allows.
 
 // The filters at the start of every picture chain: HDR footage (iPhone HLG, PQ) becomes normal BT.709 colours
-// with shared's HDR_TO_SDR (the same tone-map as every other joEdit output), so it is not washed out and grey.
-// Empty for normal video. Ends with "," when not empty.
+// with shared's HDR_TO_SDR (the same tone-map as every other joEdit output), so it is not washed out and grey,
+// and phone footage whose frame rate changes (vfr) gets a steady one (its stated rate), which every editor and
+// player handles. Empty for normal video. Ends with "," when not empty.
 fn first_filters(source: &VideoInfo) -> String {
-    if source.hdr { format!("{HDR_TO_SDR},") } else { String::new() }
+    let hdr = if source.hdr { format!("{HDR_TO_SDR},") } else { String::new() };
+    let steady = if source.vfr { format!("fps={},", edit_rate(source)) } else { String::new() };
+    format!("{hdr}{steady}")
+}
+
+// The usual frame rates of cameras, phones and screens.
+const STANDARD_RATES: &[&str] = &["24000/1001", "24", "25", "30000/1001", "30", "48", "50", "60000/1001", "60", "120"];
+
+// The standard frame rate nearest to `fps`.
+fn standard_rate(fps: f64) -> String {
+    let rate = STANDARD_RATES.iter().min_by(|a, b| (fraction(a) - fps).abs().total_cmp(&(fraction(b) - fps).abs()));
+    rate.map_or_else(|| "30".to_string(), |r| r.to_string())
+}
+
+// The steady rate an edit of phone footage whose rate changes gets: the rate the phone states (30 or 60, so fast
+// moments stay smooth), or the standard rate nearest its average when the stated one is not a usual rate.
+fn edit_rate(source: &VideoInfo) -> String {
+    if STANDARD_RATES.iter().any(|r| (fraction(r) - source.fps).abs() < 0.01) { source.rate.clone() } else { standard_rate(source.avg_fps) }
 }
 
 // The filters at the end of every picture chain, for this output: an even size and 8-bit 4:2:0 for videos
-// (players refuse odd sizes, 10-bit and 4:4:4 H.264), a colour palette for a GIF, nothing for a picture.
+// (players refuse odd sizes, 10-bit and 4:4:4 H.264), a colour palette for a GIF, nothing for a picture. A .webm
+// gets its BT.709 tags on the frames (VP9 keeps only the colour space from the output flags; WebM then said
+// "unknown" for the transfer and primaries).
 fn last_filters(output: &str) -> &'static str {
     if has_extension(output, &["gif"]) {
         "split[pa][pb];[pa]palettegen[pal];[pb][pal]paletteuse"
     } else if has_extension(output, PICTURE_TYPES) {
         "null"
+    } else if has_extension(output, &["webm"]) {
+        "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
     } else {
         "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
     }
@@ -104,13 +126,14 @@ fn picture_chain(source: &VideoInfo, filters: &str, output: &str) -> String {
 }
 
 // Encoder settings for a video output: shared's video_encoder (H.264 FINAL_PRESET at FINAL_CRF with yuv420p and
-// +faststart; fast multi-threaded VP9 for .webm). A GIF has its palette in the picture chain and no sound.
+// +faststart; fast multi-threaded VP9 for .webm). A GIF has its palette in the picture chain and no sound, and a
+// still picture is one frame with no sound (-an also drops a sound track a command mapped).
 fn encoder_args(output: &str) -> Vec<String> {
     if has_extension(output, &["gif"]) {
         return strings!["-an", "-loop", "0"];
     }
     if has_extension(output, PICTURE_TYPES) {
-        return strings!["-frames:v", "1", "-update", "1"];
+        return strings!["-frames:v", "1", "-update", "1", "-an"];
     }
     video_encoder(output, false, false)
 }
@@ -131,7 +154,7 @@ fn sound_args(source: &VideoInfo, output: &str, filtered: bool) -> Vec<String> {
 
 // True when the picture can be copied as it is into this output (nothing changes in it).
 fn picture_fits(source: &VideoInfo, output: &str) -> bool {
-    if source.hdr || source.pix_fmt.contains("10") || source.pix_fmt.starts_with("yuv444") || source.pix_fmt.starts_with("yuv422") {
+    if source.hdr || source.vfr || source.pix_fmt.contains("10") || source.pix_fmt.starts_with("yuv444") || source.pix_fmt.starts_with("yuv422") {
         return false; // re-encoded so every player can play it
     }
     let codec = source.codec.as_str();
@@ -245,14 +268,33 @@ pub fn speed(input: &str, output: &str, factor: f64) -> Result<()> {
     let rate = if source.fps > 0.0 { source.rate.clone() } else { "30".to_string() };
     let filters = format!("setpts=PTS/{factor},fps={rate}");
     let mut args = strings!["-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-vf", picture_chain(&source, &filters, output)];
-    // Only change the sound's speed when there is sound (a silent video has none).
+    // Only change the sound's speed when there is sound (a silent video has none); it ends with the picture.
     if source.has_audio {
-        args.extend(strings!["-filter:a", format!("atempo={factor}")]);
+        args.extend(strings!["-filter:a", format!("{},atrim=end={}", tempo_filter(factor), round_to(source.duration / factor, 4))]);
     }
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, true));
     args.push(output.to_string());
     ffmpeg(&args)
+}
+
+/// The sound filter for playing at `speed` (1 = normal; "" then): atempo, which takes 0.5 and up per step, so slower
+/// chains a few. atempo's overlapping windows put sharp sounds (a clap, a consonant) a little early, about 9 ms of
+/// the original's time per step (18 ms at half speed): the sound is delayed by that much, so lip sync holds in slow motion.
+pub fn tempo_filter(speed: f64) -> String {
+    if speed == 1.0 {
+        return String::new();
+    }
+    let mut steps = Vec::new();
+    let mut rest = speed;
+    while rest < 0.5 {
+        steps.push("atempo=0.5".to_string());
+        rest /= 0.5;
+    }
+    steps.push(format!("atempo={}", round_to(rest, 4)));
+    // Measured with flash-and-beep clips: 9.2 ms / speed for one step (0.5 to 4x), 30% more for each further step.
+    let early = 9.2 / speed * (1.0 + 0.3 * (steps.len() - 1) as f64);
+    format!("{},adelay=delays={}:all=1", steps.join(","), round_to(early, 1))
 }
 
 /// Remove the sound.
@@ -504,7 +546,10 @@ pub fn overlay(input: &str, layer: &str, output: &str, options: &OverlayOptions)
     }
     // A layer the size of the video (a lower third or title from graphics) covers the frame by default;
     // anything else (a logo, a sticker) is 30% of the width. 0 = the layer's own size.
-    let layer_size = probe(layer)?.video().map(|v| (v.width, v.height)).unwrap_or((0, 0));
+    let layer_info = probe(layer)?;
+    let layer_size = layer_info.video().map(|v| (v.width, v.height)).unwrap_or((0, 0));
+    // An HDR video on top becomes normal colours too (like the main video), so both match.
+    let layer_sdr = if !is_picture && layer_info.video().is_some_and(Stream::is_hdr) { format!("{HDR_TO_SDR},") } else { String::new() };
     let full = layer_size == (main.width, main.height);
     let width = options.width.unwrap_or(if full { 1.0 } else { 0.3 });
     if !(0.0..=1.0).contains(&width) {
@@ -514,7 +559,7 @@ pub fn overlay(input: &str, layer: &str, output: &str, options: &OverlayOptions)
     // A picture is repeated for the whole video; a video layer starts at `at`.
     let source = if is_picture { strings!["-loop", "1", "-t", main.duration, "-i", layer] } else { strings!["-itsoffset", at, "-i", layer] };
     let scale = if width == 0.0 { "scale=iw:ih".to_string() } else { format!("scale={}:-2", even(f64::from(main.width) * width)) };
-    let mut look = vec![scale, "format=rgba".to_string()];
+    let mut look = vec![format!("{layer_sdr}{scale}"), "format=rgba".to_string()];
     if opacity < 1.0 {
         look.push(format!("colorchannelmixer=aa={opacity}"));
     }
@@ -728,11 +773,12 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
         bail!("This file has no picture to put captions on.");
     }
     with_temp_dir(|folder| {
-        let words = transcript_words(input, folder, options.transcript.as_deref(), options.model.as_deref())?;
-        if words.is_empty() {
+        let heard = transcript_words(input, folder, options.transcript.as_deref(), options.model.as_deref())?;
+        if heard.words.is_empty() {
             bail!("No speech was found, so there are no captions to add.");
         }
-        check_transcript_fits(&words, details.duration)?;
+        check_transcript_fits(&heard, &details)?;
+        let words = heard.words;
         // A word is on screen for at most 1.5 s, so a long held word (or a pause Whisper stretched a word over)
         // does not keep a caption up for many seconds.
         let words: Vec<listen::Word> = words.into_iter().map(|w| listen::Word { end: w.end.min(w.start + 1.5), ..w }).collect();
@@ -762,9 +808,23 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
     })
 }
 
-// A transcript made for another (or a longer) file gives cuts and captions at the wrong times: refuse it.
-fn check_transcript_fits(words: &[listen::Word], duration: f64) -> Result<()> {
-    let last = words.iter().map(|w| w.start).fold(0.0, f64::max);
+// A transcript made for another (or an uncut, or a trimmed) file gives cuts and captions at the wrong times: refuse
+// it. Transcripts from listen transcribe say how long their file was (`duration`); one written by hand may not, and
+// then only words past the end give it away.
+fn check_transcript_fits(heard: &Heard, details: &VideoInfo) -> Result<()> {
+    let duration = details.duration;
+    let frame = if details.fps > 0.0 { 1.0 / details.fps } else { 0.0 };
+    if let Some(made_for) = heard.duration
+        && duration > 0.0
+        && (made_for - duration).abs() > 0.1 + frame
+    {
+        bail!(
+            "The transcript was made for a file {}s long, but this one is {}s: it belongs to another (or an uncut) version. Make one for this file: {CLI} listen transcribe <this file> words.json (or keep your fixed transcript in step: remove-fillers and remove-silence take --transcript-out)",
+            round(made_for),
+            round(duration)
+        );
+    }
+    let last = heard.words.iter().map(|w| w.start).fold(0.0, f64::max);
     if duration > 0.0 && last > duration + 0.5 {
         bail!(
             "The transcript has words at {}s but this file is only {}s long: it belongs to another (or an uncut) version. Make one for this file: {CLI} listen transcribe <this file> words.json",
@@ -775,8 +835,15 @@ fn check_transcript_fits(words: &[listen::Word], duration: f64) -> Result<()> {
     Ok(())
 }
 
+// A transcript's words, with the length of the file it was made from and its language (when it says).
+struct Heard {
+    words: Vec<listen::Word>,
+    duration: Option<f64>,
+    language: Option<String>,
+}
+
 // The words of a transcript (words.json from listen transcribe), or of a new one made into `folder` (whisper model).
-fn transcript_words(input: &str, folder: &Path, transcript: Option<&str>, model: Option<&str>) -> Result<Vec<listen::Word>> {
+fn transcript_words(input: &str, folder: &Path, transcript: Option<&str>, model: Option<&str>) -> Result<Heard> {
     let transcript = match transcript {
         Some(transcript) => transcript.to_string(),
         None => {
@@ -785,10 +852,43 @@ fn transcript_words(input: &str, folder: &Path, transcript: Option<&str>, model:
             made
         }
     };
-    match read_json(&transcript)?.get("words") {
-        None | Some(Value::Null) => Ok(vec![]),
-        Some(words) => serde_json::from_value(words.clone()).map_err(|error| anyhow!("{transcript}: {error}")),
+    let json = read_json(&transcript)?;
+    let words = match json.get("words") {
+        None | Some(Value::Null) => vec![],
+        Some(words) => serde_json::from_value(words.clone()).map_err(|error| anyhow!("{transcript}: {error}"))?,
+    };
+    Ok(Heard { words, duration: json.get("duration").and_then(Value::as_f64), language: json.get("language").and_then(Value::as_str).map(String::from) })
+}
+
+/// The words of a transcript moved to where they are after a cut that kept only `ranges` (seconds of the original,
+/// in order, as keep_only snaps them). A word whose middle was cut away is left out (a removed "um").
+pub fn words_after_cut(words: &[listen::Word], ranges: &[[f64; 2]]) -> Vec<listen::Word> {
+    let mut moved = Vec::new();
+    for word in words {
+        let middle = (word.start + word.end) / 2.0;
+        let mut offset = 0.0;
+        for [a, b] in ranges {
+            if middle >= *a && middle < *b {
+                let place = |t: f64| round_to(offset + t.clamp(*a, *b) - a, 3);
+                moved.push(listen::Word { start: place(word.start), end: place(word.end), ..word.clone() });
+                break;
+            }
+            offset += b - a;
+        }
     }
+    moved
+}
+
+// Save a transcript for the cut file: its words moved to their new times, with its new length.
+fn save_cut_transcript(heard: &Heard, ranges: &[[f64; 2]], length: f64, output: &str) -> Result<()> {
+    let words = words_after_cut(&heard.words, ranges);
+    let text = words.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ");
+    let transcript = listen::Transcript { language: heard.language.clone().unwrap_or_default(), text, segments: listen::sentences(&words), words };
+    if let Some(folder) = Path::new(output).parent().filter(|f| !f.as_os_str().is_empty()) {
+        fs::create_dir_all(folder)?;
+    }
+    fs::write(output, json_pretty(&listen::transcript_json(&transcript, length)))?;
+    Ok(())
 }
 
 // ---------- Cutting and framing ----------
@@ -797,9 +897,33 @@ fn transcript_words(input: &str, folder: &Path, transcript: Option<&str>, model:
 /// db: how quiet counts as a pause. pad: seconds of pause kept on each side so words are not clipped.
 /// Answers { cuts, before, after, removed }.
 pub fn remove_silence(input: &str, output: &str, min: f64, db: f64, pad: f64) -> Result<Answer> {
+    remove_silence_with(input, output, min, db, pad, &TranscriptOut::default())
+}
+
+/// A transcript to keep in step with a cut: `transcript` (from listen transcribe, maybe with fixed spellings; made
+/// with whisper `model` when not given) is saved to `output` with its words at their new times.
+#[derive(Debug, Clone, Default)]
+pub struct TranscriptOut {
+    pub transcript: Option<String>,
+    pub output: Option<String>,
+    pub model: Option<String>,
+}
+
+/// `remove_silence`, also saving the transcript for the cut file (see TranscriptOut).
+pub fn remove_silence_with(input: &str, output: &str, min: f64, db: f64, pad: f64, words: &TranscriptOut) -> Result<Answer> {
     let details = info(input)?;
     if !details.has_audio {
         bail!("This video has no sound to find pauses in.");
+    }
+    if words.transcript.is_some() && words.output.is_none() {
+        bail!("--transcript goes with --transcript-out (where to save it for the cut file).");
+    }
+    let heard = match &words.output {
+        Some(_) => Some(with_temp_dir(|folder| transcript_words(input, folder, words.transcript.as_deref(), words.model.as_deref()))?),
+        None => None,
+    };
+    if let Some(heard) = &heard {
+        check_transcript_fits(heard, &details)?;
     }
     let silences = listen::silences(input, db, min)?.silences;
     // Keep everything except the middle of each pause.
@@ -822,7 +946,10 @@ pub fn remove_silence(input: &str, output: &str, min: f64, db: f64, pad: f64) ->
     if keep.is_empty() {
         bail!("The whole file is silent. Try a lower --db (e.g. -50).");
     }
-    let kept = keep_only(input, output, &keep)?;
+    let (kept, ranges) = keep_parts(input, output, &keep)?;
+    if let (Some(heard), Some(path)) = (&heard, &words.output) {
+        save_cut_transcript(heard, &ranges, kept, path)?;
+    }
     answer(json!({
         "cuts": silences.len(),
         "before": round(details.duration),
@@ -836,6 +963,11 @@ pub fn remove_silence(input: &str, output: &str, min: f64, db: f64, pad: f64) ->
 /// the picture keeps whole frames, and the sound is cut at exactly the same moments, to the sample, with a
 /// 5 ms fade at each cut so it never clicks.
 pub fn keep_only(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<f64> {
+    Ok(keep_parts(input, output, keep)?.0)
+}
+
+// `keep_only`, also answering the ranges really kept (moved to the frame grid).
+fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<[f64; 2]>)> {
     let source = info(&require_file(input)?)?;
     let has_picture = source.width > 0;
     let rate = if source.fps > 0.0 { source.rate.clone() } else { "30".to_string() };
@@ -873,7 +1005,7 @@ pub fn keep_only(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<f64> {
         args.push(output.to_string());
         ffmpeg(&args)
     })?;
-    Ok(probe(output)?.duration())
+    Ok((probe(output)?.duration(), ranges))
 }
 
 // Sounds are cut at this rate.
@@ -951,18 +1083,20 @@ fn cut_sound(raw: &str, cut: &str, channels: usize, ranges: &[[f64; 2]], duratio
 /// Filler sounds people say while thinking. Whisper writes some of them down; those get cut.
 pub const FILLERS: &[&str] = &["um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm"];
 
-/// Options for `remove_fillers` (repeats: also cut stutters; default true).
+/// Options for `remove_fillers` (repeats: also cut stutters; default true). transcript_out: save the transcript for
+/// the cut file there (its words at their new times, without the cut ones).
 #[derive(Debug, Clone)]
 pub struct FillerOptions {
     pub transcript: Option<String>,
     pub words: Option<Vec<String>>,
     pub repeats: bool,
     pub model: Option<String>,
+    pub transcript_out: Option<String>,
 }
 
 impl Default for FillerOptions {
     fn default() -> Self {
-        FillerOptions { transcript: None, words: None, repeats: true, model: None }
+        FillerOptions { transcript: None, words: None, repeats: true, model: None, transcript_out: None }
     }
 }
 
@@ -978,8 +1112,9 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
         Some(words) => words.iter().map(|w| w.to_lowercase()).collect(),
         None => FILLERS.iter().map(|w| w.to_string()).collect(),
     };
-    let words = with_temp_dir(|folder| transcript_words(input, folder, options.transcript.as_deref(), options.model.as_deref()))?;
-    check_transcript_fits(&words, details.duration)?;
+    let heard = with_temp_dir(|folder| transcript_words(input, folder, options.transcript.as_deref(), options.model.as_deref()))?;
+    check_transcript_fits(&heard, &details)?;
+    let words = &heard.words;
     // A word without its punctuation, in lowercase ("Um," → "um").
     let not_letters = regex::Regex::new(r"[^\p{L}\p{N}']").expect("pattern");
     let plain = |word: &str| not_letters.replace_all(&word.to_lowercase(), "").into_owned();
@@ -1012,6 +1147,9 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
     }
     if removed.is_empty() {
         ffmpeg(&["-i", input, "-c", "copy", output])?;
+        if let Some(path) = &options.transcript_out {
+            save_cut_transcript(&heard, &[[0.0, f64::INFINITY]], details.duration, path)?;
+        }
         return answer(json!({ "removed": removed, "count": 0, "before": round(details.duration), "after": round(details.duration) }));
     }
     let mut keep: Vec<[f64; 2]> = Vec::new();
@@ -1025,7 +1163,10 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
     if start < details.duration {
         keep.push([start, details.duration]);
     }
-    let kept = keep_only(input, output, &keep)?;
+    let (kept, ranges) = keep_parts(input, output, &keep)?;
+    if let Some(path) = &options.transcript_out {
+        save_cut_transcript(&heard, &ranges, kept, path)?;
+    }
     answer(json!({ "removed": removed, "count": removed.len(), "before": round(details.duration), "after": round(kept) }))
 }
 
@@ -1067,7 +1208,9 @@ pub struct BlurFacesOptions {
 
 /// Blur every face in a video (privacy). Faces are found every `every` seconds (faces model) and followed between
 /// the checks: a face seen in two checks glides from one place to the next (one blur, never two ovals), a face
-/// seen once is covered until the next check. A weak detection seen in only one check is a false alarm and skipped.
+/// seen once is covered until the next check. A weak detection (score under 0.85) counts only when it is seen in
+/// three checks in a row (an arm, a shoulder or a big title letter can look like a face for a moment). Blurs fade
+/// in and out over a few frames instead of popping.
 /// strength: 1 = strong blur, 2 = stronger. pad: how much bigger than the face the blur is (0.3 = 30%).
 /// Answers { checks, mostFaces, framesBlurred }.
 pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Result<Answer> {
@@ -1091,9 +1234,9 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     let mut blurred = 0;
     for frame in frames {
         let mut frame = frame?;
-        let boxes = tracks.boxes_at(frame.time);
-        for face in &boxes {
-            blur_oval(&mut frame.pixels, width as usize, height as usize, face, pad, strength);
+        let boxes = tracks.boxes_at(frame.time, 3.0 / rate);
+        for (face, weight) in &boxes {
+            blur_oval(&mut frame.pixels, width as usize, height as usize, face, pad, strength, *weight);
         }
         if !boxes.is_empty() {
             blurred += 1;
@@ -1103,6 +1246,14 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     writer.finish()?;
     let most = checks.iter().map(|c| c.things.len()).max().unwrap_or(0);
     answer(json!({ "checks": checks.len(), "mostFaces": most, "framesBlurred": blurred }))
+}
+
+/// The blurs blur-faces draws at each of `times` (seconds) for these checks of the faces model: the box (x, y, width,
+/// height in pixels) and how strongly (0..1), following its rules (a weak face must last three checks, a blur fades in
+/// and out over `fade` seconds). For checking a video's faces before blurring, and for tests.
+pub fn face_blurs(checks: &[look::Seen], times: &[f64], fade: f64) -> Vec<Vec<([f64; 4], f64)>> {
+    let tracks = face_tracks(checks);
+    times.iter().map(|time| tracks.boxes_at(*time, fade).into_iter().map(|(face, weight)| ([face.x, face.y, face.w, face.h], weight)).collect()).collect()
 }
 
 // A face box: x, y = top-left corner, in pixels.
@@ -1133,8 +1284,8 @@ impl FaceBox {
     }
 }
 
-// The faces of every check, with which face of the next check each one is (None: it left), and weak one-off
-// detections taken out.
+// The faces of every check, with which face of the next check each one is (None: it left), and weak detections
+// that do not last taken out.
 struct FaceTracks {
     times: Vec<f64>,
     faces: Vec<Vec<FaceBox>>,
@@ -1143,18 +1294,17 @@ struct FaceTracks {
 
 fn face_tracks(checks: &[look::Seen]) -> FaceTracks {
     let all: Vec<Vec<(FaceBox, f64)>> = checks.iter().map(|c| c.things.iter().map(|t| (FaceBox::of(t), t.score)).collect()).collect();
-    let seen_in = |k: usize, face: &FaceBox| all.get(k).is_some_and(|faces| faces.iter().any(|(other, _)| face.matches(other)));
-    // A face also seen in the check before or after is real; a sure one (score 0.85+) is kept even on its own.
+    let seen_in = |k: Option<usize>, face: &FaceBox| k.and_then(|k| all.get(k)).is_some_and(|faces| faces.iter().any(|(other, _)| face.matches(other)));
+    // A sure face (score 0.85+) is kept even on its own; a weak one must be seen in three checks in a row (this one
+    // and two neighbours), or in every check when there are fewer than three.
+    let lasts = |k: usize, face: &FaceBox| {
+        let (before, after) = (seen_in(k.checked_sub(1), face), seen_in(Some(k + 1), face));
+        (before && after) || (after && seen_in(Some(k + 2), face)) || (before && seen_in(k.checked_sub(2), face)) || (all.len() < 3 && (before || after || all.len() == 1))
+    };
     let faces: Vec<Vec<FaceBox>> = all
         .iter()
         .enumerate()
-        .map(|(k, faces)| {
-            faces
-                .iter()
-                .filter(|(face, score)| *score >= 0.85 || all.len() == 1 || seen_in(k + 1, face) || k.checked_sub(1).is_some_and(|p| seen_in(p, face)))
-                .map(|(face, _)| *face)
-                .collect()
-        })
+        .map(|(k, faces)| faces.iter().filter(|(face, score)| *score >= 0.85 || lasts(k, face)).map(|(face, _)| *face).collect())
         .collect();
     let next = (0..faces.len())
         .map(|k| {
@@ -1176,35 +1326,41 @@ fn distance(a: &FaceBox, b: &FaceBox) -> f64 {
 }
 
 impl FaceTracks {
-    // The faces to blur at `time`: between two checks, each face moves from where it was to where it is next.
-    fn boxes_at(&self, time: f64) -> Vec<FaceBox> {
+    // The faces to blur at `time`, each with how strongly (0..1): between two checks, each face moves from where it
+    // was to where it is next. A face that leaves fades out over `fade` seconds before the next check, and one that
+    // comes fades in over `fade` seconds after the check before it.
+    fn boxes_at(&self, time: f64, fade: f64) -> Vec<(FaceBox, f64)> {
         let after = self.times.partition_point(|t| *t <= time);
-        let Some(before) = after.checked_sub(1) else { return self.faces.first().cloned().unwrap_or_default() };
+        let Some(before) = after.checked_sub(1) else { return self.faces.first().into_iter().flatten().map(|f| (*f, 1.0)).collect() };
         if after >= self.times.len() {
-            return self.faces[before].clone();
+            return self.faces[before].iter().map(|f| (*f, 1.0)).collect();
         }
         let span = self.times[after] - self.times[before];
         let t = if span > 0.0 { ((time - self.times[before]) / span).clamp(0.0, 1.0) } else { 0.0 };
-        let mut boxes: Vec<FaceBox> = Vec::new();
+        let fade = fade.min(span / 2.0).max(1e-6);
+        let mut boxes: Vec<(FaceBox, f64)> = Vec::new();
         for (face, next) in self.faces[before].iter().zip(&self.next[before]) {
             boxes.push(match next {
-                Some(n) => face.mix(&self.faces[after][*n], t),
-                None => *face, // it leaves: covered where it was until the next check
+                Some(n) => (face.mix(&self.faces[after][*n], t), 1.0),
+                None => (*face, ((self.times[after] - time) / fade).clamp(0.0, 1.0)), // it leaves: covered where it was, fading out
             });
         }
-        // Faces that appear by the next check: covered where they will be from now on.
+        // Faces that appear by the next check: covered where they will be from now on, fading in.
         for (n, face) in self.faces[after].iter().enumerate() {
             if !self.next[before].contains(&Some(n)) {
-                boxes.push(*face);
+                boxes.push((*face, ((time - self.times[before]) / fade).clamp(0.0, 1.0)));
             }
         }
+        boxes.retain(|(_, weight)| *weight > 0.0);
         boxes
     }
 }
 
 // Blur one face (plus padding) inside an oval with a soft edge. Fast at any size: the area is shrunk 8 times
 // (16 at strength 2), softened and stretched back, which hides a face far better than a light blur would.
-fn blur_oval(pixels: &mut [u8], width: usize, height: usize, face: &FaceBox, pad: f64, strength: f64) {
+// weight: how much of the blur shows (0..1, for fading it in and out).
+#[allow(clippy::too_many_arguments)]
+fn blur_oval(pixels: &mut [u8], width: usize, height: usize, face: &FaceBox, pad: f64, strength: f64, weight: f64) {
     let x = (face.x - face.w * pad).floor().max(0.0);
     let y = (face.y - face.h * pad).floor().max(0.0);
     let w = (width as f64 - x).min((face.w * (1.0 + 2.0 * pad)).ceil());
@@ -1228,7 +1384,7 @@ fn blur_oval(pixels: &mut [u8], width: usize, height: usize, face: &FaceBox, pad
             let dx = (col as f64 + 0.5) / w as f64 - 0.5;
             let dy = (row as f64 + 0.5) / h as f64 - 0.5;
             // 1 inside the oval, fading to 0 over its outer 10%.
-            let inside = ((0.5 - (dx * dx + dy * dy).sqrt()) / 0.05).clamp(0.0, 1.0);
+            let inside = ((0.5 - (dx * dx + dy * dy).sqrt()) / 0.05).clamp(0.0, 1.0) * weight;
             if inside <= 0.0 {
                 continue;
             }
@@ -1259,11 +1415,12 @@ pub fn reframe(input: &str, output: &str, aspect: &str, x: f64, y: f64) -> Resul
     reframe_to(input, output, aspect, x, y, None)
 }
 
-// The scale filter for a reframe's output width (",scale=W:-2"), or nothing.
-fn output_width(width: Option<f64>) -> Result<String> {
+// The scale filter for a reframe's output width (",scale=W:H"), or nothing. The height comes from the shape, not
+// from the crop (whose size was rounded down to even numbers), so 9:16 at 1080 wide is exactly 1080x1920.
+fn output_width(width: Option<f64>, aspect: f64) -> Result<String> {
     match width {
         None => Ok(String::new()),
-        Some(w) if (16.0..=8192.0).contains(&w) => Ok(format!(",scale={}:-2:flags=lanczos", even(w))),
+        Some(w) if (16.0..=8192.0).contains(&w) => Ok(format!(",scale={}:{}:flags=lanczos", even(w), even(f64::from(even(w)) / aspect))),
         Some(_) => bail!("--width is the output width in pixels, 16 to 8192 (e.g. 1080 for a 1080x1920 phone video)."),
     }
 }
@@ -1274,13 +1431,13 @@ pub fn reframe_to(input: &str, output: &str, aspect: &str, x: f64, y: f64, width
     // The largest even-sized box of that shape that fits.
     let w = format!("trunc(min(iw\\,ih*{a})/2)*2");
     let h = format!("trunc(min(ih\\,iw/{a})/2)*2");
-    edit_picture(input, output, &format!("crop={w}:{h}:(iw-{w})*{x}:(ih-{h})*{y}{},setsar=1", output_width(width)?))
+    edit_picture(input, output, &format!("crop={w}:{h}:(iw-{w})*{x}:(ih-{h})*{y}{},setsar=1", output_width(width, a)?))
 }
 
-/// Crop to a new shape while following the main subject (a person, a product) as it moves (objects model, or cutout).
+/// Crop to a new shape while following the main subject (a person, a product) as it moves (objects model).
 /// The subject is found every `every` seconds, its path is smoothed like a camera operator would,
 /// and the crop glides along it. smooth: seconds of smoothing (bigger = calmer camera).
-/// Answers { width, height, samples, cached, path }.
+/// Answers { width, height, samples, found, cached, path }.
 pub fn reframe_follow(input: &str, output: &str, aspect: &str, every: f64, smooth: f64) -> Result<Answer> {
     reframe_follow_to(input, output, aspect, every, smooth, None)
 }
@@ -1291,7 +1448,7 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
         bail!("--every must be more than 0 and --smooth 0 or more.");
     }
     let source = require_picture(input)?;
-    let scale = output_width(width)?;
+    let scale = output_width(width, parse_aspect(aspect)?)?;
     with_temp_dir(|folder| {
         let folder = path_string(folder);
         let options = FollowOptions { from: 0.0, to: source.duration, every: Some(every), smooth: Some(smooth) };
@@ -1306,7 +1463,7 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
         ffmpeg_in(&args, Some(&folder))?;
         let made = probe(&output)?;
         let (made_width, made_height) = made.video().map(|v| (v.width, v.height)).unwrap_or((follow.width, follow.height));
-        answer(json!({ "width": made_width, "height": made_height, "samples": follow.path.len(), "cached": follow.cached, "path": follow.path }))
+        answer(json!({ "width": made_width, "height": made_height, "samples": follow.path.len(), "found": follow.found, "cached": follow.cached, "path": follow.path }))
     })
 }
 
@@ -1319,25 +1476,32 @@ pub struct Centre {
 }
 
 /// Where the subject is at times on a grid of `every` seconds, for from..to of a video (cached in .joedit-cache/follow/).
+/// found: how many of those times the subject was seen (the others keep the nearest centre seen).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SubjectPath {
     pub centres: Vec<Centre>,
+    pub found: usize,
     pub cached: usize,
+}
+
+/// What following a subject needs (the objects model), or an error that says how to install it.
+pub fn require_follow() -> Result<()> {
+    if !is_model_installed("objects") {
+        bail!("Following the subject needs the objects model (small, about 0.1 s a look). Run: {CLI} install objects");
+    }
+    Ok(())
 }
 
 /// Saved per video in .joedit-cache/follow/ next to it: a retimed or re-trimmed shot reuses the samples it already has,
 /// and only the missing times are looked at. The subject is found with the objects model (a person first, else the
-/// biggest thing: about 0.1 s a look), and with the cutout model only where it finds nothing (about 3 s a look).
+/// biggest thing: about 0.1 s a look and little memory). Where nothing is seen, the crop keeps the last place it had.
 pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<SubjectPath> {
-    if !is_model_installed("objects") && !is_model_installed("cutout") {
-        bail!("Following the subject needs the objects model (or the cutout model). Run: {CLI} install objects");
-    }
+    require_follow()?;
     let full = std::path::absolute(require_file(input)?)?;
     let stat = fs::metadata(&full)?;
     let modified = stat.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as f64 / 1e6).unwrap_or(0.0);
-    // The models used are part of the key, so installing the objects model later looks again.
-    let finder = if is_model_installed("objects") { "objects" } else { "cutout" };
-    let id = format!("{}|{}|{modified}|{every}|{finder}", full.display(), stat.len());
+    // How the subject is found is part of the key, so a better finder looks again.
+    let id = format!("{}|{}|{modified}|{every}|objects-2", full.display(), stat.len());
     let key = hex::encode(Sha256::digest(id.as_bytes()))[..16].to_string();
     let cache_file = full.parent().unwrap_or(Path::new(".")).join(".joedit-cache").join("follow").join(format!("{key}.json"));
     // Grid time → [x, y] of the subject (null: none there). No samples yet (or a broken file): start fresh.
@@ -1362,6 +1526,7 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
         let total = missing.len();
         let mut looked = 0;
         let mut previous: Option<[f64; 2]> = None;
+        let mut missed = 0; // looks since the subject was last seen
         for run in &runs {
             // One pass per run: a frame every `every` seconds, starting on the grid, 640 wide (what the objects model sees).
             with_temp_dir(|folder| {
@@ -1375,9 +1540,11 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
                 for (n, name) in frames.iter().enumerate() {
                     looked += 1;
                     job_progress(&format!("finding the subject: {looked} of {total} looks"));
-                    let centre = subject_centre(&file_in(folder, name), previous)?;
+                    let centre = subject_centre(&file_in(folder, name), previous, missed)?;
                     if centre.is_some() {
-                        previous = centre;
+                        (previous, missed) = (centre, 0);
+                    } else {
+                        missed += 1;
                     }
                     // null = no subject here
                     let value = centre.map(|[x, y]| json!([round_to(x, 4), round_to(y, 4)])).unwrap_or(Value::Null);
@@ -1397,66 +1564,65 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
         }
     }
 
-    // Frames with no subject keep the last centre (or the middle, before the subject first shows up).
-    let mut held = [0.5, 0.5];
+    // Frames with no subject keep the last centre (before the subject first shows up: where it first shows up; the
+    // middle when it never does), so the camera holds still instead of searching.
+    let seen: Vec<Option<[f64; 2]>> = times.iter().map(|time| saved.get(&time.to_string()).and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())).collect();
+    let found = seen.iter().flatten().count();
+    let mut held = seen.iter().flatten().next().copied().unwrap_or([0.5, 0.5]);
     let centres = times
         .iter()
-        .map(|&time| {
-            if let Some(Ok(centre)) = saved.get(&time.to_string()).filter(|v| !v.is_null()).map(|v| serde_json::from_value::<[f64; 2]>(v.clone())) {
-                held = centre;
+        .zip(&seen)
+        .map(|(&time, centre)| {
+            if let Some(centre) = centre {
+                held = *centre;
             }
             Centre { time, x: held[0], y: held[1] }
         })
         .collect();
-    Ok(SubjectPath { centres, cached })
+    Ok(SubjectPath { centres, found, cached })
 }
 
-// Where the main subject is in a picture (0..1 across and down), or None. The objects model: the biggest person
-// (aiming a little above the middle of the body, where the face is; when two people are about as big, the one
-// nearest `previous`, so the camera does not jump between them), else the biggest thing. The cutout model when
-// that finds nothing (or is not installed): the middle of the subject's mask.
-fn subject_centre(picture: &str, previous: Option<[f64; 2]>) -> Result<Option<[f64; 2]>> {
-    if is_model_installed("objects") {
-        let (width, height) = image::image_dimensions(picture)?;
-        let (width, height) = (f64::from(width), f64::from(height));
-        let found = look::objects(picture, &look::ObjectsOptions { min: Some(0.4), ..Default::default() })?;
-        let things: Vec<look::Thing> = found.get("things").and_then(|t| serde_json::from_value(t.clone()).ok()).unwrap_or_default();
-        let area = |t: &look::Thing| t.width * t.height;
-        let people: Vec<&look::Thing> = things.iter().filter(|t| t.label == "person").collect();
-        let biggest_person = people.iter().map(|t| area(t)).fold(0.0, f64::max);
-        let centre_of = |t: &look::Thing| [(t.x + t.width / 2.0) / width, (t.y + t.height * if t.label == "person" { 0.35 } else { 0.5 }) / height];
-        let chosen = if biggest_person > 0.0 {
-            let big: Vec<&&look::Thing> = people.iter().filter(|t| area(t) >= 0.6 * biggest_person).collect();
-            match previous {
-                Some([px, py]) => big.into_iter().min_by(|a, b| {
-                    let near = |t: &look::Thing| (centre_of(t)[0] - px).hypot(centre_of(t)[1] - py);
-                    near(a).total_cmp(&near(b))
-                }),
-                None => big.into_iter().max_by(|a, b| area(a).total_cmp(&area(b))),
-            }
-            .map(|t| &**t)
-        } else {
-            // Not a tiny thing in a corner: at least 1% of the frame.
-            things.iter().filter(|t| area(t) >= 0.01 * width * height).max_by(|a, b| (area(a) * a.score).total_cmp(&(area(b) * b.score)))
+// Where the main subject is in a picture (0..1 across and down), or None, with the objects model (one look, about
+// 0.1 s): the biggest person (aiming a little above the middle of the body, where the face is; when two people are
+// about as big, the one nearest `previous`, so the camera does not jump between them), else the biggest thing that
+// is not tiny (at least 1% of the frame; the one nearest `previous` among the big ones). Sure finds (score 0.4+) come
+// first; when there are none, weaker ones (0.25+) near the last place are used (a quarter of the frame away at most,
+// more for each look in between that saw nothing: `missed`), so a ball or a product the model is less sure of is still
+// followed, but a doubtful find across the frame does not pull the camera away. None when nothing is seen: the crop
+// then keeps its place.
+fn subject_centre(picture: &str, previous: Option<[f64; 2]>, missed: usize) -> Result<Option<[f64; 2]>> {
+    let (width, height) = image::image_dimensions(picture)?;
+    let (width, height) = (f64::from(width), f64::from(height));
+    let found = look::objects(picture, &look::ObjectsOptions { min: Some(0.25), ..Default::default() })?;
+    let things: Vec<look::Thing> = found.get("things").and_then(|t| serde_json::from_value(t.clone()).ok()).unwrap_or_default();
+    let area = |t: &look::Thing| t.width * t.height;
+    let centre_of = |t: &look::Thing| [(t.x + t.width / 2.0) / width, (t.y + t.height * if t.label == "person" { 0.35 } else { 0.5 }) / height];
+    let near = |t: &look::Thing, [px, py]: [f64; 2]| (centre_of(t)[0] - px).hypot(centre_of(t)[1] - py);
+    // Of these candidates, the ones about as big as the biggest (by `size`): the one nearest `previous`, else the biggest.
+    let pick = |candidates: Vec<&look::Thing>, size: &dyn Fn(&look::Thing) -> f64| -> Option<[f64; 2]> {
+        let biggest = candidates.iter().map(|t| size(t)).fold(0.0, f64::max);
+        let big = candidates.into_iter().filter(|t| size(t) >= 0.6 * biggest);
+        let chosen = match previous {
+            Some(previous) => big.min_by(|a, b| near(a, previous).total_cmp(&near(b, previous))),
+            None => big.max_by(|a, b| size(a).total_cmp(&size(b))),
         };
-        if let Some(thing) = chosen {
-            return Ok(Some(centre_of(thing)));
+        chosen.map(centre_of)
+    };
+    // Sure finds anywhere; weak ones only near the last place (or when there is none yet).
+    let trusted = |t: &&look::Thing, sure: f64| t.score >= sure && (sure >= 0.4 || previous.is_none_or(|previous| near(t, previous) <= 0.25 * (missed + 1) as f64));
+    for sure in [0.4, 0.25] {
+        let people: Vec<&look::Thing> = things.iter().filter(|t| t.label == "person" && trusted(t, sure)).collect();
+        if !people.is_empty() {
+            return Ok(pick(people, &area));
         }
     }
-    if !is_model_installed("cutout") {
-        return Ok(None);
+    for sure in [0.4, 0.25] {
+        let others: Vec<&look::Thing> = things.iter().filter(|t| trusted(t, sure) && area(t) >= 0.01 * width * height).collect();
+        if !others.is_empty() {
+            return Ok(pick(others, &|t: &look::Thing| area(t) * t.score));
+        }
     }
-    let picture::Mask { mask, width, height } = picture::subject_mask(picture)?; // 255 = subject
-    let (w, h) = (width as usize, height as usize);
-    let (mut total, mut sum_x, mut sum_y) = (0.0, 0.0, 0.0);
-    for (i, value) in mask.iter().enumerate() {
-        let value = f64::from(*value);
-        total += value;
-        sum_x += value * ((i % w) as f64 + 0.5) / w as f64;
-        sum_y += value * ((i / w) as f64 + 0.5) / h as f64;
-    }
-    // None = no subject here (it covers less than 0.2% of the frame)
-    Ok((total > 255.0 * (w * h) as f64 * 0.002).then(|| [sum_x / total, sum_y / total]))
+    Ok(None)
 }
 
 /// Options for `follow_filter`: the range of the input (seconds), how often to look (default 0.5) and smoothing (default 2).
@@ -1474,6 +1640,7 @@ pub struct Follow {
     pub filter: String, // run ffmpeg with `folder` as its working folder (it reads follow.txt there)
     pub width: u32,
     pub height: u32,
+    pub found: usize, // how many looks saw the subject (the path's samples and one look on each side)
     pub cached: usize,
     pub path: Vec<Centre>, // the crop's top-left corner, in pixels
 }
@@ -1487,13 +1654,25 @@ pub fn follow_filter(input: &str, aspect: &str, folder: &str, options: &FollowOp
     let a = parse_aspect(aspect)?;
     let crop_w = (width.min(height * a) / 2.0).floor() * 2.0;
     let crop_h = (height.min(width / a) / 2.0).floor() * 2.0;
-    let SubjectPath { centres, cached } = subject_path(input, options.from, options.to, every)?;
+    let SubjectPath { centres, found, cached } = subject_path(input, options.from, options.to, every)?;
 
-    // Smooth the path with a moving average (like a calm camera operator), then keep the crop inside the frame.
-    let reach = js_round(options.smooth.unwrap_or(2.0) / every / 2.0).max(1.0) as usize;
-    let corners: Vec<Centre> = (0..centres.len())
+    // Smooth the path like a calm camera operator: a one-look mistake (the model picking something else for a
+    // moment) is dropped first (the middle value of 5 looks), then a moving average glides between the rest. Then
+    // the crop is kept inside the frame.
+    let middle = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    let steady: Vec<Centre> = (0..centres.len())
         .map(|k| {
-            let near = &centres[k.saturating_sub(reach)..(k + reach + 1).min(centres.len())];
+            let near = &centres[k.saturating_sub(2)..(k + 3).min(centres.len())];
+            Centre { time: centres[k].time, x: middle(near.iter().map(|n| n.x).collect()), y: middle(near.iter().map(|n| n.y).collect()) }
+        })
+        .collect();
+    let reach = js_round(options.smooth.unwrap_or(2.0) / every / 2.0).max(1.0) as usize;
+    let corners: Vec<Centre> = (0..steady.len())
+        .map(|k| {
+            let near = &steady[k.saturating_sub(reach)..(k + reach + 1).min(steady.len())];
             let cx = near.iter().map(|n| n.x).sum::<f64>() / near.len() as f64;
             let cy = near.iter().map(|n| n.y).sum::<f64>() / near.len() as f64;
             Centre {
@@ -1523,6 +1702,7 @@ pub fn follow_filter(input: &str, aspect: &str, folder: &str, options: &FollowOp
         filter: format!("sendcmd=f=follow.txt,crop@follow={crop_w}:{crop_h}:{}:{}", js_round(start.x), js_round(start.y)),
         width: crop_w as u32,
         height: crop_h as u32,
+        found,
         cached,
         path: corners
             .iter()
@@ -1653,13 +1833,41 @@ fn asset_program(asset: &str, program: &str, purpose: &str) -> Result<String> {
     Ok(path_string(path))
 }
 
+// Run a frame-by-frame AI program that writes `total` frames into `folder`, telling how far it is (and about how long
+// is left) on stderr every 5 seconds, and in the background job's progress. Upscaling a long clip takes minutes.
+fn run_with_progress(program: &str, args: &[String], folder: &Path, total: usize, what: &str) -> Result<()> {
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut told = Instant::now();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if told.elapsed().as_secs_f64() < 5.0 {
+                    continue;
+                }
+                told = Instant::now();
+                let made = fs::read_dir(folder).map(|d| d.count()).unwrap_or(0).min(total);
+                let left = if made > 0 { format!(", about {} s left", js_round(started.elapsed().as_secs_f64() * (total - made) as f64 / made as f64)) } else { String::new() };
+                let text = format!("{what}: {made} of {total} frames{left}");
+                eprintln!("{text}");
+                job_progress(&text);
+            }
+        });
+        let result = run(program, args);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        result.map(|_| ())
+    })
+}
+
 // The steady frame rate a video's frames are taken at (and put back at) for frame-by-frame AI work: its own
-// exact rate, or for phone footage whose rate changes, its average (so the result keeps the clip's length).
+// exact rate, or for phone footage whose rate changes, the standard rate nearest its average (about as many frames
+// to work on as it has, and a rate every player knows; the length stays the clip's).
 fn steady_rate(source: &VideoInfo) -> String {
     if source.fps <= 0.0 {
         "30".to_string()
     } else if source.vfr {
-        source.avg_fps.to_string()
+        standard_rate(source.avg_fps)
     } else {
         source.rate.clone()
     }
@@ -1725,7 +1933,8 @@ pub fn upscale(input: &str, output: &str, options: &UpscaleOptions) -> Result<An
         let frames = frames_to(input, &source, &rate, &small)?;
         fs::create_dir(&big)?;
         let models_folder = ASSETS.join("upscaler").join("models");
-        run(&program, &strings!["-i", path_string(&small), "-o", path_string(&big), "-n", model, "-s", factor, "-f", "png", "-m", path_string(models_folder)])?;
+        let args = strings!["-i", path_string(&small), "-o", path_string(&big), "-n", model, "-s", factor, "-f", "png", "-m", path_string(models_folder)];
+        run_with_progress(&program, &args, &big, frames, "upscaling")?;
         if fs::read_dir(&big)?.count() != frames {
             bail!("The upscaler did not make every frame (is the GPU driver up to date? Vulkan is needed on Windows and Linux).");
         }
@@ -1762,7 +1971,8 @@ pub fn interpolate(input: &str, output: &str, fps: f64, method: &str) -> Result<
         fs::create_dir(folder.join("out"))?;
         // rife-v4.6 can put in any number of frames between two (not just doubling).
         let model = ASSETS.join("interpolator").join("rife-v4.6");
-        run(&program, &strings!["-i", file_in(folder, "in"), "-o", file_in(folder, "out"), "-m", path_string(model), "-n", wanted, "-f", "%08d.png"])?;
+        let args = strings!["-i", file_in(folder, "in"), "-o", file_in(folder, "out"), "-m", path_string(model), "-n", wanted, "-f", "%08d.png"];
+        run_with_progress(&program, &args, &folder.join("out"), wanted as usize, "interpolating")?;
         frames_from(&folder.join("out"), &fps.to_string(), input, &source, output, None)
     })?;
     answer(json!({ "method": "ai", "fps": fps }))
@@ -2005,7 +2215,7 @@ pub fn commands() -> Commands {
             "remove-fillers",
             Command::new(
                 format!(
-                    "remove-fillers <input> <output> [--transcript words.json] [--words {},...] [--repeats true|false] [--model base]  (cuts um, uh and stutters)",
+                    "remove-fillers <input> <output> [--transcript words.json] [--transcript-out cut.json] [--words {},...] [--repeats true|false] [--model base]  (cuts um, uh and stutters; --transcript-out saves the transcript for the cut file)",
                     FILLERS[..3].join(",")
                 ),
                 |a| {
@@ -2015,6 +2225,7 @@ pub fn commands() -> Commands {
                         words: a.flag("words").map(|w| w.split(',').map(|w| w.trim().to_string()).collect()),
                         repeats: a.flag("repeats") != Some("false"),
                         model: a.flag_string("model"),
+                        transcript_out: a.flag_string("transcript-out"),
                     };
                     remove_fillers(&input, &output, &options)
                 },
@@ -2035,10 +2246,15 @@ pub fn commands() -> Commands {
         ),
         (
             "remove-silence",
-            Command::new("remove-silence <input> <output> [--min 0.6] [--db -35] [--pad 0.1]  (automatic jump cuts)", |a| {
-                let (input, output) = in_out(a)?;
-                remove_silence(&input, &output, optional_number_flag(a, "min", 0.6)?, optional_number_flag(a, "db", -35.0)?, optional_number_flag(a, "pad", 0.1)?)
-            }),
+            Command::new(
+                "remove-silence <input> <output> [--min 0.6] [--db -35] [--pad 0.1] [--transcript words.json] [--transcript-out cut.json] [--model base]  (automatic jump cuts; --transcript-out saves the transcript for the cut file)",
+                |a| {
+                    let (input, output) = in_out(a)?;
+                    let words = TranscriptOut { transcript: a.flag_string("transcript"), output: a.flag_string("transcript-out"), model: a.flag_string("model") };
+                    let (min, db, pad) = (optional_number_flag(a, "min", 0.6)?, optional_number_flag(a, "db", -35.0)?, optional_number_flag(a, "pad", 0.1)?);
+                    remove_silence_with(&input, &output, min, db, pad, &words)
+                },
+            ),
         ),
         (
             "reframe",

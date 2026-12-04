@@ -574,3 +574,109 @@ fn title_scenes_and_text_take_layout_options() {
     let result = ok_json(&["movie", "render", &movie, &at(&dir, "layout.mp4")]);
     near(result["duration"].as_f64().unwrap(), 3.0, 0.05);
 }
+
+// ---------- v3.0 final fixes ----------
+
+#[test]
+fn a_canvas_that_reads_only_info_level_hears_the_music() {
+    // The music is loud for a second, then silent; the module draws white while info.level is up.
+    let dir = folder("movie-level", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.8*sin(2*PI*220*t)*lt(t,1)':s=48000:d=2", &at(&dir, "pulse.wav")]);
+    let draw = "export default function draw(ctx, t, info) { ctx.fillStyle = info.level > 0.3 ? \"#ffffff\" : \"#000000\"; ctx.fillRect(0, 0, info.width, info.height); }\n";
+    fs::write(at(&dir, "meter.mjs"), draw).unwrap();
+    let film = json!({ "size": "160x90", "scenes": [{ "canvas": "meter.mjs", "duration": 2 }], "music": { "file": "pulse.wav", "fadeOut": 0 } });
+    let movie = write(&dir, "level.json", &film);
+    let video_file = at(&dir, "level.mp4");
+    ok(&["movie", "render", &movie, &video_file]);
+    let still = at(&dir, "level.png");
+    frame_at(&video_file, 0.5, &still);
+    assert!(rgb(&still, 80, 45)[0] > 200.0, "info.level was 0 while the music played");
+    frame_at(&video_file, 1.6, &still);
+    assert!(rgb(&still, 80, 45)[0] < 60.0, "info.level stayed up in the silence");
+}
+
+#[test]
+fn film_effects_go_on_footage_and_leave_brand_colors_alone() {
+    let dir = folder("movie-effects", &[]);
+    paint(&at(&dir, "gray.png"), 320, 180, |_, _| [150, 150, 150, 255]);
+    let film = json!({
+        "size": "320x180",
+        "effects": { "vignette": 0.8 },
+        "scenes": [{ "color": "#081B27", "duration": 1.5 }, { "image": "gray.png", "motion": "none", "duration": 1.5 }],
+    });
+    let movie = write(&dir, "effects.json", &film);
+    let video_file = at(&dir, "effects.mp4");
+    ok(&["movie", "render", &movie, &video_file]);
+    let still = at(&dir, "effects.png");
+    // The brand-colored card keeps its color into the corners.
+    frame_at(&video_file, 0.5, &still);
+    for (x, y) in [(160, 90), (4, 4), (315, 175)] {
+        let c = rgb(&still, x, y);
+        assert!((c[0] - 8.0).abs() < 4.0 && (c[1] - 27.0).abs() < 4.0 && (c[2] - 39.0).abs() < 4.0, "the card at {x},{y} is {c:?}, not #081B27");
+    }
+    // The picture (footage) gets the vignette: darker corners than middle.
+    frame_at(&video_file, 2.5, &still);
+    let (middle, corner) = (rgb(&still, 160, 90)[0], rgb(&still, 4, 4)[0]);
+    assert!(middle - corner > 30.0, "no vignette on the picture: middle {middle}, corner {corner}");
+}
+
+#[test]
+fn captions_move_to_the_top_while_a_lower_third_is_on_screen() {
+    let dir = folder("movie-caption-place", &[]);
+    let words = json!({ "words": [
+        { "word": "Hello", "start": 0.5, "end": 0.9 }, { "word": "there.", "start": 1.0, "end": 1.6 },
+        { "word": "Later", "start": 3.5, "end": 3.9 }, { "word": "words.", "start": 4.0, "end": 4.6 },
+    ] });
+    fs::write(at(&dir, "words.json"), words.to_string()).unwrap();
+    let film = json!({
+        "size": "320x180",
+        "scenes": [
+            { "color": "black", "duration": 3, "text": [{ "text": "Jane Doe", "subtitle": "Engineer", "at": 0, "duration": 2.5 }] },
+            { "color": "black", "duration": 2.5 },
+        ],
+        "captions": { "transcript": "words.json", "style": "minimal" },
+    });
+    let movie = write(&dir, "place.json", &film);
+    let video_file = at(&dir, "place.mp4");
+    ok(&["movie", "render", &movie, &video_file]);
+    let still = at(&dir, "place.png");
+    let (top, bottom) = (Some("320x50+0+0"), Some("320x40+0+140"));
+    // With the name tag up, the caption is at the top and the bottom stays clear for it.
+    frame_at(&video_file, 1.2, &still);
+    let (top_with_tag, bottom_with_tag) = (mean(&still, top), mean(&still, bottom));
+    // Without it, the caption is at the bottom as usual.
+    frame_at(&video_file, 4.2, &still);
+    let (top_later, bottom_later) = (mean(&still, top), mean(&still, bottom));
+    assert!(top_with_tag > top_later + 0.01, "no caption at the top over the name tag: {top_with_tag} vs {top_later}");
+    assert!(bottom_later > bottom_with_tag + 0.01, "the later caption is not at the bottom: {bottom_later} vs {bottom_with_tag}");
+}
+
+#[test]
+fn a_long_music_track_that_runs_past_the_end_says_to_fade_it() {
+    let dir = folder("movie-long-music", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=12", &at(&dir, "bed.wav")]);
+    let movie = write(&dir, "long.json", &json!({ "size": "160x90", "scenes": [{ "color": "navy", "duration": 2 }], "audio": [{ "file": "bed.wav" }] }));
+    let result = ok_json(&["movie", "render", &movie, &at(&dir, "long.mp4")]);
+    let warnings = result["warnings"].to_string();
+    assert!(warnings.contains("fadeOut") && warnings.contains(r#"\"to\": 2"#), "{warnings}");
+}
+
+#[test]
+fn reframe_follow_in_a_movie_needs_only_the_objects_model() {
+    // A joEdit home with nothing installed: the error names the objects model (as video reframe --follow does).
+    let dir = folder("movie-follow-needs", &["in.mp4"]);
+    let home = fake_home("follow-home");
+    let movie = write(&dir, "follow.json", &json!({ "size": "180x320", "scenes": [{ "video": "in.mp4", "reframe": "follow" }] }));
+    let run = cli_in(&home, Path::new(&dir), &["movie", "validate", &movie], &[]);
+    assert!(run.stdout.contains("install objects") && !run.stdout.contains("cutout"), "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn the_lyric_template_has_big_captions_and_light_grain() {
+    let dir = folder("movie-lyric-template", &[]);
+    let path = at(&dir, "lyric.json");
+    ok(&["movie", "template", "lyric", &path]);
+    let movie: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(movie["captions"]["size"].as_f64().unwrap() >= 100.0, "{}", movie["captions"]);
+    assert!(movie["effects"]["grain"].as_f64().unwrap() <= 0.1, "{}", movie["effects"]);
+}
