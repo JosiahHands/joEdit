@@ -131,9 +131,26 @@ def shape(kind="cube", location=(0, 0, 0), size=1.0, rotation=(0, 0, 0), materia
     return _finish(obj, location, rotation, material)
 
 
+def _plain(name):
+    return "".join(c for c in name.lower() if c.isalnum())
+
+
+def font_path(font):
+    """A font file from a .ttf/.otf path or a joEdit font name ("Bebas Neue", "BebasNeue", "inter")."""
+    if os.path.isfile(font):
+        return font
+    wanted = _plain(os.path.splitext(font)[0] if font.lower().endswith((".ttf", ".otf")) else font)
+    names = sorted(os.listdir(FONTS)) if FONTS and os.path.isdir(FONTS) else []
+    for name in names:
+        if name.lower().endswith((".ttf", ".otf")) and _plain(os.path.splitext(name)[0]) == wanted:
+            return os.path.join(FONTS, name)
+    known = ", ".join(os.path.splitext(n)[0] for n in names if n.lower().endswith((".ttf", ".otf")))
+    raise ValueError(f"Unknown font {font!r}. joEdit's fonts: {known}. Or give the path of a .ttf or .otf file.")
+
+
 def text3d(text, size=1.0, depth=0.15, bevel=0.02, font=None, material=None, location=(0, 0, 0), rotation=(90, 0, 0)):
     """Solid 3D letters, centered on `location`, standing up and facing the camera (-Y) by default.
-    font: a .ttf/.otf path, or a joEdit font name like "BebasNeue" or "Montserrat"."""
+    font: a .ttf/.otf path, or a joEdit font name like "Bebas Neue" or "Montserrat" (an unknown name is an error)."""
     curve = bpy.data.curves.new("text", type="FONT")
     curve.body = text
     curve.size = size
@@ -142,11 +159,8 @@ def text3d(text, size=1.0, depth=0.15, bevel=0.02, font=None, material=None, loc
     curve.bevel_resolution = 4
     curve.align_x = "CENTER"
     curve.align_y = "CENTER"
-    path = font
-    if font and not os.path.exists(font) and FONTS:
-        path = os.path.join(FONTS, f"{font}.ttf")
-    if path and os.path.exists(path):
-        curve.font = bpy.data.fonts.load(path, check_existing=True)
+    if font:
+        curve.font = bpy.data.fonts.load(font_path(font), check_existing=True)
     obj = bpy.data.objects.new("text", curve)
     bpy.context.scene.collection.objects.link(obj)
     return _finish(obj, location, rotation, material)
@@ -345,3 +359,18 @@ def setup(settings):
             scene.eevee.use_raytracing = True  # real reflections and refraction (glass, chrome, wet floors)
     # Soft motion blur makes movement look filmed rather than computed.
     render.use_motion_blur = settings.get("motion_blur", True)
+    color_view(settings.get("view", "AgX"))
+
+
+def color_view(name="Standard"):
+    """How colors are shown. "Standard": exactly as given ("#FFFFFF" is white, brand colors match 2D graphics).
+    "AgX" (the default for scenes): soft, film-like highlights that never clip, but every color a little duller."""
+    settings = bpy.context.scene.view_settings
+    known = {"standard": "Standard", "agx": "AgX", "filmic": "Filmic", "khronos pbr neutral": "Khronos PBR Neutral"}
+    try:
+        settings.view_transform = known.get(name.lower(), name)
+    except TypeError:
+        raise ValueError(f"Unknown color view {name!r}. Views: Standard, AgX, Filmic, Khronos PBR Neutral") from None
+    settings.look = "None"
+    settings.exposure = 0
+    settings.gamma = 1

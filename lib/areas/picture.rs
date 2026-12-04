@@ -24,14 +24,85 @@ pub struct PictureInfo {
 const FORMATS: &[(&str, &str)] = &[("png", "PNG"), ("mjpeg", "JPEG"), ("webp", "WEBP"), ("gif", "GIF"), ("tiff", "TIFF"), ("bmp", "BMP"), ("av1", "AVIF"), ("hevc", "HEIC")];
 
 // Files that count as pictures (compose backgrounds, batch folders).
-const PICTURE_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "avif", "gif", "bmp", "tif", "tiff", "heic"];
+const PICTURE_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "avif", "gif", "bmp", "tif", "tiff", "heic", "heif", "svg"];
 
-/// Width, height and format of a picture.
+// Picture formats joEdit can write (save_picture). Others (.heic, .svg) are read only.
+const WRITABLE: &[&str] = &["png", "jpg", "jpeg", "webp", "avif", "gif", "bmp", "tif", "tiff"];
+
+/// Width, height and format of a picture, the way every picture command sees it: turned upright
+/// (a phone photo stored sideways with an EXIF rotation reports its upright size).
 pub fn info(input: &str) -> Result<PictureInfo> {
+    require_file(input)?;
+    // Most pictures: the size and rotation from the file's header, without reading the pixels.
+    if let Some(found) = header_info(input) {
+        return Ok(found);
+    }
     let probed = probe(input)?;
     let Some(picture) = probed.video() else { bail!("\"{input}\" is not a picture.") };
     let format = FORMATS.iter().find(|(codec, _)| *codec == picture.codec_name).map(|(_, name)| name.to_string()).unwrap_or_else(|| picture.codec_name.to_uppercase());
+    // Pictures only ffmpeg reads (.heic …) and SVG: the size they open at, so it matches what edits see.
+    if (probed.duration() == 0.0 || has_extension(input, &["heic", "heif", "avif", "svg", "svgz"]))
+        && let Ok(opened) = open_picture(input)
+    {
+        return Ok(PictureInfo { width: opened.width(), height: opened.height(), format });
+    }
     Ok(PictureInfo { width: picture.width, height: picture.height, format })
+}
+
+// Size, rotation and format from a picture's header (None when the image library cannot read it).
+fn header_info(input: &str) -> Option<PictureInfo> {
+    use image::{ImageDecoder, ImageFormat, metadata::Orientation};
+    let reader = image::ImageReader::open(input).ok()?.with_guessed_format().ok()?;
+    let format = match reader.format()? {
+        ImageFormat::Png => "PNG",
+        ImageFormat::Jpeg => "JPEG",
+        ImageFormat::WebP => "WEBP",
+        ImageFormat::Gif => "GIF",
+        ImageFormat::Tiff => "TIFF",
+        ImageFormat::Bmp => "BMP",
+        _ => return None,
+    };
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let sideways = matches!(decoder.orientation().ok()?, Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH);
+    let (width, height) = if sideways { (height, width) } else { (width, height) };
+    Some(PictureInfo { width, height, format: format.to_string() })
+}
+
+/// Check a picture size before making it: whole pixels, 1 to 16384 on a side, at most 268 million pixels (1 GB).
+pub fn check_size(width: f64, height: f64) -> Result<(u32, u32)> {
+    for (name, value) in [("width", width), ("height", height)] {
+        if !value.is_finite() || value.round() < 1.0 {
+            bail!("The {name} must be at least 1 pixel, got {}.", json_text(&value));
+        }
+        if value.round() > 16384.0 {
+            bail!("The {name} can be at most 16384 pixels, got {}.", json_text(&value));
+        }
+    }
+    let (width, height) = (width.round() as u32, height.round() as u32);
+    if u64::from(width) * u64::from(height) > 1 << 28 {
+        bail!("{width}x{height} is too big (more than 268 million pixels).");
+    }
+    Ok((width, height))
+}
+
+// A video size must be even (the encoders need it): odd sizes go up by one, and the result says so.
+fn even_video_size(width: f64, height: f64) -> Result<(u32, u32, Option<String>)> {
+    let (width, height) = check_size(width, height)?;
+    let (even_w, even_h) = (width + width % 2, height + height % 2);
+    let note = ((even_w, even_h) != (width, height)).then(|| format!("Video sizes must be even: made {even_w}x{even_h} instead of {width}x{height}."));
+    Ok((even_w, even_h, note))
+}
+
+// Check a frame rate and a length for a video.
+fn check_timing(fps: f64, duration: f64) -> Result<()> {
+    if !fps.is_finite() || !(1.0..=240.0).contains(&fps) {
+        bail!("--fps must be between 1 and 240, got {}.", json_text(&fps));
+    }
+    if !duration.is_finite() || duration <= 0.0 || duration > 3600.0 {
+        bail!("--duration must be more than 0 and at most 3600 seconds, got {}.", json_text(&duration));
+    }
+    Ok(())
 }
 
 // ---------- Helpers: resizing and drawing through Skia ----------
@@ -43,7 +114,7 @@ fn byte(value: f32) -> u8 {
 
 /// Resize to exactly width x height with Lanczos3 (as sharp does). See-through pictures are resized with their
 /// colors multiplied by alpha, so edges don't pick up the color of invisible pixels (dark fringes).
-fn scale_picture(picture: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+pub fn scale_picture(picture: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     let (width, height) = (width.max(1), height.max(1));
     if picture.dimensions() == (width, height) {
         return picture.clone();
@@ -92,28 +163,38 @@ pub fn resize(input: &str, output: &str, width: f64, height: f64) -> Result<()> 
     if width == 0.0 && height == 0.0 {
         bail!("Give --width, --height, or both.");
     }
+    for value in [width, height] {
+        if value != 0.0 && (value.is_nan() || value < 1.0) {
+            bail!("--width and --height are sizes in pixels (1 or more), got {}.", json_text(&value));
+        }
+    }
     let picture = open_picture(input)?;
     let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
     // Both sizes: stretch to exactly that. One size: the other follows the picture's shape.
     let (new_w, new_h) = match (width, height) {
         (w2, h2) if w2 != 0.0 && h2 != 0.0 => (w2, h2),
-        (w2, _) if w2 != 0.0 => (w2, js_round(h * w2 / w)),
-        (_, h2) => (js_round(w * h2 / h), h2),
+        (w2, _) if w2 != 0.0 => (w2, js_round(h * w2 / w).max(1.0)),
+        (_, h2) => (js_round(w * h2 / h).max(1.0), h2),
     };
-    save_picture(&scale_picture(&picture, new_w as u32, new_h as u32), output, 0)
+    let (new_w, new_h) = check_size(new_w, new_h)?;
+    save_picture(&scale_picture(&picture, new_w, new_h), output, 0)
 }
 
-/// Cut out a rectangle starting at (x, y). Parts outside the picture are left out.
+/// Cut out a rectangle starting at (x, y). Parts outside the picture are left out
+/// (x = -50 with width 100 keeps the 50 pixels that overlap the picture).
 pub fn crop(input: &str, output: &str, x: f64, y: f64, width: f64, height: f64) -> Result<()> {
+    if [x, y, width, height].iter().any(|v| !v.is_finite()) || width < 1.0 || height < 1.0 {
+        bail!("The crop needs numbers for --x and --y, and a --width and --height of at least 1 pixel.");
+    }
     let picture = open_picture(input)?;
     let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
-    let left = x.min(w - 1.0).max(0.0);
-    let top = y.min(h - 1.0).max(0.0);
-    let (width, height) = (width.min(w - left), height.min(h - top));
-    if width.is_nan() || height.is_nan() || width < 1.0 || height < 1.0 {
-        bail!("The crop needs a --width and --height of at least 1 pixel.");
+    // The part of the rectangle that is inside the picture.
+    let (left, top) = (x.round().max(0.0), y.round().max(0.0));
+    let (right, bottom) = ((x + width).round().min(w), (y + height).round().min(h));
+    if right - left < 1.0 || bottom - top < 1.0 {
+        bail!("The crop ({x}, {y}, {width}x{height}) is outside the {w}x{h} picture.");
     }
-    let cut = imageops::crop_imm(&picture, left as u32, top as u32, width as u32, height as u32).to_image();
+    let cut = imageops::crop_imm(&picture, left as u32, top as u32, (right - left) as u32, (bottom - top) as u32).to_image();
     save_picture(&cut, output, 0)
 }
 
@@ -223,8 +304,12 @@ pub fn blur(input: &str, output: &str, radius: f64) -> Result<()> {
 /// Any font family, color emoji, outline (stroke), shadow, a box behind it, and wrapping at max_width.
 /// Returns the text block's size (rounded). The size defaults to 32.
 pub fn text(input: &str, output: &str, words: &str, x: f64, y: f64, style: &TextStyle) -> Result<Size> {
+    let size = style.size.unwrap_or(32.0);
+    if !(size > 0.0 && size <= 4000.0) {
+        bail!("--size is the text height in pixels (more than 0, at most 4000), got {}.", json_text(&size));
+    }
     let mut surface = picture_canvas(input)?;
-    let style = TextStyle { size: Some(style.size.unwrap_or(32.0)), ..style.clone() };
+    let style = TextStyle { size: Some(size), ..style.clone() };
     let size = draw_text(surface.canvas(), words, x, y, &style)?;
     save_canvas(&mut surface, output, 0)?;
     Ok(Size { width: js_round(size.width), height: js_round(size.height) })
@@ -263,7 +348,14 @@ pub fn fit(input: &str, output: &str, options: &FitOptions) -> Result<Answer> {
     if !FOCUS.contains(&focus) {
         bail!("--focus must be one of: {}", FOCUS.join(", "));
     }
-    let picture = open_picture(input)?;
+    let (fitted, width, height) = fit_picture(&open_picture(input)?, options)?;
+    save_picture(&fitted, output, 0)?;
+    answer(json!({ "width": width, "height": height, "focus": focus }))
+}
+
+// `fit` on a picture in memory: the fitted picture and the width and height asked for.
+fn fit_picture(picture: &RgbaImage, options: &FitOptions) -> Result<(RgbaImage, f64, f64)> {
+    let focus = options.focus.as_deref().unwrap_or("smart");
     let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
     // 0 (or nothing) counts as not given.
     let given = |value: Option<f64>| value.filter(|v| *v != 0.0 && !v.is_nan());
@@ -279,11 +371,11 @@ pub fn fit(input: &str, output: &str, options: &FitOptions) -> Result<Answer> {
         }
     }
     let (Some(width), Some(height)) = (given(width), given(height)) else { bail!("Give --aspect (e.g. 9:16), or both --width and --height.") };
-    let (target_w, target_h) = ((js_round(width).max(1.0)) as u32, (js_round(height).max(1.0)) as u32);
+    let (target_w, target_h) = check_size(js_round(width).max(1.0), js_round(height).max(1.0))?;
     // "cover": scale so the shape is filled, then cut off what sticks out on the side that focus does not keep.
     let scale = (f64::from(target_w) / w).max(f64::from(target_h) / h);
     let (big_w, big_h) = ((js_round(w * scale) as u32).max(target_w), (js_round(h * scale) as u32).max(target_h));
-    let big = scale_picture(&picture, big_w, big_h);
+    let big = scale_picture(picture, big_w, big_h);
     let (spare_x, spare_y) = (big_w - target_w, big_h - target_h);
     let (left, top) = match focus {
         "smart" => attention_crop(&big, target_w, target_h),
@@ -293,8 +385,7 @@ pub fn fit(input: &str, output: &str, options: &FitOptions) -> Result<Answer> {
         "right" => (spare_x, spare_y / 2),
         _ => (spare_x / 2, spare_y / 2),
     };
-    save_picture(&imageops::crop_imm(&big, left, top, target_w, target_h).to_image(), output, 0)?;
-    answer(json!({ "width": width, "height": height, "focus": focus }))
+    Ok((imageops::crop_imm(&big, left, top, target_w, target_h).to_image(), width, height))
 }
 
 // Where to crop for focus "smart", the idea of libvips' "attention": on a small copy, every pixel scores for
@@ -379,8 +470,16 @@ pub struct Layer {
     pub glow: Option<f64>, // soft glow size in pixels
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glow_color: Option<String>, // default white
+    // Shapes (a layer with a color or a gradient and no image or text): "rect" (default) or "ellipse".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<Vec<String>>, // a shape's fill: colors from top to bottom (or along `angle`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle: Option<f64>, // the gradient's direction in degrees: 90 = top to bottom (default), 0 = left to right
 }
 // Note: TypeScript's Layer also had `color` (a rectangle's fill); it is TextStyle's `color` here (the same JSON field).
+// A shape's outline uses the text style's `stroke` (color) and `strokeWidth`.
 
 /// A design.json: a canvas size, a background and layers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -451,6 +550,15 @@ fn shadow_paint(color: Color, blur: f64, offset_y: f64) -> Paint {
     paint
 }
 
+// Paint that draws only the soft shadow of what it draws (not the thing itself), for shadows and glows
+// under a picture that is drawn once on top (so see-through parts of the picture stay see-through).
+fn shadow_only_paint(color: Color, blur: f64, offset_y: f64) -> Paint {
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true);
+    paint.set_image_filter(image_filters::drop_shadow_only((0.0, offset_y as f32), ((blur / 2.0) as f32, (blur / 2.0) as f32), color, None, None, None));
+    paint
+}
+
 /// Draw one layer. `folder` is where relative image paths start from; brand names (primary, heading ...) work as values.
 pub fn draw_layer(canvas: &Canvas, layer: &Layer, folder: &str, brand: Option<&Brand>) -> Result<()> {
     let blend_name = layer.blend.as_deref().unwrap_or("normal");
@@ -476,7 +584,7 @@ pub fn draw_layer(canvas: &Canvas, layer: &Layer, folder: &str, brand: Option<&B
 
 fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Option<&Brand>) -> Result<()> {
     let (x, y) = (layer.x.unwrap_or(0.0), layer.y.unwrap_or(0.0));
-    let style = TextStyle {
+    let mut style = TextStyle {
         color: branded(layer.style.color.as_deref(), brand),
         stroke: branded(layer.style.stroke.as_deref(), brand),
         box_color: branded(layer.style.box_color.as_deref(), brand),
@@ -484,15 +592,34 @@ fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Optio
         max_width: layer.style.max_width.or(layer.width),
         ..layer.style.clone()
     };
+    // Text with a width and a height fits in that box: the size shrinks until every line fits.
+    if let (Some(text), Some(width), Some(height)) = (&layer.text, layer.width, layer.height) {
+        let mut size = style.size.unwrap_or(48.0);
+        while size > 6.0 {
+            let block = measure_text(text, &TextStyle { size: Some(size), ..style.clone() });
+            if block.width <= width + 0.5 && block.height <= height + 0.5 {
+                break;
+            }
+            size = (size * 0.95).floor();
+        }
+        style.size = Some(size);
+    }
 
     // The layer's box, for rotation and shadows: x, y, width, height.
     let mut area = (x, y, layer.width.unwrap_or(0.0), layer.height.unwrap_or(0.0));
     let mut picture = None;
+    // Text with a width sits in that box like a picture does (x, y = its top-left): centred or right-aligned
+    // text lines up inside the box. Without a width, x is the point the text is aligned to.
+    let anchor_x = match (layer.text.is_some(), layer.width, style.align.as_deref()) {
+        (true, Some(width), Some("center")) => x + width / 2.0,
+        (true, Some(width), Some("right")) => x + width,
+        _ => x,
+    };
     if let Some(text) = &layer.text {
         let size = measure_text(text, &style);
         let left = match style.align.as_deref() {
-            Some("center") => x - size.width / 2.0,
-            Some("right") => x - size.width,
+            Some("center") => anchor_x - size.width / 2.0,
+            Some("right") => anchor_x - size.width,
             _ => x,
         };
         area = (left, y, size.width, size.height);
@@ -514,21 +641,66 @@ fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Optio
     }
 
     if let Some(text) = &layer.text {
-        draw_text(canvas, text, x, y, &style)?;
+        draw_text(canvas, text, anchor_x, y, &style)?;
     } else if let Some(picture) = picture {
         draw_picture_layer(canvas, layer, &picture, area, brand)?;
-    } else if let Some(color) = &style.color {
-        // A rectangle. Its shadow is drawn from its shape, so it also works with rounded corners.
-        let mut paint = match layer.style.shadow.filter(|s| *s > 0.0) {
-            Some(shadow) => shadow_paint(parse_color(&branded(layer.style.shadow_color.as_deref(), brand).unwrap_or("rgba(0,0,0,0.5)".into()))?, shadow, shadow / 4.0),
-            None => Paint::default(),
-        };
-        paint.set_anti_alias(true).set_color(parse_color(color)?);
-        let radius = layer.radius.unwrap_or(0.0) as f32;
-        let rect = Rect::from_xywh(area.0 as f32, area.1 as f32, area.2 as f32, area.3 as f32);
-        canvas.draw_rrect(RRect::new_rect_xy(rect, radius, radius), &paint);
+    } else if style.color.is_some() || layer.gradient.is_some() {
+        draw_shape(canvas, layer, &style, area, brand)?;
     } else {
-        bail!("Every layer needs an image, a text or a color.");
+        bail!("Every layer needs an image, a text or a color (or a gradient).");
+    }
+    Ok(())
+}
+
+// A shape layer: a rectangle (rounded with radius) or an ellipse, filled with a color or a gradient, with an
+// optional outline (stroke, strokeWidth). Its shadow is drawn from its shape.
+fn draw_shape(canvas: &Canvas, layer: &Layer, style: &TextStyle, (x, y, width, height): (f64, f64, f64, f64), brand: Option<&Brand>) -> Result<()> {
+    let rect = Rect::from_xywh(x as f32, y as f32, width as f32, height as f32);
+    let radius = layer.radius.unwrap_or(0.0) as f32;
+    let shape = layer.shape.as_deref().unwrap_or("rect");
+    let draw = |paint: &Paint| match shape {
+        "ellipse" => {
+            canvas.draw_oval(rect, paint);
+        }
+        _ => {
+            canvas.draw_rrect(RRect::new_rect_xy(rect, radius, radius), paint);
+        }
+    };
+    if !["rect", "ellipse"].contains(&shape) {
+        bail!("Unknown shape \"{shape}\". Shapes: rect, ellipse.");
+    }
+    let mut paint = match layer.style.shadow.filter(|s| *s > 0.0) {
+        Some(shadow) => shadow_paint(parse_color(&branded(layer.style.shadow_color.as_deref(), brand).unwrap_or("rgba(0,0,0,0.5)".into()))?, shadow, shadow / 4.0),
+        None => Paint::default(),
+    };
+    paint.set_anti_alias(true);
+    match &layer.gradient {
+        Some(colors) => {
+            if colors.len() < 2 {
+                bail!("A gradient needs 2 or more colors, e.g. \"gradient\": [\"#FF5A36\", \"#7C5CFF\"].");
+            }
+            use skia_safe::gradient;
+            let colors: Vec<skia_safe::Color4f> = colors.iter().map(|c| parse_color(&branded(Some(c), brand).unwrap_or_default()).map(skia_safe::Color4f::from)).collect::<Result<_>>()?;
+            // From one side of the box to the other, through its middle, along the angle (90 = top to bottom).
+            let angle = layer.angle.unwrap_or(90.0).to_radians();
+            let (dx, dy) = (angle.cos(), angle.sin());
+            let reach = (width * dx.abs() + height * dy.abs()) / 2.0;
+            let (cx, cy) = (x + width / 2.0, y + height / 2.0);
+            let start = Point::new((cx - dx * reach) as f32, (cy - dy * reach) as f32);
+            let end = Point::new((cx + dx * reach) as f32, (cy + dy * reach) as f32);
+            let spread = gradient::Gradient::new(gradient::Colors::new(&colors, None, TileMode::Clamp, None), gradient::Interpolation::from_flags(0));
+            let shader = gradient::shaders::linear_gradient((start, end), &spread, None).context("Could not make the gradient.")?;
+            paint.set_shader(shader);
+        }
+        None => {
+            paint.set_color(parse_color(style.color.as_deref().unwrap_or("#000000"))?);
+        }
+    }
+    draw(&paint);
+    if let Some(stroke) = &style.stroke {
+        let mut outline = Paint::default();
+        outline.set_anti_alias(true).set_style(skia_safe::PaintStyle::Stroke).set_stroke_width(style.stroke_width.unwrap_or(2.0) as f32).set_color(parse_color(stroke)?);
+        draw(&outline);
     }
     Ok(())
 }
@@ -556,11 +728,11 @@ fn draw_picture_layer(canvas: &Canvas, layer: &Layer, picture: &skia_safe::Image
     let at = (x as f32, y as f32);
     let color_of = |value: &Option<String>, fallback: &str| parse_color(&branded(value.as_deref(), brand).unwrap_or(fallback.to_string()));
     if let Some(shadow) = layer.style.shadow.filter(|s| *s > 0.0) {
-        canvas.draw_image(&sprite, at, Some(&shadow_paint(color_of(&layer.style.shadow_color, "rgba(0,0,0,0.5)")?, shadow, shadow / 4.0)));
+        canvas.draw_image(&sprite, at, Some(&shadow_only_paint(color_of(&layer.style.shadow_color, "rgba(0,0,0,0.5)")?, shadow, shadow / 4.0)));
     }
     if let Some(glow) = layer.glow.filter(|g| *g > 0.0) {
         // Two passes make the glow visible around thin shapes too.
-        let paint = shadow_paint(color_of(&layer.glow_color, "#FFFFFF")?, glow, 0.0);
+        let paint = shadow_only_paint(color_of(&layer.glow_color, "#FFFFFF")?, glow, 0.0);
         canvas.draw_image(&sprite, at, Some(&paint));
         canvas.draw_image(&sprite, at, Some(&paint));
     }
@@ -585,7 +757,8 @@ pub fn compose(design_file: &str, output: &str, brand_file: Option<&str>) -> Res
     if !data["layers"].is_array() {
         bail!("A design needs \"layers\": [ ... ].");
     }
-    let design: Design = serde_json::from_value(data).map_err(|error| anyhow!("{design_file}: {error}"))?;
+    let design: Design = serde_json::from_value(data.clone()).map_err(|error| anyhow!("{design_file}: {error}"))?;
+    check_layer_keys(&data, &design)?;
     let brand = load_brand(brand_file)?; // the default brand when no file is given
     let folder = std::path::absolute(design_file)?.parent().map(path_string).unwrap_or_else(|| ".".into());
     let background = branded(design.background.as_deref(), Some(&brand)).unwrap_or_else(|| "#000000".into());
@@ -606,11 +779,70 @@ pub fn compose(design_file: &str, output: &str, brand_file: Option<&str>) -> Res
         paint.set_color(parse_color(&background)?);
         canvas.draw_rect(Rect::from_xywh(0.0, 0.0, width as f32, height as f32), &paint);
     }
-    for layer in &design.layers {
-        draw_layer(canvas, layer, &folder, Some(&brand))?;
+    for (n, layer) in design.layers.iter().enumerate() {
+        draw_layer(canvas, layer, &folder, Some(&brand)).map_err(|error| anyhow!("Layer {}: {error}", n + 1))?;
     }
     save_canvas(&mut surface, output, 0)?;
     answer(json!({ "width": width, "height": height, "layers": design.layers.len() }))
+}
+
+// A misspelt key ("colour", "sise") would be ignored without a word: refuse it and suggest the closest one.
+// The keys a layer knows are the ones it gives back when written out again.
+#[allow(clippy::needless_update)] // ..Default::default(): style fields added later still compile
+fn check_layer_keys(data: &Value, design: &Design) -> Result<()> {
+    // Every key, for the hint (a layer with every field given, written out).
+    let all_keys = serde_json::to_value(Layer {
+        style: TextStyle {
+            size: Some(0.0),
+            font: Some(String::new()),
+            weight: Some(Weight::Number(0.0)),
+            italic: Some(false),
+            color: Some(String::new()),
+            stroke: Some(String::new()),
+            stroke_width: Some(0.0),
+            shadow: Some(0.0),
+            shadow_color: Some(String::new()),
+            box_color: Some(String::new()),
+            padding: Some(0.0),
+            align: Some(String::new()),
+            max_width: Some(0.0),
+            line_height: Some(0.0),
+            letter_spacing: Some(0.0),
+            ..Default::default()
+        },
+        image: Some(String::new()),
+        text: Some(String::new()),
+        x: Some(0.0),
+        y: Some(0.0),
+        width: Some(0.0),
+        height: Some(0.0),
+        fit: Some(String::new()),
+        opacity: Some(0.0),
+        blend: Some(String::new()),
+        rotate: Some(0.0),
+        radius: Some(0.0),
+        outline: Some(0.0),
+        outline_color: Some(String::new()),
+        glow: Some(0.0),
+        glow_color: Some(String::new()),
+        shape: Some(String::new()),
+        gradient: Some(Vec::new()),
+        angle: Some(0.0),
+    })?;
+    let mut known: Vec<&str> = all_keys.as_object().into_iter().flat_map(|o| o.keys().map(String::as_str)).collect();
+    known.sort();
+    for (n, (raw, layer)) in data["layers"].as_array().into_iter().flatten().zip(&design.layers).enumerate() {
+        // Keys that came back when the parsed layer is written out are known; null values count as not given.
+        let kept = serde_json::to_value(layer)?;
+        for (key, value) in raw.as_object().into_iter().flatten() {
+            if value.is_null() || kept.get(key).is_some() {
+                continue;
+            }
+            let hint = closest(key, &known).map(|k| format!(" Did you mean \"{k}\"?")).unwrap_or_default();
+            bail!("Layer {}: unknown key \"{key}\".{hint} Layers know: {}.", n + 1, known.join(", "));
+        }
+    }
+    Ok(())
 }
 
 // ---------- Batch ----------
@@ -626,41 +858,105 @@ pub struct BatchOptions {
 }
 
 /// Do the same thing to every picture in a folder: fit a shape, resize (never bigger), change format.
-/// Answers { count, folder }.
+/// The output folder must be another folder (the originals are never written over). Pictures that cannot be
+/// read are skipped and listed. A format joEdit cannot write (.heic, .svg) becomes .jpg (.png if see-through).
+/// Answers { count, folder, skipped? }.
 pub fn batch(folder: &str, out_folder: &str, options: &BatchOptions) -> Result<Answer> {
     require_file(folder)?;
+    if !Path::new(folder).is_dir() {
+        bail!("batch works on a folder of pictures. For one picture, use resize, fit or convert.");
+    }
+    if same_file(folder, out_folder) {
+        bail!("The output folder is the input folder, so the originals would be written over. Give another folder, e.g. {folder}-done.");
+    }
+    if let Some(format) = options.format.as_deref()
+        && !WRITABLE.contains(&format.trim_start_matches('.').to_lowercase().as_str())
+    {
+        bail!("--format must be one of: webp, jpg, png, avif, gif, bmp, tiff (got \"{format}\").");
+    }
+    let quality = options.quality.unwrap_or(0.0);
+    if !(0.0..=100.0).contains(&quality) {
+        bail!("--quality must be between 1 and 100.");
+    }
     let mut files: Vec<String> = std::fs::read_dir(folder)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| has_extension(name, PICTURE_FILES)).collect();
     files.sort();
     if files.is_empty() {
         bail!("No pictures in this folder.");
     }
     std::fs::create_dir_all(out_folder)?;
-    let given = |value: Option<f64>| value.filter(|v| *v != 0.0 && !v.is_nan());
-    let one = |name: &String| -> Result<()> {
-        let input = file_in(folder, name);
+    // Each picture's output name. Two pictures with the same name ("a.png", "a.jpg" → .webp) both keep theirs.
+    let mut outputs: Vec<String> = Vec::new();
+    for name in &files {
         let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let original = Path::new(name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-        let output = file_in(out_folder, &format!("{stem}.{}", options.format.as_deref().unwrap_or(&original)));
-        if let Some(aspect) = options.aspect.as_deref().filter(|a| !a.is_empty()) {
-            fit(&input, &output, &FitOptions { aspect: Some(aspect.to_string()), width: options.width, height: options.height, focus: None })?;
-        } else {
-            let picture = shrink_inside(open_picture(&input)?, given(options.width), given(options.height));
-            save_picture(&picture, &output, options.quality.unwrap_or(0.0).max(0.0) as u32)?;
+        let original = extension(name);
+        let format = match options.format.as_deref() {
+            Some(format) => format.trim_start_matches('.').to_lowercase(),
+            None if WRITABLE.contains(&original.as_str()) => original.clone(),
+            None => "jpg".to_string(), // .heic, .svg: becomes .png below if see-through
+        };
+        let mut output = format!("{stem}.{format}");
+        if outputs.iter().any(|o| o.eq_ignore_ascii_case(&output)) {
+            output = format!("{stem}-{original}.{format}");
         }
-        Ok(())
-    };
-    // A few at a time: each picture already keeps a core busy.
-    for group in files.chunks(4) {
-        std::thread::scope(|scope| -> Result<()> {
-            let one = &one;
-            let jobs: Vec<_> = group.iter().map(|name| scope.spawn(move || one(name))).collect();
-            for job in jobs {
-                job.join().map_err(|_| anyhow!("A picture could not be processed."))??;
-            }
-            Ok(())
-        })?;
+        outputs.push(output);
     }
-    answer(json!({ "count": files.len(), "folder": out_folder }))
+    let given = |value: Option<f64>| value.filter(|v| *v != 0.0 && !v.is_nan());
+    let one = |n: usize| -> Result<String> {
+        let input = file_in(folder, &files[n]);
+        let mut output = file_in(out_folder, &outputs[n]);
+        let picture = open_picture(&input)?;
+        // A see-through .heic or .svg is kept see-through.
+        if options.format.is_none() && !WRITABLE.contains(&extension(&files[n]).as_str()) && picture.pixels().any(|p| p.0[3] < 255) {
+            output = output.trim_end_matches(".jpg").to_string() + ".png";
+        }
+        let picture = match options.aspect.as_deref().filter(|a| !a.is_empty()) {
+            Some(aspect) => fit_picture(&picture, &FitOptions { aspect: Some(aspect.to_string()), width: options.width, height: options.height, focus: None })?.0,
+            None => shrink_inside(picture, given(options.width), given(options.height)),
+        };
+        save_picture(&picture, &output, quality as u32)?;
+        Ok(output)
+    };
+    // A work queue: one worker per processor core (up to 16), each takes the next picture when it is done.
+    // Very big photos take a lot of memory each, so fewer of them are done at once (at most a quarter of the RAM).
+    let biggest = files.iter().filter_map(|name| header_info(&file_in(folder, name))).map(|i| u64::from(i.width) * u64::from(i.height)).max().unwrap_or(24_000_000);
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    let fit_in_memory = (system.total_memory() / 4 / (biggest * 4 * 3).max(1)).max(1) as usize;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<(usize, Result<String>)>> = std::sync::Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16).min(fit_in_memory).min(files.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n >= files.len() {
+                        break;
+                    }
+                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(n))).unwrap_or_else(|_| Err(anyhow!("The picture could not be processed.")));
+                    results.lock().unwrap_or_else(|e| e.into_inner()).push((n, done));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    results.sort_by_key(|(n, _)| *n);
+    let mut skipped = Vec::new();
+    for (n, done) in &results {
+        if let Err(error) = done {
+            let why = error.to_string();
+            skipped.push(json!({ "file": files[*n], "error": why.lines().next().unwrap_or("").to_string() }));
+        }
+    }
+    let count = files.len() - skipped.len();
+    if count == 0 {
+        bail!("None of the {} pictures could be done. The first error: {}", files.len(), skipped[0]["error"].as_str().unwrap_or(""));
+    }
+    let mut result = json!({ "count": count, "folder": out_folder });
+    if !skipped.is_empty() {
+        result["skipped"] = json!(skipped);
+    }
+    answer(result)
 }
 
 // ---------- Animate: a camera move over a still picture ----------
@@ -704,8 +1000,9 @@ pub fn animate_args(input: &str, output: &str, options: &AnimateOptions) -> Resu
     require_file(input)?;
     let duration = options.duration.unwrap_or(5.0);
     let motion = options.motion.as_deref().unwrap_or("zoom-in");
-    let (width, height) = (options.width.unwrap_or(1920.0), options.height.unwrap_or(1080.0));
+    let (width, height, _) = even_video_size(options.width.unwrap_or(1920.0), options.height.unwrap_or(1080.0))?;
     let (fps, amount) = (options.fps.unwrap_or(30.0), options.amount.unwrap_or(0.15));
+    check_timing(fps, duration)?;
     let frames = js_round(duration * fps).max(1.0) as u32;
     // p goes from 0 to 1, starting and ending gently (ease in and out).
     let p = format!("(0.5-0.5*cos(PI*on/{}))", frames.saturating_sub(1).max(1));
@@ -722,7 +1019,7 @@ pub fn animate_args(input: &str, output: &str, options: &AnimateOptions) -> Resu
         _ => bail!("Unknown motion \"{motion}\". Motions: {}", MOTIONS.join(", ")),
     };
     // Work at 4x size so the slow movement is smooth (no 1-pixel jumps).
-    let (big_w, big_h) = (width * 4.0, height * 4.0);
+    let (big_w, big_h) = (width * 4, height * 4);
     let big = format!("scale={big_w}:{big_h}:force_original_aspect_ratio=increase,crop={big_w}:{big_h},setsar=1");
     let zoompan = format!("zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={width}x{height}:fps={fps}");
     // A .gif's encoder brings its own filter (the palette): it joins the camera move's filter, as one -vf.
@@ -751,17 +1048,37 @@ pub fn generate(output: &str, prompt: &str, options: &GenerateOptions) -> Result
     if prompt.trim().is_empty() {
         bail!("Describe the picture with --prompt, e.g. --prompt \"a lighthouse at dawn, film photo\".");
     }
+    let (width, height) = (options.width.unwrap_or(1024.0), options.height.unwrap_or(1024.0));
+    for (name, value) in [("width", width), ("height", height)] {
+        if !(64.0..=4096.0).contains(&value) {
+            bail!("--{name} must be between 64 and 4096 pixels, got {}.", json_text(&value));
+        }
+    }
+    let steps = options.steps.unwrap_or(9.0);
+    if !(1.0..=100.0).contains(&steps) {
+        bail!("--steps must be between 1 and 100, got {}.", json_text(&steps));
+    }
+    let (width, height) = (width.round(), height.round());
     with_temp_dir(|folder| {
         let made = file_in(folder, "made.png");
-        let mut args = strings![
-            made, "--prompt", prompt, "--width", options.width.unwrap_or(1024.0), "--height", options.height.unwrap_or(1024.0), "--steps", options.steps.unwrap_or(9.0)
-        ];
+        let mut args = strings![made, "--prompt", prompt, "--width", width, "--height", height, "--steps", steps];
         if let Some(seed) = options.seed {
             args.extend(strings!["--seed", seed]);
         }
-        let result = run_pack("image", &args)?;
-        convert(&made, output, 0)?;
-        answer(result)
+        let mut result = answer(run_pack("image", &args)?)?;
+        // The model draws in blocks of 16 pixels (at least 256): a bit bigger, then cropped to the exact size asked for.
+        let picture = open_picture(&made)?;
+        let rendered = format!("{}x{}", picture.width(), picture.height());
+        let exact = if picture.dimensions() == (width as u32, height as u32) {
+            picture
+        } else {
+            fit_picture(&picture, &FitOptions { width: Some(width), height: Some(height), focus: Some("center".into()), ..Default::default() })?.0
+        };
+        save_picture(&exact, output, 0)?;
+        result.insert("width".into(), json!(width));
+        result.insert("height".into(), json!(height));
+        result.insert("rendered".into(), json!(rendered));
+        Ok(result)
     })
 }
 
@@ -821,13 +1138,19 @@ pub struct Mask {
 
 /// Where the subject is. Uses BiRefNet (the cutout model), prepared the same way rembg does it.
 pub fn subject_mask(input: &str) -> Result<Mask> {
+    let picture = open_picture(&require_file(input)?)?;
+    Ok(picture_mask(&picture)?.0)
+}
+
+// The subject's mask of a picture in memory, and how sure the model is that there is a subject (0..1: the most
+// certain pixel). See-through parts of the picture are never subject.
+fn picture_mask(picture: &RgbaImage) -> Result<(Mask, f32)> {
     const SIZE: u32 = 1024;
-    let picture = rgb_pixels(input)?;
     let (width, height) = picture.dimensions();
     require_model("cutout")?;
     // The model sees 1024x1024, scaled by the brightest value, minus the ImageNet averages, as planes of R, G and B.
-    let small = imageops::resize(&picture, SIZE, SIZE, FilterType::Lanczos3);
-    let brightest = f32::from(small.as_raw().iter().copied().max().unwrap_or(0).max(1));
+    let small = imageops::resize(picture, SIZE, SIZE, FilterType::Lanczos3);
+    let brightest = f32::from(small.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).max().unwrap_or(0).max(1));
     let plane = (SIZE * SIZE) as usize;
     let mut pixels = vec![0f32; 3 * plane];
     for (i, pixel) in small.pixels().enumerate() {
@@ -835,39 +1158,48 @@ pub fn subject_mask(input: &str) -> Result<Mask> {
             pixels[c * plane + i] = (f32::from(pixel.0[c]) / brightest - MEAN[c]) / SPREAD[c];
         }
     }
+    drop(small);
     let scores = run_model("cutout", pixels, SIZE, SIZE)?;
-    // Scores become 0..1 (sigmoid), stretched to the full range, then sized back to the picture.
+    // Scores become 0..1 (sigmoid). When the model found a subject (a clear difference between subject and
+    // background), they are stretched to the full range as rembg does; otherwise they are kept as they are, so a
+    // picture with no subject (a plain wall, a flat color) gives an empty mask instead of random blobs.
     let chance: Vec<f32> = scores.iter().take(plane).map(|s| 1.0 / (1.0 + (-s).exp())).collect();
     let low = chance.iter().copied().fold(f32::INFINITY, f32::min);
     let high = chance.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let bytes: Vec<u8> = chance.iter().map(|c| ((c - low) / (high - low).max(1e-6) * 255.0).round() as u8).collect();
+    let (low, range) = if high - low > 0.5 { (low, high - low) } else { (0.0, 1.0) };
+    let bytes: Vec<u8> = chance.iter().map(|c| ((c - low) / range * 255.0).round().clamp(0.0, 255.0) as u8).collect();
     let small_mask = image::GrayImage::from_raw(SIZE, SIZE, bytes).context("The cutout model gave a wrong-sized mask.")?;
-    let mask = imageops::resize(&small_mask, width, height, FilterType::Lanczos3);
-    Ok(Mask { mask: mask.into_raw(), width, height })
+    // A smooth (not sharpening) resize back to the picture's size; cheap even for very big photos.
+    let mut mask = imageops::resize(&small_mask, width, height, FilterType::Triangle).into_raw();
+    for (value, pixel) in mask.iter_mut().zip(picture.pixels()) {
+        *value = ((u32::from(*value) * u32::from(pixel.0[3]) + 127) / 255) as u8;
+    }
+    Ok((Mask { mask, width, height }, high))
 }
 
 /// Remove the background. Output is a PNG with a see-through background, or with mask = true a black and white
-/// picture (white = the subject). Answers { model, width, height }.
+/// picture (white = the subject). Answers { model, width, height, coverage, subject } (coverage: how much of the
+/// picture is subject, 0..1; subject false: the model found no clear subject, so the result is mostly empty).
 pub fn cutout(input: &str, output: &str, mask: bool) -> Result<Answer> {
     require_file(input)?;
     if !has_extension(output, &["png", "webp"]) && !mask {
         bail!("Use a .png (or .webp) output so the background can be see-through.");
     }
-    let Mask { mask: alpha, width, height } = subject_mask(input)?;
-    let picture = if mask {
-        RgbaImage::from_fn(width, height, |x, y| {
-            let v = alpha[(y * width + x) as usize];
-            image::Rgba([v, v, v, 255])
-        })
-    } else {
-        let colors = rgb_pixels(input)?;
-        RgbaImage::from_fn(width, height, |x, y| {
-            let [r, g, b] = colors.get_pixel(x, y).0;
-            image::Rgba([r, g, b, alpha[(y * width + x) as usize]])
-        })
-    };
+    let mut picture = open_picture(input)?;
+    let (Mask { mask: alpha, width, height }, certainty) = picture_mask(&picture)?;
+    let coverage = alpha.iter().map(|a| f64::from(*a)).sum::<f64>() / 255.0 / alpha.len().max(1) as f64;
+    // The picture is changed in place (one copy of a big photo in memory, not three).
+    for (pixel, a) in picture.pixels_mut().zip(&alpha) {
+        pixel.0 = if mask { [*a, *a, *a, 255] } else { [pixel.0[0], pixel.0[1], pixel.0[2], *a] };
+    }
+    drop(alpha);
     save_picture(&picture, output, 0)?;
-    answer(json!({ "model": "cutout (BiRefNet lite)", "width": width, "height": height }))
+    let subject = certainty > 0.5 && coverage > 0.002;
+    let mut result = json!({ "model": "cutout (BiRefNet lite)", "width": width, "height": height, "coverage": round_to(coverage, 3), "subject": subject });
+    if !subject {
+        result["note"] = json!("The model found no clear subject in this picture, so little or nothing was kept.");
+    }
+    answer(result)
 }
 
 // Grow or shrink a grid of numbers smoothly (bilinear, pixel centres lined up, like PyTorch's interpolate).
@@ -954,7 +1286,9 @@ pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<
     require_file(input)?;
     let (duration, amount) = (options.duration.unwrap_or(5.0), options.amount.unwrap_or(1.0));
     let motion = options.motion.as_deref().unwrap_or("dolly");
-    let (width, height, fps) = (options.width.unwrap_or(1920.0) as u32, options.height.unwrap_or(1080.0) as u32, options.fps.unwrap_or(30.0));
+    let (width, height, note) = even_video_size(options.width.unwrap_or(1920.0), options.height.unwrap_or(1080.0))?;
+    let fps = options.fps.unwrap_or(30.0);
+    check_timing(fps, duration)?;
     if !PARALLAX_MOTIONS.contains(&motion) {
         bail!("Unknown motion \"{motion}\". Motions: {}", PARALLAX_MOTIONS.join(", "));
     }
@@ -1002,7 +1336,11 @@ pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<
             writer.write(&fx::shader_frame(PARALLAX_SHADER, width, height, &uniforms, &textures)?)?;
         }
         writer.finish()?;
-        answer(json!({ "frames": frames, "motion": motion }))
+        let mut result = json!({ "frames": frames, "motion": motion });
+        if let Some(note) = &note {
+            result["note"] = json!(note);
+        }
+        answer(result)
     })
 }
 
@@ -1028,6 +1366,52 @@ void main() {
   }
   finalColor = vec4(texture(image, clamp(s, 0.001, 0.999)).rgb, 1.0);
 }";
+
+/// Color grade a picture with the same looks as video (see video::grade). strength 0..1 mixes it with the original.
+/// See-through parts stay see-through, and any picture joEdit reads works (SVG, HEIC, phone photos turned upright).
+pub fn grade(input: &str, output: &str, look: &str, strength: f64) -> Result<()> {
+    if strength <= 0.0 {
+        video::grade_graph(look, 1.0, "0:v", "out")?; // still refuse an unknown look
+        return convert(input, output, 0);
+    }
+    through_ffmpeg(input, output, None, |from, to| video::grade(from, to, look, strength))
+}
+
+/// Film effects on a picture (see video::effects). See-through parts stay see-through; letterbox bars are solid black.
+pub fn effects(input: &str, output: &str, chosen: &video::Effects) -> Result<()> {
+    video::effects_graph(chosen, "0:v", "out")?; // refuse "no effect given" before any work
+    through_ffmpeg(input, output, chosen.letterbox.filter(|l| *l > 0.0), |from, to| video::effects(from, to, chosen))
+}
+
+// Run an ffmpeg picture edit (which keeps only color) on the picture's colors, then put its alpha back.
+// letterbox: the bars' shape, so they come back as solid black.
+fn through_ffmpeg(input: &str, output: &str, letterbox: Option<f64>, edit: impl Fn(&str, &str) -> Result<()>) -> Result<()> {
+    let picture = open_picture(input)?;
+    let (width, height) = picture.dimensions();
+    with_temp_dir(|folder| {
+        let (source, made) = (file_in(folder, "in.png"), file_in(folder, "out.png"));
+        let mut opaque = picture.clone();
+        opaque.pixels_mut().for_each(|p| p.0[3] = 255);
+        save_picture(&opaque, &source, 0)?;
+        edit(&source, &made)?;
+        let mut done = open_picture(&made)?;
+        if done.dimensions() != (width, height) {
+            bail!("The edit changed the picture's size.");
+        }
+        for (pixel, original) in done.pixels_mut().zip(picture.pixels()) {
+            pixel.0[3] = original.0[3];
+        }
+        if let Some(ratio) = letterbox {
+            let bar = ((f64::from(height) - f64::from(width) / ratio) / 2.0).max(0.0) as u32;
+            for y in (0..bar.min(height)).chain(height.saturating_sub(bar)..height) {
+                for x in 0..width {
+                    done.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                }
+            }
+        }
+        save_picture(&done, output, 0)
+    })
+}
 
 /// Change format based on the output file extension (e.g. .png -> .jpg, .webp, .avif). quality 1..100 (0 = the format's default).
 pub fn convert(input: &str, output: &str, quality: u32) -> Result<()> {
@@ -1152,7 +1536,12 @@ pub fn commands() -> Commands {
                         height: Some(optional_number_flag(a, "height", 1080.0)?),
                         fps: Some(optional_number_flag(a, "fps", 30.0)?),
                     };
-                    answer(animate(&input, &output, &options)?)
+                    let (_, _, note) = even_video_size(options.width.unwrap_or(1920.0), options.height.unwrap_or(1080.0))?;
+                    let mut result = answer(animate(&input, &output, &options)?)?;
+                    if let Some(note) = note {
+                        result.insert("note".into(), json!(note));
+                    }
+                    Ok(result)
                 },
             ),
         ),
@@ -1222,7 +1611,7 @@ pub fn commands() -> Commands {
             "grade",
             Command::new("grade <input> <output> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid [--strength 0..1]", |a| {
                 let (input, output) = in_out(a)?;
-                video::grade(&input, &output, &string_flag(a, "look")?, optional_number_flag(a, "strength", 1.0)?)?;
+                grade(&input, &output, &string_flag(a, "look")?, optional_number_flag(a, "strength", 1.0)?)?;
                 answer(())
             }),
         ),
@@ -1230,7 +1619,7 @@ pub fn commands() -> Commands {
             "effects",
             Command::new("effects <input> <output> [--grain 0..1] [--vignette 0..1] [--letterbox 2.39] [--glow 0..1] [--chromatic PX] [--sharpen 0..1]", |a| {
                 let (input, output) = in_out(a)?;
-                video::effects(&input, &output, &video::effect_flags(a)?)?;
+                effects(&input, &output, &video::effect_flags(a)?)?;
                 answer(())
             }),
         ),

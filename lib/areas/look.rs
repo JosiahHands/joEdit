@@ -136,17 +136,56 @@ fn grab_frames(input: &str, times: &[f64], width: u32) -> Result<Vec<Option<Fram
     Ok(frames)
 }
 
-// One frame at each time, as tiles labelled with their timestamps.
+// One frame at each time, as tiles labelled with their timestamps. A time with no frame to read (past the
+// picture's end, or a gap) shows the last frame before it, so a sheet never fails over one missing frame.
 fn frame_tiles(input: &str, times: &[f64], width: u32) -> Result<Vec<Tile>> {
     let frames = grab_frames(input, times, width)?;
-    frames
-        .into_iter()
-        .zip(times)
-        .map(|(frame, &time)| {
-            let Some(frame) = frame else { bail!("Could not read a frame at {}.", format_time(time)) };
-            Ok(Tile { pixels: frame.pixels, width: frame.width, height: frame.height, label: format_time(time) })
-        })
-        .collect()
+    let mut tiles: Vec<Tile> = Vec::new();
+    for (frame, &time) in frames.into_iter().zip(times) {
+        let frame = match frame {
+            Some(frame) => Some(frame),
+            None if tiles.is_empty() => grab_frame(input, 0.0, Some(width))?,
+            None => None,
+        };
+        let tile = match frame {
+            Some(frame) => Tile { pixels: frame.pixels, width: frame.width, height: frame.height, label: format_time(time) },
+            None => match tiles.last() {
+                Some(last) => Tile { label: format!("{} (held)", format_time(time)), ..last.clone() },
+                None => bail!("Could not read a frame at {}.", format_time(time)),
+            },
+        };
+        tiles.push(tile);
+    }
+    Ok(tiles)
+}
+
+/// How long a video's picture lasts, in seconds. This can be shorter than the file (its sound may go on after
+/// the picture ends), so frames are taken from here. 0 when unknown.
+pub fn picture_length(input: &str) -> f64 {
+    let output = std::process::Command::new(FFPROBE.as_str())
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration:stream_tags=DURATION:format=duration", "-of", "json", input])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let Ok(output) = output else { return 0.0 };
+    let data: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    let stream = &data["streams"][0];
+    // Seconds ("2.000000"), or a clock time in the tags ("00:00:02.000000000", Matroska and WebM).
+    let seconds = |value: &Value| -> Option<f64> {
+        let text = value.as_str()?;
+        let total = text.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n))?;
+        (total > 0.0).then_some(total)
+    };
+    seconds(&stream["duration"]).or_else(|| seconds(&stream["tags"]["DURATION"])).or_else(|| seconds(&data["format"]["duration"])).unwrap_or(0.0)
+}
+
+// The last moment a frame can be read from (a frame before the picture's end).
+fn last_frame_time(input: &str, details: &video::VideoInfo) -> f64 {
+    let length = match picture_length(input) {
+        0.0 => details.duration,
+        length => length,
+    };
+    let frame = if details.fps > 0.0 { 1.0 / details.fps } else { 0.04 };
+    (length - frame).max(0.0)
 }
 
 // Grab one frame at each time and arrange them in a grid, each labelled with its timestamp.
@@ -178,8 +217,10 @@ pub fn sheet(input: &str, output: &str, count: usize, width: u32) -> Result<Time
         bail!("--count must be 1 or more.");
     }
     let details = require_video(input)?;
-    // Take each frame from the middle of its slice of the video.
-    let times: Vec<f64> = (0..count).map(|n| (n as f64 + 0.5) * details.duration / count as f64).collect();
+    // Take each frame from the middle of its slice of the picture (which may end before the sound does).
+    let last = last_frame_time(input, &details);
+    let span = last + if details.fps > 0.0 { 1.0 / details.fps } else { 0.04 };
+    let times: Vec<f64> = (0..count).map(|n| ((n as f64 + 0.5) * span / count as f64).min(last)).collect();
     let columns = (count as f64).sqrt().ceil() as usize;
     let title = format!("{}   {}   {}x{}", base_name(input), format_time(details.duration), details.width, details.height);
     frame_grid(input, output, &times, columns, width, &title)?;
@@ -196,8 +237,11 @@ pub fn strip(input: &str, output: &str, start: f64, end: f64, count: usize, widt
         bail!("--count must be 2 or more.");
     }
     let details = require_video(input)?;
-    // Stay a little before the very end, where there may be no frame to read.
-    let last = end.min(details.duration - 0.05);
+    // Stay before the picture's last frame (the sound may go on after it), where there may be no frame to read.
+    let last = end.min(last_frame_time(input, &details));
+    if last <= start {
+        bail!("--start {start} is after the picture ends ({}).", format_time(last));
+    }
     let times: Vec<f64> = (0..count).map(|n| start + n as f64 * (last - start) / (count - 1) as f64).collect();
     let title = format!("{}   {} - {}", base_name(input), format_time(start), format_time(end));
     frame_grid(input, output, &times, count, width, &title)?;
@@ -282,18 +326,22 @@ fn palette(input: &str, count: usize) -> Result<Vec<ColorShare>> {
     if is_picture(input) {
         let picture = open_picture(input)?;
         let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
-        let scale = (200.0 / w).min(200.0 / h);
+        // At most 200 pixels a side (never bigger); see-through edges don't pick up the color of invisible pixels.
+        let scale = (200.0 / w).min(200.0 / h).min(1.0);
         let size = (js_round(w * scale).max(1.0) as u32, js_round(h * scale).max(1.0) as u32);
-        let small = if size == picture.dimensions() { picture } else { image::imageops::resize(&picture, size.0, size.1, FilterType::Lanczos3) };
+        let small = if size == picture.dimensions() { picture } else { crate::areas::picture::scale_picture(&picture, size.0, size.1) };
         pixels.push(small.into_raw());
     } else {
-        let length = require_video(input)?.duration;
-        let times: Vec<f64> = (0..6).map(|n| (f64::from(n) + 0.5) * length / 6.0).collect();
+        let details = require_video(input)?;
+        let last = last_frame_time(input, &details);
+        let times: Vec<f64> = (0..6).map(|n| ((f64::from(n) + 0.5) * last / 6.0).min(last)).collect();
         pixels = grab_frames(input, &times, 160)?.into_iter().flatten().map(|f| f.pixels).collect();
     }
-    let points: Vec<[f64; 3]> = pixels.iter().flat_map(|b| b.chunks_exact(4).map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])).collect();
+    // See-through pixels have no color to count (a cutout's empty background is not "black").
+    let points: Vec<[f64; 3]> =
+        pixels.iter().flat_map(|b| b.chunks_exact(4).filter(|p| p[3] >= 128).map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])).collect();
     if points.is_empty() {
-        bail!("There are no pixels to read the colors of.");
+        bail!("There are no pixels to read the colors of (the picture is see-through).");
     }
 
     // k-means: start from colors far apart from each other, then move each to the average of its pixels.
@@ -355,6 +403,9 @@ fn palette(input: &str, count: usize) -> Result<Vec<ColorShare>> {
 /// The main colors of a picture or video, biggest share first, as hex codes (and a swatch picture). Answers { colors, swatch? }.
 /// Useful to match text, titles and brand colors to the footage.
 pub fn colors(input: &str, count: usize, swatch: Option<&str>) -> Result<Answer> {
+    if !(1..=32).contains(&count) {
+        bail!("--count must be between 1 and 32.");
+    }
     let palette = palette(input, count)?;
     if let Some(swatch) = swatch {
         let mut tiles = Vec::new();
@@ -496,6 +547,19 @@ fn unit(vector: &[f32]) -> Vec<f32> {
 /// SigLIP vectors of pictures, one each. With cache_file, vectors are saved and reused when the same pictures
 /// are searched again.
 pub fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<Vec<Vec<f32>>> {
+    let (vectors, failed) = picture_vectors_or_failed(pictures, cache_file)?;
+    if let Some((n, error)) = failed.first() {
+        bail!("{}: {error}", pictures[*n]);
+    }
+    Ok(vectors)
+}
+
+// Pictures that could not be read: (number in the list, why).
+type Failed = Vec<(usize, String)>;
+
+// The vectors of the pictures that can be read; the others get an empty vector and are listed with their error.
+// The cache is only written when every picture was read.
+fn picture_vectors_or_failed(pictures: &[String], cache_file: Option<&str>) -> Result<(Vec<Vec<f32>>, Failed)> {
     let names: Vec<String> = pictures.iter().map(|p| base_name(p)).collect();
     if let Some(cache) = cache_file
         && let Some(saved) = fs::read(cache).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) // a broken cache is made again
@@ -505,35 +569,47 @@ pub fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<
     {
         let all: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         if all.len() == names.len() * size as usize {
-            return Ok(all.chunks(size as usize).map(<[f32]>::to_vec).collect());
+            return Ok((all.chunks(size as usize).map(<[f32]>::to_vec).collect(), Vec::new()));
         }
     }
     require_model("vision")?;
     let model = onnx_model("vision", "onnx/vision_model.onnx")?;
-    let mut vectors = Vec::new();
-    for batch in pictures.chunks(16) {
+    let mut vectors: Vec<Vec<f32>> = vec![Vec::new(); pictures.len()];
+    let mut failed = Vec::new();
+    for (b, batch) in pictures.chunks(16).enumerate() {
         // SigLIP looks at 224x224 pictures (bilinear), values -1..1.
         let mut data = Vec::new();
-        for picture in batch {
-            let picture = open_picture(picture)?;
-            let small = resample(&rgb_from(picture.as_raw()), picture.width(), picture.height(), 224, 224, false);
-            data.extend(planes(&small, [0.5; 3], [0.5; 3]));
+        let mut read = Vec::new(); // the numbers of the pictures in this batch that could be read
+        for (k, picture) in batch.iter().enumerate() {
+            let n = b * 16 + k;
+            match open_picture(picture) {
+                Ok(picture) => {
+                    let small = resample(&rgb_from(picture.as_raw()), picture.width(), picture.height(), 224, 224, false);
+                    data.extend(planes(&small, [0.5; 3], [0.5; 3]));
+                    read.push(n);
+                }
+                Err(error) => failed.push((n, error.to_string().lines().next().unwrap_or("").to_string())),
+            }
+        }
+        if read.is_empty() {
+            continue;
         }
         let mut session = lock(&model);
-        let outputs = session.run(ort::inputs!["pixel_values" => Tensor::from_array(([batch.len(), 3, 224, 224], data))?])?;
+        let outputs = session.run(ort::inputs!["pixel_values" => Tensor::from_array(([read.len(), 3, 224, 224], data))?])?;
         let (shape, pooled) = output_numbers(&outputs, "pooler_output")?;
         let size = shape[1];
-        for n in 0..batch.len() {
-            vectors.push(unit(&pooled[n * size..(n + 1) * size]));
+        for (k, n) in read.into_iter().enumerate() {
+            vectors[n] = unit(&pooled[k * size..(k + 1) * size]);
         }
     }
     if let Some(cache) = cache_file
+        && failed.is_empty()
         && let Some(first) = vectors.first()
     {
         let bytes: Vec<u8> = vectors.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
         fs::write(cache, json_text(&json!({ "names": names, "size": first.len(), "vectors": base64_encode(&bytes) })))?;
     }
-    Ok(vectors)
+    Ok((vectors, failed))
 }
 
 /// The SigLIP vector of a description. SigLIP 2 was trained on lowercase text padded to 64 tokens.
@@ -623,36 +699,38 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     }
     let cache_root = if is_folder { Path::new(input).to_path_buf() } else { Path::new(input).parent().unwrap_or(Path::new("")).to_path_buf() }.join(".joedit-cache").join("find");
 
+    // A file that cannot be read (broken, half-copied) is skipped and listed; the rest are still searched.
     let mut candidates: Vec<Candidate> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
     for file in &files {
         if is_picture(file) {
             candidates.push(Candidate { picture: file.clone(), file: file.clone(), time: None });
             continue;
         }
-        let length = video::info(file)?.duration;
-        let folder = cache_root.join(short_hash(&format!("{}|{}|{every}", resolve(file), modified_ms(file))));
-        if !folder.join("done").exists() {
-            fs::create_dir_all(&folder)?;
-            // One small frame from the middle of every `every` seconds.
-            ffmpeg(&strings!["-i", file, "-vf", format!("fps=1/{every},scale=384:-2"), "-q:v", "3", file_in(&folder, "%05d.jpg")])?;
-            fs::write(folder.join("done"), "")?;
-        }
-        let mut frames: Vec<String> = fs::read_dir(&folder)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".jpg")).collect();
-        frames.sort();
-        for (n, name) in frames.iter().enumerate() {
-            let time = round((n as f64 + 0.5) * every);
-            if time < length {
-                candidates.push(Candidate { picture: file_in(&folder, name), file: file.clone(), time: Some(time) });
-            }
+        match video_candidates(file, every, &cache_root) {
+            Ok(found) => candidates.extend(found),
+            Err(error) if is_folder => skipped.push(json!({ "file": base_name(file), "error": error.to_string().lines().next().unwrap_or("") })),
+            Err(error) => return Err(error),
         }
     }
 
     fs::create_dir_all(&cache_root)?;
     let key = short_hash(&candidates.iter().map(|c| resolve(&c.picture)).collect::<Vec<_>>().join("|"));
     let pictures: Vec<String> = candidates.iter().map(|c| c.picture.clone()).collect();
-    let vectors = picture_vectors(&pictures, Some(&file_in(&cache_root, &format!("{key}.json"))))?;
+    let (vectors, failed) = picture_vectors_or_failed(&pictures, Some(&file_in(&cache_root, &format!("{key}.json"))))?;
+    if !is_folder && let Some((_, error)) = failed.first() {
+        bail!("{error}");
+    }
+    for (n, error) in &failed {
+        skipped.push(json!({ "file": base_name(&candidates[*n].file), "error": error }));
+    }
     let words = words_vector(query)?;
-    let scores: Vec<f64> = vectors.iter().map(|v| match_score(v, &words)).collect();
+    // A picture that could not be read scores -1, so it is never a match.
+    let scores: Vec<f64> = vectors.iter().map(|v| if v.is_empty() { -1.0 } else { match_score(v, &words) }).collect();
+    let searched = scores.iter().filter(|s| **s >= 0.0).count();
+    if searched == 0 && !skipped.is_empty() {
+        bail!("None of the files could be read: {}", json_text(&skipped));
+    }
 
     // Best first. For a video, a match grows into a moment (start - end) over the neighbouring frames
     // that also match well, and frames inside a moment already found are skipped.
@@ -708,11 +786,39 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
         }
         board(&tiles, chosen.len().min(5), sheet, Some(query))?;
     }
-    let mut result = json!({ "query": query, "searched": candidates.len(), "matches": matches });
+    let mut result = json!({ "query": query, "searched": searched, "matches": matches });
     if let Some(sheet) = &options.sheet {
         result["sheet"] = json!(sheet);
     }
+    if searched == 1 {
+        result["note"] = json!("Only one picture was searched: a score only means something compared with other pictures' scores for the same words.");
+    }
+    if !skipped.is_empty() {
+        result["skipped"] = json!(skipped);
+    }
     answer(result)
+}
+
+// The frames of a video to search: one small frame from the middle of every `every` seconds, cached in
+// .joedit-cache/find (made again when the video changes).
+fn video_candidates(file: &str, every: f64, cache_root: &Path) -> Result<Vec<Candidate>> {
+    let length = video::info(file)?.duration;
+    let folder = cache_root.join(short_hash(&format!("{}|{}|{every}", resolve(file), modified_ms(file))));
+    if !folder.join("done").exists() {
+        fs::create_dir_all(&folder)?;
+        ffmpeg(&strings!["-i", file, "-vf", format!("fps=1/{every},scale=384:-2"), "-q:v", "3", file_in(&folder, "%05d.jpg")])?;
+        fs::write(folder.join("done"), "")?;
+    }
+    let mut frames: Vec<String> = fs::read_dir(&folder)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".jpg")).collect();
+    frames.sort();
+    let mut candidates = Vec::new();
+    for (n, name) in frames.iter().enumerate() {
+        let time = round((n as f64 + 0.5) * every);
+        if time < length {
+            candidates.push(Candidate { picture: file_in(&folder, name), file: file.to_string(), time: Some(time) });
+        }
+    }
+    Ok(candidates)
 }
 
 // ---------- Things and faces ----------
@@ -890,11 +996,17 @@ fn draw_things(canvas: &Canvas, canvas_width: f64, things: &[Thing], scale: f64,
             kinds.push(&thing.label);
         }
     }
+    let color_of = |thing: &Thing| COLORS[kinds.iter().position(|k| *k == thing.label).unwrap_or(0) % COLORS.len()];
     for thing in things {
-        let color = COLORS[kinds.iter().position(|k| *k == thing.label).unwrap_or(0) % COLORS.len()];
         let mut paint = Paint::default();
-        paint.set_anti_alias(true).set_style(PaintStyle::Stroke).set_stroke_width((canvas_width / 300.0).max(2.0) as f32).set_color(parse_color(color)?);
+        paint.set_anti_alias(true).set_style(PaintStyle::Stroke).set_stroke_width((canvas_width / 300.0).max(2.0) as f32).set_color(parse_color(color_of(thing))?);
         canvas.draw_rect(Rect::from_xywh((thing.x * scale) as f32, (thing.y * scale) as f32, (thing.width * scale) as f32, (thing.height * scale) as f32), &paint);
+    }
+    // Labels go on top of all the boxes. One that would cover another label moves down until it is clear,
+    // so busy scenes stay readable.
+    let mut placed: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for thing in things {
+        let color = color_of(thing);
         let size = js_round(canvas_width / 45.0).max(11.0);
         let label = if show_score { format!("{} {}%", thing.label, js_round(thing.score * 100.0)) } else { thing.label.clone() };
         let style = TextStyle {
@@ -905,7 +1017,20 @@ fn draw_things(canvas: &Canvas, canvas_width: f64, things: &[Thing], scale: f64,
             padding: Some(3.0),
             ..Default::default()
         };
-        draw_text(canvas, &label, thing.x * scale, (thing.y * scale - size - 6.0).max(0.0), &style)?;
+        let block = measure_text(&label, &style);
+        let x = thing.x * scale;
+        let mut y = (thing.y * scale - size - 6.0).max(0.0);
+        let covers = |y: f64, placed: &[(f64, f64, f64, f64)]| {
+            placed.iter().any(|&(px, py, pw, ph)| x < px + pw && px < x + block.width && y < py + ph && py < y + block.height)
+        };
+        for _ in 0..16 {
+            if !covers(y, &placed) {
+                break;
+            }
+            y += block.height + 2.0;
+        }
+        placed.push((x, y, block.width, block.height));
+        draw_text(canvas, &label, x, y, &style)?;
     }
     Ok(())
 }
@@ -1171,8 +1296,9 @@ pub fn things_over_time(input: &str, what: &[String], every: f64, min: Option<f6
 }
 
 /// Find faces (objects with what = ["face"]).
+/// min defaults to 0.7 (lower finds more faces, and more hands and patterns that only look like faces).
 pub fn faces(input: &str, options: &ObjectsOptions) -> Result<Answer> {
-    objects(input, &ObjectsOptions { what: Some(vec!["face".to_string()]), ..options.clone() })
+    objects(input, &ObjectsOptions { what: Some(vec!["face".to_string()]), min: options.min.or(Some(0.7)), ..options.clone() })
 }
 
 // ---------- Read text (OCR, Florence-2) ----------
@@ -1361,13 +1487,23 @@ pub fn read(input: &str, every: f64, draw: Option<&str>) -> Result<Answer> {
     let mut texts: Vec<ShownText> = Vec::new();
     let mut showing: HashMap<String, usize> = HashMap::new();
     let mut checked = 0;
+    // Reading is slow (about 2 s a frame), so a frame that looks the same as the last one read keeps its lines.
+    let mut last_read: Option<(Vec<u8>, Vec<TextLine>)> = None;
     for frame in read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(details.width.min(1280)), ..Default::default() })? {
         let frame = frame?;
         checked += 1;
         let scale = f64::from(details.width) / f64::from(frame.width);
         let time = round_to(frame.time, 3);
+        let lines = match &last_read {
+            Some((pixels, lines)) if same_picture(pixels, &frame.pixels, frame.width, frame.height) => lines.clone(),
+            _ => {
+                let lines = read_lines(&rgb_from(&frame.pixels), frame.width, frame.height)?;
+                last_read = Some((frame.pixels.clone(), lines.clone()));
+                lines
+            }
+        };
         let mut next: HashMap<String, usize> = HashMap::new();
-        for line in read_lines(&rgb_from(&frame.pixels), frame.width, frame.height)? {
+        for line in lines {
             let key = line.text.to_lowercase();
             match showing.get(&key).or_else(|| next.get(&key)).copied() {
                 Some(n) => {
@@ -1391,6 +1527,33 @@ pub fn read(input: &str, every: f64, draw: Option<&str>) -> Result<Answer> {
         showing = next;
     }
     answer(json!({ "every": every, "checked": checked, "texts": texts }))
+}
+
+/// True when two RGBA frames of the same size show the same picture: no 16x16 block of their brightness differs
+/// by more than a few steps on average. Video noise stays under that; a changed word or digit does not.
+pub fn same_picture(a: &[u8], b: &[u8], width: u32, height: u32) -> bool {
+    const BLOCK: usize = 16;
+    let (width, height) = (width as usize, height as usize);
+    if a.len() != b.len() || a.len() != width * height * 4 {
+        return false;
+    }
+    let luma = |p: &[u8]| (u32::from(p[0]) * 54 + u32::from(p[1]) * 183 + u32::from(p[2]) * 19) >> 8;
+    for top in (0..height).step_by(BLOCK) {
+        for left in (0..width).step_by(BLOCK) {
+            let (mut sum, mut count) = (0u32, 0u32);
+            for y in top..(top + BLOCK).min(height) {
+                for x in left..(left + BLOCK).min(width) {
+                    let i = (y * width + x) * 4;
+                    sum += luma(&a[i..i + 3]).abs_diff(luma(&b[i..i + 3]));
+                    count += 1;
+                }
+            }
+            if sum > 6 * count {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 // ---------- Index: one log of all the footage ----------
@@ -1448,12 +1611,13 @@ fn index_file(file: &str, every: f64, cache: &Path, parts: &[String]) -> Result<
         }
         if want("things", Some("objects")) {
             let found = objects(file, &checks)?;
+            // The same shape for pictures and videos: [{label, most, moments?}] (most: how many at once).
             let things = if kind == "picture" {
                 let mut counts: IndexMap<String, usize> = IndexMap::new();
                 for thing in found["things"].as_array().into_iter().flatten() {
                     *counts.entry(thing["label"].as_str().unwrap_or("").to_string()).or_default() += 1;
                 }
-                json!(counts)
+                json!(counts.into_iter().map(|(label, most)| json!({ "label": label, "most": most })).collect::<Vec<_>>())
             } else {
                 let seen: Vec<Value> = found["seen"]
                     .as_array()
@@ -1469,7 +1633,7 @@ fn index_file(file: &str, every: f64, cache: &Path, parts: &[String]) -> Result<
         if want("faces", Some("faces")) {
             let found = faces(file, &checks)?;
             let faces = if kind == "picture" {
-                found["count"].clone()
+                json!({ "most": found["count"].as_u64().unwrap_or(0) })
             } else {
                 let first = &found["seen"][0];
                 json!({ "most": first["most"].as_u64().unwrap_or(0), "moments": steady(moments_of(&first["moments"])) })
@@ -1515,7 +1679,12 @@ fn index_file(file: &str, every: f64, cache: &Path, parts: &[String]) -> Result<
             } else {
                 let words = path_string(cache.join(format!("{}.words.json", base_name(file))));
                 let said = listen::transcribe(file, &words, "base", "")?;
-                json!({ "language": said.language, "words": said.words, "text": said.text, "transcript": words })
+                // One word alone over music or a tone is usually the speech model hearing things ("You").
+                if said.words < 2 {
+                    json!({ "skipped": format!("too few words to trust (heard {})", json_text(&said.text.trim())) })
+                } else {
+                    json!({ "language": said.language, "words": said.words, "text": said.text, "transcript": words })
+                }
             };
             entry.insert("speech".into(), speech);
         }
@@ -1667,7 +1836,7 @@ pub fn commands() -> Commands {
         ),
         (
             "faces",
-            Command::new("faces <picture|video> [--min 0.6] [--every 1] [--draw boxes.png]  (needs: install faces)", |a| {
+            Command::new("faces <picture|video> [--min 0.7] [--every 1] [--draw boxes.png]  (needs: install faces)", |a| {
                 let options = ObjectsOptions { what: None, min: a.number("min")?, every: Some(optional_number_flag(a, "every", 1.0)?), draw: a.flag_string("draw") };
                 faces(&require_file(a.arg(0))?, &options)
             }),

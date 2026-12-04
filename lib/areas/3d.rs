@@ -72,13 +72,98 @@ pub struct RenderOptions {
     pub transparent: bool,      // see-through background (.png, .mov or .webm)
 }
 
+// Check the render settings before starting Blender.
+fn check_options(output: &str, options: &RenderOptions) -> Result<()> {
+    for (name, value, low, high) in [
+        ("width", options.width.unwrap_or(1920.0), 16.0, 8192.0),
+        ("height", options.height.unwrap_or(1080.0), 16.0, 8192.0),
+        ("fps", options.fps.unwrap_or(30.0), 1.0, 240.0),
+        ("duration", options.duration.unwrap_or(4.0), 0.01, 600.0),
+        ("frame", options.frame.unwrap_or(1.0), 1.0, 1e6),
+        ("samples", options.samples.unwrap_or(64.0), 1.0, 10000.0),
+    ] {
+        if !(low..=high).contains(&value) {
+            bail!("--{name} must be between {low} and {high}, got {}.", json_text(&value));
+        }
+    }
+    if options.transparent && !has_extension(output, &["png", "webp", "mov", "webm"]) {
+        bail!("--transparent needs an output that keeps see-through parts: .png, .webp, .mov or .webm (not .{}).", extension(output));
+    }
+    Ok(())
+}
+
+/// A font file for 3D text from a name: a .ttf/.otf/.ttc file, one of joEdit's fonts by family or file name
+/// ("Bebas Neue", "BebasNeue", "inter"), or a font installed on this computer by its file name ("Arial").
+pub fn font_file(name: &str) -> Result<String> {
+    if Path::new(name).is_file() {
+        return Ok(name.to_string());
+    }
+    let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let wanted = plain(name.trim_end_matches(".ttf").trim_end_matches(".otf"));
+    if let Some((file, _)) = FONT_FAMILIES.iter().find(|(file, family)| plain(family) == wanted || plain(file.trim_end_matches(".ttf")) == wanted) {
+        return Ok(path_string(FONTS.join(file)));
+    }
+    // Font folders: joEdit's, then the system's and the user's.
+    let mut folders = vec![FONTS.to_path_buf()];
+    if cfg!(target_os = "macos") {
+        folders.extend(["/System/Library/Fonts", "/Library/Fonts"].map(std::path::PathBuf::from));
+        folders.extend(std::env::var_os("HOME").map(|home| Path::new(&home).join("Library/Fonts")));
+    } else if cfg!(windows) {
+        folders.push(Path::new(&std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts"));
+        folders.extend(std::env::var_os("LOCALAPPDATA").map(|local| Path::new(&local).join("Microsoft\\Windows\\Fonts")));
+    } else {
+        folders.extend(["/usr/share/fonts", "/usr/local/share/fonts"].map(std::path::PathBuf::from));
+        folders.extend(std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/share/fonts")));
+    }
+    // Look through each folder (and the folders in it, a few levels down) for a font file with that name.
+    let mut pending: Vec<(std::path::PathBuf, u32)> = folders.into_iter().map(|f| (f, 0)).collect();
+    while let Some((folder, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < 3 {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            let file = path_string(&path);
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if has_extension(&file, &["ttf", "otf", "ttc"]) && (plain(&stem) == wanted || plain(&stem) == format!("{wanted}regular")) {
+                return Ok(file);
+            }
+        }
+    }
+    let ours: Vec<&str> = FONT_FAMILIES.iter().map(|(_, family)| *family).collect();
+    bail!("Unknown font \"{name}\". joEdit's fonts: {}. Or give the path of a .ttf or .otf file, or an installed font's file name.", ours.join(", "))
+}
+
+// Refuse text the font has no letters for (Arabic or Chinese in a Latin font would render as empty boxes).
+fn check_glyphs(text: &str, font: &str) -> Result<()> {
+    let bytes = std::fs::read(font).with_context(|| format!("Could not read the font {font}."))?;
+    let Some(typeface) = skia_safe::FontMgr::new().new_from_data(skia_safe::Data::new_copy(&bytes), None) else { bail!("{font} is not a font file.") };
+    let missing: String = text.chars().filter(|c| !c.is_whitespace() && typeface.unichar_to_glyph(*c as i32) == 0).collect();
+    if !missing.is_empty() {
+        let name = Path::new(font).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        bail!("The font {name} has no letters for \"{missing}\". Give --font with a font that has them (a .ttf/.otf file or an installed font's name).");
+    }
+    Ok(())
+}
+
 // Outputs that are one picture; anything else is a video.
 const PICTURE: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
 /// Render a Python scene script (it uses packs/blender/kit.py) to a picture or video. Answers what was rendered.
 /// A .png/.jpg/.webp output is one picture (frame `frame`); anything else is a video.
 pub fn render(script: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
+    render_with_view(script, output, options, "AgX")
+}
+
+// Render with a color view: "AgX" (Blender's default, soft film-like highlights) or "Standard" (colors exactly as
+// given, so a "#FFFFFF" backdrop is white and brand colors match 2D titles).
+fn render_with_view(script: &str, output: &str, options: &RenderOptions, view: &str) -> Result<Answer> {
     require_file(script)?;
+    check_options(output, options)?;
     let engine = options.engine.as_deref().unwrap_or("eevee");
     if !ENGINES.contains(&engine) {
         bail!("Unknown engine \"{engine}\". Engines: {}", ENGINES.join(", "));
@@ -112,7 +197,7 @@ pub fn render(script: &str, output: &str, options: &RenderOptions) -> Result<Ans
             &json!({
                 "script": path_string(std::path::absolute(script)?), "folder": path_string(&frame_folder), "width": width, "height": height,
                 "fps": fps, "frames": frames, "engine": engine, "samples": samples, "transparent": options.transparent,
-                "fonts": path_string(&*FONTS), "still": if still { still_frame } else { 0.0 }, "printed": path_string(&printed_file),
+                "fonts": path_string(&*FONTS), "still": if still { still_frame } else { 0.0 }, "printed": path_string(&printed_file), "view": view,
             }),
         )?;
         let run_py = LIB.join("packs").join("blender").join("run.py");
@@ -164,12 +249,13 @@ pub fn render(script: &str, output: &str, options: &RenderOptions) -> Result<Ans
     })
 }
 
-// A scene script written by joEdit (turntable, title) is rendered like any other.
+// A scene script written by joEdit (turntable, title) is rendered like any other, with exact colors (the
+// Standard view), so backdrops and brand colors match the 2D graphics they are cut with.
 fn render_generated(code: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
     with_temp_dir(|folder| {
         let script = file_in(folder, "scene.py");
         std::fs::write(&script, code)?;
-        render(&script, output, options)
+        render_with_view(&script, output, options, "Standard")
     })
 }
 
@@ -182,7 +268,8 @@ fn python_string(text: &str) -> String {
 /// For products, characters, generated models.
 pub fn turntable(model: &str, output: &str, options: &RenderOptions, background: Option<&str>, turns: f64) -> Result<Answer> {
     require_file(model)?;
-    let background = python_string(background.unwrap_or("#15151A"));
+    let [r, g, b, _] = color_rgba(background.unwrap_or("#15151A"))?;
+    let background = python_string(&format!("#{r:02X}{g:02X}{b:02X}"));
     let model = python_string(&path_string(std::path::absolute(model)?));
     let degrees = 360.0 * turns;
     let code = format!(
@@ -217,17 +304,50 @@ pub fn title(output: &str, options: &RenderOptions, title: &TitleOptions) -> Res
         bail!("Give the title with --text \"...\".");
     }
     let brand = load_brand(title.brand.as_deref())?;
-    let color = python_string(title.color.as_deref().unwrap_or(&brand.colors.primary));
-    let background = python_string(title.background.as_deref().unwrap_or(&brand.colors.background));
-    let (text, font) = (python_string(&title.text), python_string(title.font.as_deref().unwrap_or("BebasNeue")));
+    // Colors as hex (brand files and flags may use names or rgb(); Blender's kit reads "#RRGGBB").
+    let hex = |value: &str| -> Result<String> {
+        let [r, g, b, _] = color_rgba(value)?;
+        Ok(python_string(&format!("#{r:02X}{g:02X}{b:02X}")))
+    };
+    let color = hex(title.color.as_deref().unwrap_or(&brand.colors.primary))?;
+    let background = hex(title.background.as_deref().unwrap_or(&brand.colors.background))?;
+    let sub_color = hex(&brand.colors.text)?;
+    // Fonts: --font, else the brand's heading font (Bebas Neue when it has none, or one joEdit cannot find).
+    // The subtitle uses the brand's body font. An unknown --font is refused; text the font has no letters for too.
+    let mut warnings = Vec::new();
+    let mut brand_font = |family: &str, fallback: &str| -> Result<String> {
+        match font_file(family) {
+            Ok(file) => Ok(file),
+            Err(_) => {
+                warnings.push(format!("The brand font \"{family}\" was not found, so {fallback} is used."));
+                font_file(fallback)
+            }
+        }
+    };
+    let font = match title.font.as_deref() {
+        Some(font) => font_file(font)?,
+        None if title.brand.is_some() && !brand.fonts.heading.is_empty() => brand_font(&brand.fonts.heading, "Bebas Neue")?,
+        None => font_file("Bebas Neue")?,
+    };
+    let sub_font = if title.brand.is_some() && !brand.fonts.body.is_empty() { brand_font(&brand.fonts.body, "Montserrat")? } else { font_file("Montserrat")? };
+    check_glyphs(&title.text, &font)?;
+    let (text, font) = (python_string(&title.text), python_string(&font));
     let subtitle = match &title.subtitle {
-        Some(subtitle) if !subtitle.is_empty() => format!(
-            r##"
-sub = text3d({}, size=0.32 * scale, depth=0.04, bevel=0.005, font="Montserrat",
-             material=material("#FFFFFF", rough=0.5))
+        Some(subtitle) if !subtitle.trim().is_empty() => {
+            check_glyphs(subtitle, &sub_font)?;
+            format!(
+                r##"
+sub = text3d({}, size=0.32 * scale, depth=0.04, bevel=0.005, font={},
+             material=material({sub_color}, rough=0.5))
+# A long subtitle is made smaller to fit the frame too.
+bpy.context.view_layer.update()
+sub_fit = min(1, 0.85 * visible / max(sub.dimensions.x, 0.01))
+sub.scale = (sub_fit, sub_fit, sub_fit)
 keyframe(sub, "location", {{seconds(0.9): (0, -0.2, -0.5), seconds(1.7): (0, -0.2, 0.32)}})"##,
-            python_string(subtitle)
-        ),
+                python_string(subtitle),
+                python_string(&sub_font)
+            )
+        }
         _ => String::new(),
     };
     let code = format!(
@@ -254,7 +374,11 @@ keyframe(title, "rotation_euler", {{1: (90, 0, -40), landed: (90, 0, 0)}})
 "#
     );
     let options = RenderOptions { duration: options.duration.or(Some(4.0)), ..options.clone() };
-    render_generated(&code, output, &options)
+    let mut result = render_generated(&code, output, &options)?;
+    if !warnings.is_empty() {
+        result.insert("warnings".into(), json!(warnings));
+    }
+    Ok(result)
 }
 
 // ---------- Commands ----------
@@ -296,7 +420,7 @@ pub fn commands() -> Commands {
             "title",
             Command::new(
                 format!(
-                    "title <output.mp4|.png> --text \"TITLE\" [--subtitle \"...\"] [--color \"#7C5CFF\"] [--background \"#0B0B0F\"] [--font BebasNeue] [--brand brand.json] [--duration 4] [--frame 60] {RENDER_FLAGS}"
+                    "title <output.mp4|.png> --text \"TITLE\" [--subtitle \"...\"] [--color \"#7C5CFF\"] [--background \"#0B0B0F\"] [--font \"Bebas Neue\"] [--brand brand.json] [--duration 4] [--frame 60] {RENDER_FLAGS}"
                 ),
                 |a| {
                     if a.arg(0).is_empty() {
