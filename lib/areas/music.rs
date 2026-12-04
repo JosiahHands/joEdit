@@ -1266,9 +1266,11 @@ fn soundfont_lists(bytes: &[u8]) -> Lists<'_> {
         .collect()
 }
 
-// A .sf3 file: a SoundFont whose samples are Ogg Vorbis.
+// A .sf3 file: a SoundFont with samples compressed as Ogg Vorbis (marked in their sample headers; some may stay PCM).
 fn is_sf3(bytes: &[u8]) -> bool {
-    soundfont_lists(bytes).iter().filter(|(kind, _)| kind == b"sdta").flat_map(|(_, chunks)| chunks).any(|(id, data)| id == b"smpl" && data.starts_with(b"OggS"))
+    let lists = soundfont_lists(bytes);
+    let headers = lists.iter().filter(|(kind, _)| kind == b"pdta").flat_map(|(_, chunks)| chunks).find(|(id, _)| id == b"shdr");
+    headers.is_some_and(|(_, data)| data.chunks_exact(46).any(|record| u16::from_le_bytes([record[44], record[45]]) & 0x10 != 0))
 }
 
 // Decode one Ogg Vorbis sample to 16-bit numbers (the first channel).
@@ -1303,7 +1305,9 @@ fn decode_vorbis(ogg: &[u8]) -> Result<Vec<i16>> {
 }
 
 // Unpack a .sf3 into a .sf2: decode each sample, lay them one after another (46 silent samples between, as the
-// SoundFont format asks), and point the sample headers at them. In .sf3 the loop points count from the sample's start.
+// SoundFont format asks), and point the sample headers at them. A .sf3 can also keep some samples uncompressed (16-bit
+// PCM, as in a .sf2): those are copied as they are and moved with the others. A compressed sample's start and end count
+// bytes and its loop points count from its start; an uncompressed one counts 16-bit samples from the data's start.
 fn sf3_to_sf2(bytes: &[u8]) -> Result<Vec<u8>> {
     let lists = soundfont_lists(bytes);
     let list = |kind: &[u8; 4]| lists.iter().find(|(k, _)| k == kind).map(|(_, chunks)| chunks);
@@ -1347,8 +1351,18 @@ fn sf3_to_sf2(bytes: &[u8]) -> Result<Vec<u8>> {
     for (record, samples) in new_headers.chunks_exact_mut(46).zip(decoded) {
         let kind = u16::from_le_bytes([record[44], record[45]]);
         let (loop_start, loop_end) = (word(record, 28), word(record, 32));
+        let (start, end) = (word(record, 20), word(record, 24));
+        // The sample's 16-bit numbers, and its loop points counted from its start.
+        let sample = match samples {
+            Some(samples) => Some((samples, loop_start, loop_end)),
+            None if kind & 0x10 == 0 && start < end && end as usize * 2 <= ogg.len() => {
+                let pcm = ogg[start as usize * 2..end as usize * 2].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                Some((pcm, loop_start.saturating_sub(start), loop_end.saturating_sub(start)))
+            }
+            None => None,
+        };
         let mut place = [0u32; 4]; // start, end, loop start, loop end in the new sample data
-        if let Some(samples) = samples {
+        if let Some((samples, loop_start, loop_end)) = sample {
             let first = wave.len() as u32;
             let last = first + samples.len() as u32;
             wave.extend(samples);
@@ -1387,7 +1401,8 @@ fn sf3_to_sf2(bytes: &[u8]) -> Result<Vec<u8>> {
 fn synthesize(midi: &[u8], seconds: f64, sounds: Option<&str>) -> Result<sound::Channels> {
     let bank = sound_bank(&soundfont(sounds)?)?;
     let mut settings = rustysynth::SynthesizerSettings::new(RATE as i32);
-    settings.maximum_polyphony = 256; // the most notes rustysynth plays at once
+    settings.maximum_polyphony = 256; // voices ready at the start
+    settings.auto_allocate_voices = true; // more are added when needed: no limit on notes playing at once
     let synthesizer = rustysynth::Synthesizer::new(&bank, &settings)?;
     let song = Arc::new(rustysynth::MidiFile::new(&mut Cursor::new(midi))?);
     let mut sequencer = rustysynth::MidiFileSequencer::new(synthesizer);

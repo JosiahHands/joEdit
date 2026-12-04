@@ -45,6 +45,24 @@ fn speak_with_kokoro_in_english_and_spanish() {
 }
 
 #[test]
+fn a_missing_espeak_language_file_is_written_again_so_speech_stays_the_same() {
+    if !has_model("kokoro") {
+        return skip("kokoro model not installed");
+    }
+    let text = "O cidadão português comeu pão.";
+    let first = ok_json(&["voice", "speak", &file("pt-first.wav"), "--text", text, "--voice", "pf_dora"]);
+    // The system cleaned an old file out of the espeak-ng data (its Brazilian Portuguese settings).
+    let data = std::env::temp_dir().join("joedit-espeak-ng-data-0.3.0");
+    let language_file = data.join("lang").join("roa").join("pt-BR");
+    assert!(language_file.exists(), "{}", language_file.display());
+    std::fs::remove_file(&language_file).unwrap();
+    let again = ok_json(&["voice", "speak", &file("pt-again.wav"), "--text", text, "--voice", "pf_dora"]);
+    assert!(language_file.exists());
+    assert_eq!(again["duration"], first["duration"]);
+    assert_eq!(std::fs::read(file("pt-again.wav")).unwrap(), std::fs::read(file("pt-first.wav")).unwrap());
+}
+
+#[test]
 fn speak_with_kokoro_says_the_words_with_word_times() {
     if !has_model("kokoro") || !has_whisper() {
         return skip("kokoro or whisper model not installed");

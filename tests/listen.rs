@@ -27,6 +27,49 @@ fn subtitles_turns_a_transcript_into_srt_and_vtt_files() {
 }
 
 #[test]
+fn subtitle_lines_count_characters_like_javascript() {
+    // An emoji is 2 UTF-16 units in JavaScript's .length: "😀😀😀😀 abc" is 12 long, over --max-chars 10.
+    let words = json!({ "words": [
+        { "word": "😀😀😀😀", "start": 0.0, "end": 0.4 }, { "word": "abc", "start": 0.5, "end": 0.9 },
+    ] });
+    fs::write(file("emoji-words.json"), words.to_string()).unwrap();
+    let result = ok_json(&["listen", "subtitles", &file("emoji-words.json"), &file("emoji.srt"), "--max-chars", "10"]);
+    assert_eq!(result["lines"], 2);
+    let result = ok_json(&["listen", "subtitles", &file("emoji-words.json"), &file("emoji.srt"), "--max-chars", "12"]);
+    assert_eq!(result["lines"], 1);
+}
+
+#[test]
+fn speakers_keeps_every_field_of_the_given_words() {
+    if !has_model("speakers") {
+        return skip("speakers model not installed");
+    }
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=3", &file("hum.wav")]);
+    let transcript = json!({
+        "language": "en",
+        "text": "One two three",
+        "words": [
+            { "word": "One", "start": 0.2, "end": 0.8, "confidence": 0.91, "id": 7 },
+            { "word": "two", "start": 0.9, "end": 1.5, "confidence": 0.5, "id": 8 },
+            { "word": "three", "start": 1.6, "end": 2.4, "confidence": 0.75, "id": 9, "note": "kept" },
+        ],
+        "segments": [{ "start": 0.2, "end": 2.4, "text": "One two three" }],
+    });
+    fs::write(file("hum-words.json"), transcript.to_string()).unwrap();
+    ok_json(&["listen", "speakers", &file("hum.wav"), &file("hum-speakers.json"), "--transcript", &file("hum-words.json")]);
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("hum-speakers.json")).unwrap()).unwrap();
+    let words = saved["words"].as_array().unwrap();
+    assert_eq!(words.len(), 3);
+    for (word, given) in words.iter().zip(transcript["words"].as_array().unwrap()) {
+        for (key, value) in given.as_object().unwrap() {
+            assert_eq!(&word[key], value, "{key} in {word}");
+        }
+        assert_eq!(word["speaker"], "S1");
+    }
+    assert_eq!(saved["language"], "en");
+}
+
+#[test]
 fn wave_and_spectrum_make_pictures() {
     setup();
     ok(&["listen", "wave", &file("gap.wav"), &file("wave.png"), "--width", "800", "--height", "200"]);

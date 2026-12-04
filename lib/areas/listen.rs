@@ -622,7 +622,8 @@ pub fn word_groups(words: &[Word], max_chars: usize) -> Vec<Vec<Word>> {
     let mut groups = Vec::new();
     let mut current: Vec<Word> = Vec::new();
     for word in words {
-        let length = current.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ").chars().count() + word.word.chars().count() + 1;
+        // Lengths count like JavaScript's .length (UTF-16 units: an emoji counts 2), as captions always have.
+        let length = current.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ").encode_utf16().count() + word.word.encode_utf16().count() + 1;
         let previous = current.last();
         let pause = previous.map(|p| word.start - p.end).unwrap_or(0.0);
         let sentence_ended = previous.is_some_and(|p| ends_sentence(&p.word));
@@ -1961,17 +1962,22 @@ pub fn speakers(input: &str, output: &str, options: &SpeakersOptions) -> Result<
         _ => Vec::new(),
     };
     // Long sentences are split into pieces of up to 8 s (a speaker can change inside a long run of words).
+    // places[n] holds where piece n's words are in the transcript's "words" (to save them with all their fields).
     let mut pieces: Vec<Vec<Word>> = Vec::new();
+    let mut places: Vec<Vec<usize>> = Vec::new();
     for segment in &segments {
-        let mut current: Vec<Word> = Vec::new();
-        for word in all_words.iter().filter(|w| w.start >= segment.start - 0.01 && w.end <= segment.end + 0.01) {
+        let (mut current, mut current_places): (Vec<Word>, Vec<usize>) = (Vec::new(), Vec::new());
+        for (place, word) in all_words.iter().enumerate().filter(|(_, w)| w.start >= segment.start - 0.01 && w.end <= segment.end + 0.01) {
             if !current.is_empty() && word.end - current[0].start > 8.0 {
                 pieces.push(std::mem::take(&mut current));
+                places.push(std::mem::take(&mut current_places));
             }
             current.push(word.clone());
+            current_places.push(place);
         }
         if !current.is_empty() {
             pieces.push(current);
+            places.push(current_places);
         }
     }
     if pieces.is_empty() {
@@ -2036,12 +2042,23 @@ pub fn speakers(input: &str, output: &str, options: &SpeakersOptions) -> Result<
         who[n] = Some(named.first().and_then(|(m, _)| who[*m].clone()).unwrap_or_else(|| "S1".to_string()));
     }
     let who: Vec<String> = who.into_iter().map(Option::unwrap_or_default).collect();
-    // Save: every piece becomes a segment with its speaker, and every word knows its speaker.
+    // Save: every piece becomes a segment with its speaker, and every word knows its speaker (keeping all its other
+    // fields, such as a confidence or an id, like { ...word, speaker }).
     let segments: Vec<Value> =
         pieces.iter().zip(&who).map(|(p, speaker)| json!({ "start": start(p), "end": end(p), "speaker": speaker, "text": p.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ") })).collect();
-    let words: Vec<Word> = pieces.iter().zip(&who).flat_map(|(p, speaker)| p.iter().map(move |w| Word { speaker: Some(speaker.clone()), ..w.clone() })).collect();
+    let given = transcript["words"].as_array().cloned().unwrap_or_default();
+    let words: Vec<Value> = places
+        .iter()
+        .zip(&who)
+        .flat_map(|(p, speaker)| p.iter().map(move |&place| (place, speaker)))
+        .map(|(place, speaker)| {
+            let mut word = given[place].clone();
+            word["speaker"] = json!(speaker);
+            word
+        })
+        .collect();
     if let Value::Object(fields) = &mut transcript {
-        fields.insert("words".into(), serde_json::to_value(&words)?);
+        fields.insert("words".into(), Value::Array(words));
         fields.insert("segments".into(), Value::Array(segments));
     }
     std::fs::write(output, json_pretty(&transcript))?;
