@@ -18,7 +18,7 @@
      :: Windows Command Prompt
      powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.ps1 | iex"
      ```
-   - **Zip:** download `joEdit-<your system>.zip` from [Releases](https://github.com/JosiahHands/joEdit/releases/latest) and unzip it. To update later, run `joEdit/joedit update`.
+   - **Zip:** download yours from [Releases](https://github.com/JosiahHands/joEdit/releases/latest) (`joEdit.zip` for Windows, `joEdit-macos-arm64.zip`, `joEdit-linux-x64.zip` or `joEdit-linux-arm64.zip`) and unzip it: you get a `joEdit` folder. To update later, run `joEdit/joedit update`.
 
    Either way, updating keeps your installed AI models, assets and packs. To build from source instead: install Rust, then `cargo build --release` in `lib/`.
 2. **Let your agent set it up.** Paste this into your AI CLI, from the folder that holds `joEdit/`:

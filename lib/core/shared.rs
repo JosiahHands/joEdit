@@ -2641,13 +2641,14 @@ pub fn install(name: &str, extra: &str) -> Result<Answer> {
 /// Where releases are published.
 pub const RELEASES: &str = "https://github.com/JosiahHands/joEdit/releases";
 
-/// The name of this system's release zip: joEdit-<platform>.zip.
-pub fn release_platform() -> Option<&'static str> {
+/// This system's release zip. Each holds a joEdit/ folder, except Windows': there it is joEdit.zip with the files at
+/// its top, because Windows' "Extract All" names the folder after the zip (so every system unzips to joEdit/).
+pub fn release_zip() -> Option<&'static str> {
     Some(match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "macos-arm64",
-        ("linux", "x86_64") => "linux-x64",
-        ("linux", "aarch64") => "linux-arm64",
-        ("windows", "x86_64") => "windows-x64",
+        ("macos", "aarch64") => "joEdit-macos-arm64.zip",
+        ("linux", "x86_64") => "joEdit-linux-x64.zip",
+        ("linux", "aarch64") => "joEdit-linux-arm64.zip",
+        ("windows", "x86_64") => "joEdit.zip",
         _ => return None,
     })
 }

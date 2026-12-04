@@ -60,11 +60,19 @@ jobs:
           mkdir -p dist/joEdit/libs
           cp -r lib/libs/fonts lib/libs/raylib lib/libs/ffmpeg lib/libs/gl-transitions lib/libs/three dist/joEdit/libs/
           find dist/joEdit -name __pycache__ -prune -exec rm -rf {} +
-          cd dist && 7z a -tzip "joEdit-${{ matrix.name }}.zip" joEdit > /dev/null
+          # Every system unzips to joEdit/: macOS and Linux zips hold a joEdit/ folder; Windows' "Extract All" names
+          # the folder after the zip, so the Windows zip is joEdit.zip with the files at its top.
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            (cd dist/joEdit && 7z a -tzip ../joEdit.zip . > /dev/null)
+            echo "ZIP=joEdit.zip" >> "$GITHUB_ENV"
+          else
+            (cd dist && 7z a -tzip "joEdit-${{ matrix.name }}.zip" joEdit > /dev/null)
+            echo "ZIP=joEdit-${{ matrix.name }}.zip" >> "$GITHUB_ENV"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: joEdit-${{ matrix.name }}
-          path: dist/joEdit-${{ matrix.name }}.zip
+          path: dist/${{ env.ZIP }}
 
   release:
     needs: [version, build]

@@ -412,15 +412,16 @@ pub fn update(check: bool) -> Result<Answer> {
     if !available {
         return answer(json!({ "from": VERSION, "to": VERSION, "updated": false, "changedPacks": [], "note": format!("joEdit {VERSION} is the newest release.") }));
     }
-    let Some(system) = release_platform() else { bail!("There is no joEdit release for {} {}.", platform(), arch()) };
+    let Some(zip_name) = release_zip() else { bail!("There is no joEdit release for {} {}.", platform(), arch()) };
     let work = LIB.join(".update");
     remove_folder(&work);
     fs::create_dir_all(&work)?;
     let zip = work.join("joEdit.zip");
-    eprintln!("Downloading joEdit {latest} for {system}");
-    download(&format!("{RELEASES}/latest/download/joEdit-{system}.zip"), &zip)?;
+    eprintln!("Downloading joEdit {latest} ({zip_name})");
+    download(&format!("{RELEASES}/latest/download/{zip_name}"), &zip)?;
     unzip(&zip, &work.join("new"))?;
-    let new = work.join("new").join("joEdit");
+    // The zip holds a joEdit/ folder, or (Windows) the files themselves.
+    let new = if work.join("new").join("joEdit").is_dir() { work.join("new").join("joEdit") } else { work.join("new") };
     if !new.join("packs").join("joedit_pack.py").exists() {
         bail!("The download is not a joEdit release (no joEdit/packs/joedit_pack.py inside).");
     }

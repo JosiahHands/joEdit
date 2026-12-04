@@ -15,16 +15,17 @@ if (Test-Path (Join-Path $dir "Cargo.toml")) {
 }
 
 # Download the newest release into a temporary folder.
-$url = "https://github.com/JosiahHands/joEdit/releases/latest/download/joEdit-windows-x64.zip"
+$url = if ($env:JOEDIT_URL) { $env:JOEDIT_URL } else { "https://github.com/JosiahHands/joEdit/releases/latest/download/joEdit.zip" }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("joEdit-" + [Guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
   Write-Host "Downloading $url"
   Invoke-WebRequest -Uri $url -OutFile (Join-Path $tmp "joEdit.zip") -UseBasicParsing
-  Expand-Archive -Path (Join-Path $tmp "joEdit.zip") -DestinationPath $tmp
+  # The Windows zip holds the files themselves (so Explorer's "Extract All" makes a joEdit folder).
+  $new = Join-Path $tmp "joEdit"
+  Expand-Archive -Path (Join-Path $tmp "joEdit.zip") -DestinationPath $new
 
   # Check the download before touching anything.
-  $new = Join-Path $tmp "joEdit"
   foreach ($part in "joedit.exe", "libs", "packs\joedit_pack.py") {
     if (-not (Test-Path (Join-Path $new $part))) { throw "The download is not a complete joEdit release: nothing was changed." }
   }
