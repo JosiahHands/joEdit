@@ -489,7 +489,8 @@ struct SoundInfo {
 fn sound_info(sound: &str, fps: f64) -> Result<SoundInfo> {
     let levels = listen::levels(sound, fps)?;
     Ok(match listen::beats(sound, 4) {
-        Ok(beat) => SoundInfo { bpm: Some(beat.bpm), beats: beat.beats, levels },
+        Ok(beat) if beat.bpm > 0.0 => SoundInfo { bpm: Some(beat.bpm), beats: beat.beats, levels },
+        Ok(_) => SoundInfo { bpm: None, beats: Vec::new(), levels }, // silence or speech: no beat
         Err(_) => SoundInfo { bpm: None, beats: Vec::new(), levels },
     })
 }
