@@ -134,7 +134,7 @@ fn layers_move_by_keyframes_and_follow_a_tracked_thing() {
 #[test]
 fn scene_fx_with_keyframed_amount_and_a_gpu_transition() {
     if !has_raylib() {
-        return skip("raylib not included for this system");
+        return skip("no GPU raylib can start (raylib missing, or no display)");
     }
     let dir = folder("movie-gpu", &[]);
     let movie = write(

@@ -20,7 +20,7 @@ static FX_FILES: LazyLock<()> = LazyLock::new(|| {
 
 fn fx_files() -> bool {
     if !has_raylib() {
-        skip("raylib not included for this system");
+        skip("no GPU raylib can start (raylib missing, or no display)");
         return false;
     }
     LazyLock::force(&FX_FILES);
@@ -54,7 +54,7 @@ fn raylib_is_included_for_every_system_and_missing_driver_functions_are_explaine
 #[test]
 fn list_names_the_effects_and_about_80_transitions() {
     if !has_raylib() {
-        return skip("raylib not included for this system");
+        return skip("no GPU raylib can start (raylib missing, or no display)");
     }
     let all = ok_json(&["fx", "list"]);
     let (effects, transitions) = (all["count"]["effects"].as_u64().unwrap(), all["count"]["transitions"].as_u64().unwrap());

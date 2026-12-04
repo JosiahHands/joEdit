@@ -61,9 +61,23 @@ pub fn run_ffmpeg(args: &[&str]) {
 
 // ---------- What this computer has ----------
 
-/// GPU effects need raylib (included in lib/libs/raylib for macOS, Windows x64 and Linux).
+/// GPU effects need raylib (included in lib/libs/raylib for macOS, Windows x64 and Linux) and a GPU it can start
+/// (CI machines and servers without a display have none). Tried once with a tiny picture.
 pub fn has_raylib() -> bool {
-    fx::raylib_file(platform(), arch()).exists()
+    static GPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GPU.get_or_init(|| {
+        if !fx::raylib_file(platform(), arch()).exists() {
+            return false;
+        }
+        let folder = std::env::temp_dir().join(format!("joedit-gpu-check-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let still = folder.join("still.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 100, 50, 255])).save(&still).unwrap();
+        let out = folder.join("out.png");
+        let works = cli(&["fx", "apply", still.to_str().unwrap(), out.to_str().unwrap(), "--effect", "invert"]).code == 0;
+        let _ = std::fs::remove_dir_all(&folder);
+        works
+    })
 }
 
 /// Graphics HTML tests need Chrome.

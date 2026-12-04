@@ -253,7 +253,7 @@ fn depth_makes_a_near_white_far_black_map() {
 #[test]
 fn parallax_moves_near_parts_more_than_far_parts() {
     if !has_raylib() {
-        return skip("raylib not found");
+        return skip("no GPU raylib can start (raylib missing, or no display)");
     }
     setup();
     // A hand-made depth map: the top half is near (white), the bottom half far (black).
