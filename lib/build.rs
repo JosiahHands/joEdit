@@ -71,7 +71,7 @@ fn fetch_ffmpeg(folder: &Path) -> Result<(), String> {
     let stamp = folder.join("VERSION");
     let wanted = format!("jellyfin-ffmpeg {RELEASE} {asset}");
     let ready = ["ffmpeg", "ffprobe"].iter().all(|name| folder.join(format!("{name}{exe}")).exists());
-    if ready && fs::read_to_string(&stamp).is_ok_and(|text| text.trim() == wanted) {
+    if ready && fs::read_to_string(&stamp).is_ok_and(|text| text.lines().next() == Some(wanted.as_str())) {
         return Ok(());
     }
 

@@ -59,6 +59,11 @@ fn a_file_can_be_edited_in_place() {
     let result = ok_json(&["video", "trim", &file("inplace.mp4"), &file("inplace.mp4"), "--start", "0", "--end", "1"]);
     near(result["made"]["duration"].as_f64().unwrap(), 1.0, 0.15);
     near(joedit::areas::video::info(&file("inplace.mp4")).unwrap().duration, 1.0, 0.15);
+    // The same file written another way ("sub/../inplace.mp4") is still an in-place edit, never a half-read input.
+    fs::create_dir_all(file("sub")).unwrap();
+    let other_way = format!("{}/sub/../inplace.mp4", file("").trim_end_matches(['/', '\\']));
+    let result = ok_json(&["video", "trim", &file("inplace.mp4"), &other_way, "--start", "0", "--end", "0.5"]);
+    near(result["made"]["duration"].as_f64().unwrap(), 0.5, 0.15);
 }
 
 #[test]

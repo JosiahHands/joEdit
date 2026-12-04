@@ -10,7 +10,7 @@ dir="${JOEDIT_DIR:-$PWD/joEdit}"
 # Which build fits this computer.
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) platform=macos-arm64 ;;
-  Darwin-x86_64) platform=macos-x64 ;;
+  Darwin-x86_64) echo "joEdit needs a Mac with Apple Silicon (its AI engine has no Intel Mac build)." >&2; exit 1 ;;
   Linux-x86_64) platform=linux-x64 ;;
   Linux-aarch64 | Linux-arm64) platform=linux-arm64 ;;
   *) echo "joEdit has no build for $(uname -s) $(uname -m)." >&2; exit 1 ;;
@@ -37,12 +37,30 @@ else
   python3 -m zipfile -e "$tmp/joEdit.zip" "$tmp"
 fi
 
-# Put it in place. The program's own folders are replaced whole, so no old files stay behind;
-# everything else in the folder (installed models, assets, packs, jobs) is left alone.
+# Check the download before touching anything.
+new="$tmp/joEdit"
+if [ ! -x "$new/joedit" ] || [ ! -d "$new/libs" ] || [ ! -f "$new/packs/joedit_pack.py" ]; then
+  echo "The download is not a complete joEdit release: nothing was changed." >&2
+  exit 1
+fi
+
+# Put it in place. The program's own parts are swapped whole (the old ones are kept until the new ones are in,
+# and put back if anything fails), so no old files stay behind. Everything else in the folder (installed models,
+# assets, packs, jobs) is left alone.
 if [ -x "$dir/joedit" ]; then action=Updated; else action=Installed; fi
-mkdir -p "$dir"
-rm -rf "$dir/libs" "$dir/packs"
-cp -R "$tmp/joEdit/." "$dir/"
+mkdir -p "$dir" "$tmp/old"
+parts="joedit libs packs AGENTS.md LICENSE"
+restore() {
+  for part in $parts; do
+    if [ -e "$tmp/old/$part" ]; then rm -rf "${dir:?}/$part"; mv "$tmp/old/$part" "$dir/$part"; fi
+  done
+  echo "The update failed: the joEdit that was there is back." >&2
+  exit 1
+}
+for part in $parts; do
+  if [ -e "$dir/$part" ]; then mv "$dir/$part" "$tmp/old/$part" || restore; fi
+  if [ -e "$new/$part" ]; then cp -R "$new/$part" "$dir/$part" || restore; fi
+done
 chmod +x "$dir/joedit" "$dir"/libs/ffmpeg/* 2> /dev/null || true
 
 echo "$action joEdit in $dir"

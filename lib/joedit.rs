@@ -424,38 +424,20 @@ pub fn update(check: bool) -> Result<Answer> {
     if !new.join("packs").join("joedit_pack.py").exists() {
         bail!("The download is not a joEdit release (no joEdit/packs/joedit_pack.py inside).");
     }
+    let exe = std::env::current_exe()?;
+    let program = new.join(exe_name("joedit"));
+    if !program.exists() || !new.join("libs").is_dir() {
+        bail!("The download is missing the joedit program or libs/: nothing was changed.");
+    }
     // Installed packs whose Python needs changed: they must be installed again.
     let lock = |folder: &Path, name: &str| fs::read(folder.join("packs").join(name).join("uv.lock")).ok();
     let changed: Vec<String> = list_packs().into_iter().filter(|p| p.installed && lock(&LIB, &p.name) != lock(&new, &p.name)).map(|p| p.name).collect();
-    // The new folders replace the old ones (moved aside first, deleted at the end).
-    for folder in ["libs", "packs"] {
-        if LIB.join(folder).exists() {
-            fs::rename(LIB.join(folder), work.join(format!("old-{folder}")))?;
-        }
-        fs::rename(new.join(folder), LIB.join(folder))?;
-    }
-    for file in ["AGENTS.md", "LICENSE"] {
-        if new.join(file).exists() {
-            fs::copy(new.join(file), LIB.join(file))?;
-        }
-    }
-    // The program: Windows cannot replace a running program, but it can rename it (the old one is deleted next start).
-    let exe = std::env::current_exe()?;
-    let program = new.join(exe_name("joedit"));
-    if program.exists() {
-        let incoming = exe.with_file_name(exe_name("joedit.new"));
-        fs::copy(&program, &incoming)?;
-        if cfg!(windows) {
-            let old = exe.with_file_name("joedit.old.exe");
-            let _ = fs::remove_file(&old);
-            fs::rename(&exe, &old)?;
-        }
-        fs::rename(&incoming, &exe)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
-        }
+    // The new program goes next to the old one first, so a full disk fails here, before anything changed.
+    let incoming = exe.with_file_name(exe_name("joedit.new"));
+    fs::copy(&program, &incoming)?;
+    if let Err(error) = swap_in(&new, &work, &exe, &incoming) {
+        let _ = fs::remove_file(&incoming);
+        bail!("The update failed and joEdit {VERSION} was put back: {error:#}");
     }
     remove_folder(&work);
     let mut made = answer(json!({ "from": VERSION, "to": latest, "updated": true, "changedPacks": changed }))?;
@@ -464,6 +446,49 @@ pub fn update(check: bool) -> Result<Answer> {
         made.insert("next".into(), json!(format!("These packs changed; install them again: {}", again.join("  "))));
     }
     Ok(made)
+}
+
+// Move the new libs/, packs/, AGENTS.md, LICENSE and program into place. The old ones are moved aside first,
+// and put back if any step fails, so joEdit is never left half updated.
+fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> Result<()> {
+    let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new(); // (where it was, where it is kept)
+    let result = (|| -> Result<()> {
+        for name in ["libs", "packs", "AGENTS.md", "LICENSE"] {
+            if !new.join(name).exists() {
+                continue;
+            }
+            let (place, kept) = (LIB.join(name), work.join(format!("old-{name}")));
+            if place.exists() {
+                fs::rename(&place, &kept)?;
+                moved.push((place.clone(), kept));
+            }
+            fs::rename(new.join(name), &place)?;
+        }
+        // The program: Windows cannot replace a running program, but it can rename it (the old one is deleted next start).
+        let kept = exe.with_file_name(exe_name("joedit.old"));
+        let _ = fs::remove_file(&kept);
+        fs::rename(exe, &kept)?;
+        moved.push((exe.to_path_buf(), kept.clone()));
+        fs::rename(incoming, exe)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(exe, fs::Permissions::from_mode(0o755))?;
+            let _ = fs::remove_file(&kept); // a running program can be deleted on macOS and Linux
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for (place, kept) in moved.iter().rev() {
+            if place.is_dir() {
+                remove_folder(place);
+            } else {
+                let _ = fs::remove_file(place);
+            }
+            let _ = fs::rename(kept, place);
+        }
+    }
+    result
 }
 
 // ---------- the CLI ----------

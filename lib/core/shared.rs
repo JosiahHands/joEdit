@@ -87,6 +87,15 @@ fn find_lib() -> PathBuf {
 }
 
 /// A program's file name on this system ("ffmpeg" → "ffmpeg.exe" on Windows).
+/// True when two paths name the same existing file ("a.mp4", "sub/../a.mp4", a link to it, or other letter case
+/// on systems that ignore case).
+pub fn same_file(a: &str, b: &str) -> bool {
+    match (dunce::canonicalize(a), dunce::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub fn exe_name(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
 }
@@ -1630,9 +1639,8 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
                 fs::create_dir_all(folder)?;
             }
             // Editing a file in place: write to a temporary file next to it, then swap.
-            let target = std::path::absolute(output)?;
             let inputs = &args.positional[..args.positional.len() - 1];
-            if inputs.iter().any(|input| std::path::absolute(input).is_ok_and(|p| p == target)) {
+            if inputs.iter().any(|input| same_file(input, output)) {
                 let folder = Path::new(output).parent().unwrap_or(Path::new(""));
                 let name = Path::new(output).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let path = path_string(folder.join(format!(".joedit-{}-{name}", now_ms())));
@@ -1981,7 +1989,7 @@ fn find_hardware() -> Hardware {
     let ram_gb = gb(system.total_memory() as f64);
     // Free RAM is left out on macOS, where it counts only never-used memory (the system frees cache as needed).
     let free_ram_gb = if cfg!(target_os = "macos") { None } else { Some(gb(system.available_memory() as f64)) };
-    let lib = LIB.canonicalize().unwrap_or_else(|_| LIB.clone());
+    let lib = dunce::canonicalize(&*LIB).unwrap_or_else(|_| LIB.clone());
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let disk = disks.list().iter().filter(|d| lib.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len());
     let disk_free_gb = gb(disk.map(|d| d.available_space()).unwrap_or(0) as f64);
@@ -2611,7 +2619,6 @@ pub const RELEASES: &str = "https://github.com/JosiahHands/joEdit/releases";
 pub fn release_platform() -> Option<&'static str> {
     Some(match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "macos-arm64",
-        ("macos", "x86_64") => "macos-x64",
         ("linux", "x86_64") => "linux-x64",
         ("linux", "aarch64") => "linux-arm64",
         ("windows", "x86_64") => "windows-x64",
