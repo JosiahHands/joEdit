@@ -123,10 +123,11 @@ fn sections_parts_play_only_in_their_sections_the_drums_fill_into_the_chorus_and
     assert!(!lead.is_empty() && lead.iter().all(|t| *t >= 8.0 && *t < 16.0), "lead only in the chorus: {lead:?}");
     let piano = onsets(&midi, 0, None);
     assert!(piano.iter().any(|t| *t < 8.0) && piano.iter().any(|t| *t >= 16.0), "the piano plays everywhere");
-    assert_eq!(onsets(&midi, 9, Some(45)).len(), 2, "a tom fill (low toms) going up into the louder chorus");
+    let toms: Vec<f64> = [41u8, 43, 45, 47, 48, 50].iter().flat_map(|t| onsets(&midi, 9, Some(*t))).filter(|t| *t >= 6.0 && *t < 8.0).collect();
+    assert!(!toms.is_empty(), "a tom fill going up into the louder chorus");
     assert!(onsets(&midi, 9, None).iter().all(|t| *t < 15.0 || *t >= 16.0), "the beat before the drop is silent");
     assert!(piano.iter().all(|t| *t < 15.0 || *t >= 16.0));
-    assert_eq!(onsets(&midi, 9, Some(49)), vec![0.0, 8.0, 16.0], "a crash on each new section");
+    assert_eq!(onsets(&midi, 9, Some(49)), vec![0.0, 8.0, 16.0, 24.0], "a crash on each new section, and on the final chord");
 }
 
 // A two-section song that builds into the drop.
@@ -189,7 +190,7 @@ fn compose_plays_the_score_in_time() {
     }
     write_json("score-in-time.json", &score());
     ok(&["music", "compose", &file("score-in-time.json"), &file("score.wav")]);
-    near(sound::info(&file("score.wav")).unwrap().duration, 9.5, 0.2); // 8 seconds plus the last notes ringing out
+    near(sound::info(&file("score.wav")).unwrap().duration, 10.0, 0.2); // 8 seconds plus the final chord ringing out
     let beats = ok_json(&["listen", "beats", &file("score.wav")]);
     assert!((beats["bpm"].as_f64().unwrap() - 120.0).abs() <= 3.0, "bpm {}", beats["bpm"]);
     let level = ok_json(&["listen", "loudness", &file("score.wav")]);
@@ -280,7 +281,7 @@ fn review_hears_a_flat_mono_abrupt_track_and_says_how_to_fix_it() {
     for hint in ["mono", "flat", "abrupt", "thin low end"] {
         assert!(problems.contains(hint), "{hint} missing from {problems}");
     }
-    assert!(result["score"].as_f64().unwrap() <= 5.0, "{result}");
+    assert!(result.get("score").is_none() && result["mix"]["issues"].as_array().unwrap().len() >= 2 && result["music"]["issues"].as_array().unwrap().len() >= 2, "{result}");
     assert!(result["issues"].as_array().unwrap().iter().all(|i| i["fix"].as_str().unwrap().len() > 10));
     // Against itself as the reference, the tonal balance is fine.
     let same = ok_json(&["music", "review", &file("flat.wav"), "--reference", &file("flat.wav")]);
@@ -379,31 +380,36 @@ fn starters_put_the_melody_on_top_of_the_mix() {
         return skip("instruments asset missing");
     }
     fs::create_dir_all(&*DIR).unwrap();
-    // The old pop, lo-fi and hip-hop hooks sat 7, 15 and 19 dB under the drums.
-    for (name, genre) in [("pop", "pop"), ("lofi", "lofi"), ("hiphop", "hiphop")] {
+    // The old pop, lo-fi and hip-hop hooks sat 7, 15 and 19 dB under the drums; in v3.0.0 every role was set to a
+    // fixed level, so the fuller the band the further the lead sank (corporate -8.6 dB under the band), and the
+    // reported balance was the targets, not what was heard.
+    for (name, genre) in [("pop", "pop"), ("lofi", "lofi"), ("hiphop", "hiphop"), ("corporate", "corporate")] {
         let score = file(&format!("mix-{name}.json"));
         ok(&["music", "starter", name, &score]);
         let stems = file(&format!("mix-{name}-stems"));
         let result = ok_json(&["music", "compose", &score, &file(&format!("mix-{name}.wav")), "--stems", &stems]);
         let balance = result["balance"].as_object().unwrap();
+        assert!(result["balanceBySection"].as_object().unwrap().len() >= 4, "{name}: {result}");
+        // The balance is measured: each stem's loudness against the drums, as its file says.
+        let lufs = |stem: &str| ok_json(&["listen", "loudness", &format!("{stems}/{stem}.wav")])["lufs"].as_f64().unwrap();
+        let drums = lufs("drums");
         let manifest: Value = serde_json::from_str(&fs::read_to_string(format!("{stems}/stems.json")).unwrap()).unwrap();
         let leads: Vec<String> = manifest["stems"].as_array().unwrap().iter().filter(|s| s["role"] == "lead").map(|s| s["file"].as_str().unwrap().trim_end_matches(".wav").to_string()).collect();
         assert!(!leads.is_empty());
         for lead in &leads {
             let level = balance[lead].as_f64().unwrap();
-            assert!(level >= -3.0, "{name}: {lead} {level} dB against the drums");
-            for (stem, other) in balance {
-                if manifest["stems"].as_array().unwrap().iter().any(|s| s["file"] == format!("{stem}.wav") && ["chords", "pad"].contains(&s["role"].as_str().unwrap())) {
-                    assert!(level - other.as_f64().unwrap() >= 3.0, "{name}: {lead} not over {stem}");
-                }
-            }
+            let heard = lufs(lead) - drums;
+            assert!((level - heard).abs() < 0.8, "{name}: {lead} reported {level} dB, measured {heard} dB against the drums");
         }
         let review = ok_json(&["music", "review", &file(&format!("mix-{name}.wav")), "--genre", genre, "--stems", &stems]);
         let m = &review["measured"];
-        assert!(m["melodyOverBand"].as_f64().unwrap() > -9.0, "{name}: {m}");
+        assert!(m["melodyOverBand"].as_f64().unwrap() > -5.0, "{name}: the lead against the band {m}");
         assert!(m["tuningCents"].as_f64().unwrap().abs() < 5.0, "{name}: {m}");
         assert!(m["harmonyLoopBars"].is_null(), "{name}: {m}");
-        assert!(review["score"].as_f64().unwrap() >= 8.0, "{name}: {review}");
+        assert!(m["melodyOffbeat"].as_f64().unwrap() >= 0.15, "{name}: {m}");
+        assert!(review.get("score").is_none() && review["music"]["confidence"] == "high", "{name}: {review}");
+        let music: Vec<&str> = review["music"]["issues"].as_array().unwrap().iter().map(|i| i["problem"].as_str().unwrap()).collect();
+        assert!(music.iter().all(|p| !p.contains("buried") && !p.contains("rub") && !p.contains("on the beat")), "{name}: {music:?}");
     }
 }
 
@@ -991,4 +997,554 @@ fn song_options_are_checked_before_the_pack_runs() {
     fs::create_dir_all(&*DIR).unwrap();
     let strength = cli(&["music", "produce", &file("missing.wav"), &file("x.wav"), "--prompt", "lofi"]);
     assert!(strength.stderr.to_lowercase().contains("not found"), "{}", strength.stderr);
+}
+
+// ---------- The final producer review (v3.0.0): endings, attack, walking bass, space, check, review ----------
+
+// The program each MIDI channel starts with (program change messages).
+fn programs(midi: &[u8]) -> Vec<(u8, u8)> {
+    let mut found = Vec::new();
+    let mut at = 14;
+    while at < midi.len() {
+        let end = at + 8 + u32::from_be_bytes([midi[at + 4], midi[at + 5], midi[at + 6], midi[at + 7]]) as usize;
+        let (mut i, mut status) = (at + 8, 0u8);
+        let var_length = |i: &mut usize| {
+            let mut v = 0u64;
+            loop {
+                let b = midi[*i];
+                *i += 1;
+                v = (v << 7) | u64::from(b & 0x7f);
+                if b & 0x80 == 0 {
+                    return v;
+                }
+            }
+        };
+        while i < end {
+            var_length(&mut i);
+            if midi[i] & 0x80 != 0 {
+                status = midi[i];
+                i += 1;
+            }
+            if status == 0xff {
+                i += 1;
+                let size = var_length(&mut i) as usize;
+                i += size;
+                continue;
+            }
+            let kind = status & 0xf0;
+            if kind == 0xc0 {
+                found.push((status & 0x0f, midi[i]));
+            }
+            i += if kind == 0xc0 || kind == 0xd0 { 1 } else { 2 };
+        }
+        at = end;
+    }
+    found
+}
+
+// Every note of a MIDI file with its length: (channel, pitch, beat, length in beats).
+fn note_lengths(midi: &[u8]) -> Vec<(u8, u8, f64, f64)> {
+    let mut found = Vec::new();
+    let mut at = 14;
+    while at < midi.len() {
+        let end = at + 8 + u32::from_be_bytes([midi[at + 4], midi[at + 5], midi[at + 6], midi[at + 7]]) as usize;
+        let (mut i, mut ticks, mut status) = (at + 8, 0u64, 0u8);
+        let mut sounding: Vec<(u8, u8, u64)> = Vec::new();
+        let var_length = |i: &mut usize| {
+            let mut v = 0u64;
+            loop {
+                let b = midi[*i];
+                *i += 1;
+                v = (v << 7) | u64::from(b & 0x7f);
+                if b & 0x80 == 0 {
+                    return v;
+                }
+            }
+        };
+        while i < end {
+            ticks += var_length(&mut i);
+            if midi[i] & 0x80 != 0 {
+                status = midi[i];
+                i += 1;
+            }
+            if status == 0xff {
+                i += 1;
+                let size = var_length(&mut i) as usize;
+                i += size;
+                continue;
+            }
+            let (kind, channel) = (status & 0xf0, status & 0x0f);
+            if kind == 0xc0 || kind == 0xd0 {
+                i += 1;
+                continue;
+            }
+            if kind == 0x90 && midi[i + 1] > 0 {
+                sounding.push((channel, midi[i], ticks));
+            } else if (kind == 0x80 || kind == 0x90) && let Some(k) = sounding.iter().position(|s| s.0 == channel && s.1 == midi[i]) {
+                let (c, p, from) = sounding.remove(k);
+                found.push((c, p, from as f64 / 480.0, (ticks - from) as f64 / 480.0));
+            }
+            i += 2;
+        }
+        at = end;
+    }
+    found.sort_by(|a, b| a.2.total_cmp(&b.2));
+    found
+}
+
+fn check_of(name: &str, score: &Value) -> Value {
+    write_json(name, score);
+    ok_json(&["music", "check", &file(name)])
+}
+
+#[test]
+fn the_band_lands_a_final_chord_after_the_last_bar_unless_the_ending_is_cut() {
+    // Every song used to stop dead on the last bar line: notes were cut there and nothing followed.
+    let song = json!({
+        "tempo": 90, "feel": "exact", "drums": { "style": "ballad" },
+        "sections": [{ "name": "verse", "bars": 2, "chords": "C | Am" }, { "name": "end", "bars": 2, "chords": "F G | C" }],
+        "tracks": [{ "instrument": "piano", "rhythm": "block" }, { "instrument": "bass", "rhythm": "lock" }, { "instrument": "strings", "role": "pad" }]
+    });
+    let (notes, _) = midi_messages(&midi_of(song.clone()).midi);
+    let at_end: Vec<&Message> = notes.iter().filter(|n| (n.2 - 16.0).abs() < 1e-6).collect();
+    assert!(at_end.iter().any(|n| n.0 == 9 && n.1 == 49), "a crash on the downbeat after the last bar: {at_end:?}");
+    assert!(at_end.iter().any(|n| n.0 == 0) && at_end.iter().any(|n| n.0 == 1), "piano and bass land the final chord: {at_end:?}");
+    let cut = with(&song, json!({ "ending": "cut" }));
+    assert!(midi_messages(&midi_of(cut.clone()).midi).0.iter().all(|n| n.2 < 16.0 - 1e-6), "\"ending\": \"cut\" stops on the bar line (for loops)");
+    // check says when a cut ending stops on a short chord.
+    let found = problems(&check_of("cut-ending.json", &with(&cut, json!({ "tracks": [{ "instrument": "piano", "rhythm": "x.x.x.x.x.x.x.x." }] }))));
+    assert!(found.contains("stops dead"), "{found}");
+}
+
+#[test]
+fn songs_ring_out_instead_of_stopping_dead() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
+    // A quarter of a second after the music, the old ballad ending was 25-28 dB under the music before it.
+    let song = json!({
+        "tempo": 90, "space": "hall", "drums": { "style": "ballad" },
+        "sections": [{ "name": "verse", "bars": 4, "chords": "C | Am | F | G" }, { "name": "end", "bars": 4, "chords": "F | G | Am F | C", "energy": 4 }],
+        "tracks": [{ "instrument": "piano", "rhythm": "ballad" }, { "instrument": "bass", "rhythm": "lock" }, { "instrument": "flute", "melody": "-:1 E5 G5 C6:2 B5 A5 G5:4 -:4 -:1 A5 C6 F6:2 E6 D6 C6:4 -:4 -:1 E5 G5 C6:2 D6 E6 D6:4 C6:2 B5:2 A5:4 G5:4 C6:8" }]
+    });
+    write_json("ring.json", &song);
+    let result = ok_json(&["music", "compose", &file("ring.json"), &file("ring.wav")]);
+    let end = result["seconds"].as_f64().unwrap();
+    assert!(result["duration"].as_f64().unwrap() - end >= 3.0, "a hall rings longer: {result}");
+    let before = loudness_between(&file("ring.wav"), end - 2.0, end - 1.0, "ring-before.wav");
+    let after = loudness_between(&file("ring.wav"), end + 0.25, end + 0.5, "ring-after.wav");
+    assert!(after - before > -12.0, "the ending: {before} dB before the end, {after} dB just after it");
+}
+
+#[test]
+fn check_catches_miscounted_melodies_wrong_section_names_and_colliding_leads() {
+    let base = json!({ "tempo": 100, "key": "C major", "sections": [{ "name": "verse", "bars": 8, "chords": "C | Am | F | G" }, { "name": "chorus", "bars": 8, "chords": "F | G | C | Am" }], "drums": { "style": "pop" } });
+    // A melody counted half a beat short loops off the bar line; one half a beat long is cut off.
+    let miscount = with(&base, json!({ "tracks": [{ "instrument": "piano", "rhythm": "pop-piano" }, { "instrument": "flute", "melody": {
+        "verse": "-:0.5 E5:0.5 G5:1 E5:2 D5:4 -:7.5 -:0.5 E5:0.5 G5:1 A5:2 G5:4 -:8",
+        "chorus": "C6:2 B5:1 A5:1 G5:4 F5:2 E5:2 D5:4 E5:4 C5:4 -:8.5" } }] }));
+    let found = problems(&check_of("miscount.json", &miscount));
+    assert!(found.contains("high the \"verse\" melody is 31.5 beats, not whole bars"), "{found}");
+    assert!(found.contains("\"chorus\" melody is 32.5 beats but the section has 32"), "{found}");
+    // A section name with a capital or a typo in a per-section map: that part never plays there.
+    let typo = with(&base, json!({ "tracks": [{ "instrument": "piano", "rhythm": { "Verse": "block", "chorous": "pop-piano" } }, { "instrument": "flute", "melody": { "verse": "-:0.5 E5:0.5 G5:1 E5:2 D5:4 -:8", "Chorus": "-:0.5 C6:0.5 B5:1 A5:2 G5:4 -:8" } }] }));
+    let found = problems(&check_of("typo-sections.json", &typo));
+    for wrong in ["melody.\"Chorus\" names no section (did you mean \"chorus\"?)", "rhythm.\"Verse\"", "rhythm.\"chorous\" names no section (did you mean \"chorus\"?)"] {
+        assert!(found.contains(wrong), "{wrong} missing from {found}");
+    }
+    // Two leads at once, and melody notes held on the beat a half step over the chord (F over C major's E).
+    let clash = with(&base, json!({ "tracks": [
+        { "instrument": "piano", "rhythm": "pop-piano" },
+        { "instrument": "flute", "melody": "-:0.5 F5:0.5 F5:2 F5:1 -:0.5 F5:0.5 F5:2 F5:1 -:8 -:0.5 C5:0.5 E5:2 G5:1 -:12" },
+        { "instrument": "violin", "melody": "-:2 F5:4 -:10 -:16" }
+    ] }));
+    let check = check_of("collide.json", &clash);
+    let found = problems(&check);
+    assert!(found.contains("track 2 (lead) and track 3 (lead) play at once"), "{found}");
+    assert!(found.contains("rub a half step against the chord"), "{found}");
+    assert!(check["measured"]["melodyClashes"].as_f64().unwrap() > 0.2, "{check}");
+}
+
+#[test]
+fn check_names_bass_leaps_notes_that_never_play_and_patterns_that_drift() {
+    // A bass line jumping two octaves, exact notes that fall outside every section, "repeat" ignored, a pickup before
+    // the song, three chords in a 4/4 bar, a 5-step drum pattern in 3/4.
+    let score = json!({
+        "tempo": 100, "beatsPerBar": 3,
+        "sections": [{ "name": "A", "bars": 4, "chords": "C | F | G | C" }, { "name": "B", "bars": 4, "chords": "Am | F | G | C" }],
+        "tracks": [
+            { "instrument": "bass", "notes": [["C2", 0, 1], ["C4", 1, 1], ["C2", 2, 1], ["F4", 3, 1], ["F2", 4, 1], ["F4", 5, 1], ["G2", 6, 1], ["G4", 7, 1], ["C2", 9, 1], ["C4", 10, 1]], "role": "bass" },
+            { "instrument": "piano", "notes": [["C5", 0, 1], ["E5", 20, 1]], "repeat": 2 },
+            { "instrument": "flute", "pickup": 1, "melody": "G4:1 C5:2 E5:3 D5:3 C5:3" }
+        ],
+        "drums": { "pattern": { "kick": "x...x" } }
+    });
+    let found = problems(&check_of("never.json", &score));
+    for problem in ["of the bass line's steps leap more than a 9th", "a note at beat 20 never plays", "\"repeat\" does nothing", "pickup of the first section would start before the song", "drums.pattern.kick is 5 steps"] {
+        assert!(found.contains(problem), "{problem} missing from {found}");
+    }
+    let uneven = json!({ "tempo": 100, "chords": "C F G | Am", "bars": 2, "tracks": [{ "instrument": "piano" }] });
+    assert!(problems(&check_of("uneven.json", &uneven)).contains("has 3 chords: each gets 1.33 beats"));
+    // A sub locked to every beat of a four-on-the-floor kick under a 6 dB duck: each note's attack is ducked away.
+    let pump = json!({ "tempo": 126, "master": "edm", "chords": "Am F", "bars": 8, "drums": { "style": "four-on-floor" }, "tracks": [{ "instrument": "synth:sub", "rhythm": "lock" }] });
+    assert!(problems(&check_of("pump.json", &pump)).contains("four-on-the-floor kick that ducks it"));
+    // The whole band repeating 24 bars note for note now reaches compose's advice (medium).
+    let looped = json!({ "tempo": 120, "chords": "C G Am F", "bars": 32, "tracks": [{ "instrument": "piano", "rhythm": "block" }] });
+    assert!(problems(&check_of("looped.json", &looped)).contains("medium the whole arrangement repeats itself"));
+}
+
+#[test]
+fn leads_keep_their_attack_and_only_pads_swell() {
+    // Every sustained lead note used to swell in from 6-12 dB down (CC11 74 → 103-118): horns, sax and fiddle lost
+    // their attack. Now a note starts within 3 dB of its level (CC11 ratio 0.84; the synth squares expression).
+    let score = json!({
+        "tempo": 90, "chords": "C G Am F", "bars": 4,
+        "tracks": [
+            { "instrument": "alto sax", "melody": "E5:2 D5:1 C5:1 G5:3 -:1 A5:1.5 G5:0.5 E5:2 F5:4" },
+            { "instrument": "french horn", "role": "counter", "melody": "C4:4 B3:4 A3:2 C4:2 F3:4" },
+            { "instrument": "fiddle", "melody": "-:8 G5:2 A5:2 C6:4" },
+            { "instrument": "strings", "role": "pad", "rhythm": "swell" }
+        ]
+    });
+    let (notes, controls) = midi_messages(&midi_of(score).midi);
+    let expression = |channel: u8, from: f64, to: f64| -> (f64, f64) {
+        let at_start = controls.iter().rfind(|c| c.0 == channel && c.1 == 11 && c.2 <= from + 1e-6).map_or(127.0, |c| f64::from(c.3));
+        let most = controls.iter().filter(|c| c.0 == channel && c.1 == 11 && c.2 > from + 1e-6 && c.2 < to).map(|c| f64::from(c.3)).fold(at_start, f64::max);
+        (at_start, most)
+    };
+    for channel in 0..3u8 {
+        for n in notes.iter().filter(|n| n.0 == channel) {
+            let (start, most) = expression(channel, n.2, n.2 + 0.5);
+            assert!(start / most >= 0.84, "channel {channel}, note {} at beat {}: expression {start} at the attack, {most} after it", n.1, n.2);
+        }
+    }
+    // A "swell" pad still breathes in on each chord.
+    let (start, most) = expression(3, 4.0, 5.5);
+    assert!(start / most < 0.7, "the swell pad: {start} → {most}");
+}
+
+#[test]
+fn the_walking_bass_targets_chord_tones_and_steps_into_each_chord() {
+    // The jazz starter's bass was a template: root then a half step under it in 41 of 52 bars, leaps up to 16
+    // semitones, notes off the chord on strong beats.
+    ok(&["music", "starter", "jazz", &file("walk.json")]);
+    let mut score: Value = serde_json::from_str(&fs::read_to_string(file("walk.json")).unwrap()).unwrap();
+    score["feel"] = json!("exact");
+    score["swing"] = json!(0.5);
+    let (notes, _) = midi_messages(&midi_of(score.clone()).midi);
+    let bass: Vec<(f64, f64)> = notes.iter().filter(|n| n.0 == 1 && n.2 < 208.0).map(|n| (n.2, f64::from(n.1))).collect();
+    assert!(bass.len() >= 200, "{}", bass.len());
+    assert!(bass.iter().all(|(_, p)| (28.0..=60.0).contains(p)), "E1 to C4");
+    let leap = bass.windows(2).map(|w| (w[1].1 - w[0].1).abs()).fold(0.0, f64::max);
+    assert!(leap <= 14.0, "largest step {leap} semitones");
+    // Each bar's chord (the starter's sections, one chord a bar).
+    let mut bars: Vec<String> = Vec::new();
+    for section in score["sections"].as_array().unwrap() {
+        let chords: Vec<String> = section["chords"].as_str().unwrap().split('|').map(|c| c.trim().to_string()).collect();
+        for b in 0..section["bars"].as_u64().unwrap() as usize {
+            bars.push(chords[b % chords.len()].clone());
+        }
+    }
+    let tones = |name: &str| -> Vec<i32> {
+        let roots = [("C", 0), ("Db", 1), ("D", 2), ("Eb", 3), ("E", 4), ("F", 5), ("Gb", 6), ("G", 7), ("Ab", 8), ("A", 9), ("Bb", 10), ("B", 11)];
+        let (letter, root) = roots.iter().filter(|(l, _)| name.starts_with(l)).max_by_key(|(l, _)| l.len()).unwrap();
+        let shape: &[i32] = match &name[letter.len()..] {
+            "maj7" => &[0, 4, 7, 11],
+            "m7" => &[0, 3, 7, 10],
+            "m6" => &[0, 3, 7, 9],
+            "7b9" => &[0, 4, 7, 10, 1],
+            "7alt" => &[0, 4, 10, 1, 8],
+            _ => &[0, 4, 7, 10],
+        };
+        shape.iter().map(|t| (root + t) % 12).collect()
+    };
+    let (mut strong, mut on_chord, mut root_then_half_step_down) = (0, 0, 0);
+    let mut contours: Vec<Vec<i64>> = Vec::new();
+    for (b, chord) in bars.iter().enumerate() {
+        let start = b as f64 * 4.0;
+        let bar: Vec<f64> = bass.iter().filter(|(t, _)| *t >= start - 1e-6 && *t < start + 4.0 - 1e-6).map(|(_, p)| *p).collect();
+        if bar.len() != 4 {
+            continue;
+        }
+        for p in [bar[0], bar[2]] {
+            strong += 1;
+            if tones(chord).contains(&((p as i32) % 12)) {
+                on_chord += 1;
+            }
+        }
+        if bar[1] == bar[0] - 1.0 {
+            root_then_half_step_down += 1;
+        }
+        contours.push(bar.windows(2).map(|w| (w[1] - w[0]) as i64).collect());
+        // The last beat steps into the next bar's first note (a half or whole step).
+        if let Some(next) = bass.iter().find(|(t, _)| (*t - (start + 4.0)).abs() < 1e-6) {
+            assert!((next.1 - bar[3]).abs() <= 2.0, "bar {}: {} into {}", b + 1, bar[3], next.1);
+        }
+    }
+    assert_eq!(on_chord, strong, "beats 1 and 3 are chord tones");
+    assert!(root_then_half_step_down * 5 <= contours.len(), "{root_then_half_step_down} of {} bars go root, half step down", contours.len());
+    let most = contours.iter().map(|c| contours.iter().filter(|d| *d == c).count()).max().unwrap();
+    assert!(most * 5 <= contours.len(), "one shape in {most} of {} bars", contours.len());
+}
+
+#[test]
+fn the_space_is_heard_and_follows_the_genre() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
+    // A lead's reverb (send 0.18, plate) sat 25 dB under it: inaudible. Now about 15 dB under, and the result says so.
+    let tune = json!({ "tempo": 100, "bars": 4, "tracks": [{ "instrument": "flute", "melody": "C5:2 E5:2 G5:2 E5:2 D5:4 C5:4" }] });
+    let mut wet = Vec::new();
+    for (name, master) in [("pop", "pop"), ("film", "cinematic"), ("rap", "hiphop")] {
+        write_json(&format!("space-{name}.json"), &with(&tune, json!({ "master": master })));
+        let result = ok_json(&["music", "compose", &file(&format!("space-{name}.json")), &file(&format!("space-{name}.wav")), "--stems", &file(&format!("space-{name}"))]);
+        let lead = ok_json(&["listen", "loudness", &file(&format!("space-{name}/1-flute.wav"))])["lufs"].as_f64().unwrap();
+        let reverb = ok_json(&["listen", "loudness", &file(&format!("space-{name}/reverb.wav"))])["lufs"].as_f64().unwrap();
+        let reported = result["space"]["lead"].as_f64().unwrap();
+        assert!((reverb - lead - reported).abs() < 1.5, "{name}: reported {reported}, measured {}", reverb - lead);
+        wet.push(reverb - lead);
+    }
+    assert!(wet[0] > -18.0 && wet[0] < -11.0, "pop: the lead's reverb {} dB under it", wet[0]);
+    assert!(wet[1] - wet[2] > 4.0, "film music sits wetter than hip-hop: {wet:?}");
+}
+
+#[test]
+fn exact_notes_pickups_ties_and_rhythm_maps_do_what_they_say() {
+    // Notes in a song with sections counted from each section and vanished past its end; "at": "song" counts from
+    // the song's start.
+    let sections = json!([{ "name": "a", "bars": 2 }, { "name": "b", "bars": 2 }]);
+    let song_beats = json!({ "tempo": 120, "feel": "exact", "sections": sections, "tracks": [{ "instrument": "flute", "notes": [["C5", 0, 1], ["E5", 9, 1], ["G5", 12, 1]], "at": "song" }] });
+    assert_eq!(onsets(&midi_of(song_beats).midi, 0, None), vec![0.0, 9.0, 12.0]);
+    // A pickup in the first section used to be crowded onto the downbeat (G4, A4 and C5 together at beat 0).
+    let pickup = json!({ "tempo": 120, "feel": "exact", "sections": [{ "name": "verse", "bars": 2 }], "tracks": [{ "instrument": "flute", "pickup": 1, "melody": "G4:0.5 A4:0.5 C5:2 E5:2 D5:3 -:1" }] });
+    assert_eq!(onsets(&midi_of(pickup).midi, 0, None).iter().filter(|t| **t < 0.01).count(), 1, "one note on the first downbeat");
+    // A last note slurred into the next section is tied over the bar line; a pad holding a note over a section
+    // change is not struck again.
+    let tie = json!({ "tempo": 120, "feel": "exact", "ending": "cut", "sections": [{ "name": "a", "bars": 1, "chords": "C" }, { "name": "b", "bars": 1, "chords": "C" }],
+        "tracks": [{ "instrument": "strings", "role": "pad" }, { "instrument": "flute", "melody": { "a": "-:2 G5:2_", "b": "-:2 E5:2" } }] });
+    let (notes, _) = midi_messages(&midi_of(tie).midi);
+    assert_eq!(notes.iter().filter(|n| n.0 == 0 && (n.2 - 4.0).abs() < 1e-6).count(), 0, "the pad holds over the section change");
+    let tied = json!({ "tempo": 120, "feel": "exact", "ending": "cut", "sections": [{ "name": "a", "bars": 1 }, { "name": "b", "bars": 1 }], "tracks": [{ "instrument": "piano", "melody": { "a": "-:2 G5:4_", "b": "-:2 E5:2" } }] });
+    let g5 = note_lengths(&midi_of(tied).midi).into_iter().find(|n| n.1 == 79).unwrap();
+    assert!(g5.3 > 3.0, "the slurred G5 is tied into the next section: {g5:?}");
+    // A rhythm map rests in sections it does not name, like melody and chords maps (it used to play a held pad there).
+    let rests = json!({ "tempo": 120, "feel": "exact", "ending": "cut", "sections": [{ "name": "verse", "bars": 1, "chords": "C" }, { "name": "chorus", "bars": 1, "chords": "F" }], "tracks": [{ "instrument": "piano", "rhythm": { "chorus": "block" } }] });
+    assert!(onsets(&midi_of(rests).midi, 0, None).iter().all(|t| *t >= 4.0), "nothing in the verse");
+}
+
+#[test]
+fn agents_md_documents_exact_notes_and_the_form() {
+    let agents = fs::read_to_string(lib().join("AGENTS.md")).unwrap();
+    let music = &agents[agents.find("**music**").unwrap()..agents.find("**3d**").unwrap()];
+    for needed in ["\"notes\"", "\"at\": \"song\"", "\"repeat\"", "\"length\"", "\"bars\"", "\"beatsPerBar\"", "\"ending\"", "N.C.", "never plays"] {
+        assert!(music.contains(needed), "the music section does not explain {needed}");
+    }
+}
+
+#[test]
+fn electronic_styles_play_a_synthesized_drum_machine() {
+    // House, trap, EDM, drum & bass, synthwave and R&B ran on General MIDI kits. With a SoundFont that only has a
+    // 441 Hz tone, the drums show which they use: the drum machine has a deep kick and bright hats, not the tone.
+    fs::create_dir_all(&*DIR).unwrap();
+    let samples = [TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 127) }];
+    fs::write(file("kit-tone.sf2"), test_soundfont(&samples)).unwrap();
+    for style in ["house", "trap"] {
+        write_json("kit.json", &json!({ "tempo": 124, "bars": 4, "key": "F minor", "sounds": file("kit-tone.sf2"), "master": false, "space": false, "drums": { "style": style } }));
+        ok(&["music", "compose", &file("kit.json"), &file("kit.wav"), "--stems", &file(&format!("kit-{style}"))]);
+        let bands = ok_json(&["listen", "bands", &file(&format!("kit-{style}/drums.wav"))])["bands"].clone();
+        let band = |name: &str| bands[name].as_f64().unwrap();
+        assert!(band("63 Hz") > band("500 Hz") + 6.0 && band("8 kHz") > band("500 Hz"), "{style}: {bands}");
+    }
+    let list = ok_json(&["music", "instruments"]);
+    assert!(list["kits"].as_array().unwrap().contains(&json!("synth808")));
+}
+
+#[test]
+fn section_fills_vary_with_the_style_and_drop_out_clears_the_last_bar() {
+    // Every change used to get the same two fills; trap played rock tom runs.
+    let song = |style: &str| {
+        json!({
+            "tempo": 120, "feel": "exact", "seed": 2, "drums": { "style": style, "fills": false },
+            "sections": [
+                { "name": "a", "bars": 2, "energy": 2 }, { "name": "b", "bars": 2, "energy": 3 }, { "name": "c", "bars": 2, "energy": 4 },
+                { "name": "d", "bars": 2, "energy": 3 }, { "name": "e", "bars": 2, "energy": 4 }, { "name": "f", "bars": 2, "energy": 5 }
+            ]
+        })
+    };
+    let fill_before = |notes: &[Message], start: f64| -> Vec<(i64, u8)> {
+        let mut hits: Vec<(i64, u8)> = notes.iter().filter(|n| n.0 == 9 && n.2 >= start - 2.0 && n.2 < start - 1e-6).map(|n| (((n.2 - start) * 24.0).round() as i64, n.1)).collect();
+        hits.sort();
+        hits
+    };
+    let (rock, _) = midi_messages(&midi_of(song("rock")).midi);
+    let fills: Vec<Vec<(i64, u8)>> = [8.0, 16.0, 24.0, 32.0, 40.0].iter().map(|s| fill_before(&rock, *s)).collect();
+    let mut distinct = fills.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert!(distinct.len() >= 3, "rock fills: {fills:?}");
+    let (trap, _) = midi_messages(&midi_of(song("trap")).midi);
+    let toms = [41u8, 43, 45, 47, 48, 50];
+    assert!(trap.iter().all(|n| n.0 != 9 || !toms.contains(&n.1)), "a trap drummer does not play tom runs");
+    let dropout = with(&song("rock"), json!({ "sections": [{ "name": "a", "bars": 2 }, { "name": "b", "bars": 2, "into": "drop-out" }] }));
+    let (notes, _) = midi_messages(&midi_of(dropout).midi);
+    assert!(notes.iter().all(|n| n.0 != 9 || n.2 < 4.0 - 1e-6 || n.2 >= 8.0 - 1e-6), "the drums drop out for the bar before the section");
+}
+
+#[test]
+fn voicings_keep_half_steps_off_the_top_and_arpeggios_under_the_melody() {
+    // Abmaj7 was voiced C4 Eb4 G4 Ab4: the root a half step over the 7th, on top. With a bass playing the root, the
+    // hands leave it out.
+    let score = json!({ "tempo": 90, "feel": "exact", "chords": "Abmaj7 | Fmaj7 | Cmaj7 | Dbmaj7 | Ebmaj7 | Bbmaj7", "bars": 6,
+        "tracks": [{ "instrument": "rhodes", "rhythm": "neo-soul" }, { "instrument": "bass", "rhythm": "root" }, { "instrument": "synth:pad", "role": "pad" }] });
+    let (notes, _) = midi_messages(&midi_of(score).midi);
+    for channel in [0u8, 2] {
+        let mut starts: Vec<f64> = notes.iter().filter(|n| n.0 == channel).map(|n| n.2).collect();
+        starts.dedup();
+        for t in starts {
+            let mut chord: Vec<u8> = notes.iter().filter(|n| n.0 == channel && (n.2 - t).abs() < 1e-6).map(|n| n.1).collect();
+            chord.sort();
+            if chord.len() >= 2 {
+                assert!(chord[chord.len() - 1] - chord[chord.len() - 2] > 1, "channel {channel} at beat {t}: {chord:?}");
+            }
+        }
+    }
+    // An arpeggio under a flute: its digits past the voicing's top used to climb over the melody (37.5 % masked).
+    let arp = json!({ "tempo": 100, "chords": "C | G | Am | F", "bars": 8, "tracks": [{ "instrument": "piano", "rhythm": "arp" }, { "instrument": "flute", "melody": "E5:2 G5:2 D5:4 C5:2 E5:2 A4:4 -:16" }] });
+    let check = check_of("arp.json", &arp);
+    assert!(check["measured"]["masking"].as_f64().unwrap() <= 0.25, "{check}");
+}
+
+#[test]
+fn chord_spellings_agents_write_are_understood() {
+    let names = "Cmadd9 Fm(add9) C7sus C9sus C9#11 C13b9 C7b9b13 C7#5#9 Cmaj7#5 Cadd13 Cmi7 Cm7-5 C7-9 Cma7";
+    let score = json!({ "tempo": 120, "feel": "exact", "ending": "cut", "chords": names, "tracks": [{ "instrument": "piano", "rhythm": "block" }] });
+    let (notes, _) = midi_messages(&midi_of(score).midi);
+    let at = |bar: f64| -> Vec<u8> {
+        let mut c: Vec<u8> = notes.iter().filter(|n| (n.2 - bar * 4.0).abs() < 1e-6).map(|n| n.1 % 12).collect();
+        c.sort();
+        c.dedup();
+        c
+    };
+    assert!(at(0.0).iter().all(|pc| [0, 2, 3, 7].contains(pc)) && at(0.0).contains(&3), "Cmadd9 is minor: {:?}", at(0.0));
+    assert!(at(1.0).iter().all(|pc| [5, 7, 8, 0].contains(pc)) && at(1.0).contains(&8), "Fm(add9): {:?}", at(1.0));
+    assert!(at(2.0).contains(&5) && !at(2.0).contains(&4), "C7sus has the 4th, not the 3rd: {:?}", at(2.0));
+    assert!(at(11.0).iter().all(|pc| [0, 3, 6, 10].contains(pc)), "Cm7-5 is half-diminished: {:?}", at(11.0));
+    // N.C.: the band rests for that bar.
+    let rest = json!({ "tempo": 120, "feel": "exact", "ending": "cut", "chords": "C | N.C. | F | G", "bars": 4, "tracks": [{ "instrument": "piano", "rhythm": "block" }] });
+    assert!(onsets(&midi_of(rest).midi, 0, None).iter().all(|t| *t < 4.0 || *t >= 8.0), "nothing plays in the N.C. bar");
+}
+
+#[test]
+fn odd_meters_keep_the_drums_on_the_downbeat() {
+    // A 4/4 drum style in 3/4 used to walk through the bar: kicks at 0, 2.5, 4, 6.5, 8.
+    let waltz = json!({ "tempo": 120, "feel": "exact", "beatsPerBar": 3, "bars": 6, "chords": "C", "drums": { "style": "ballad", "fills": false }, "tracks": [{ "instrument": "piano" }] });
+    let kicks = onsets(&midi_of(waltz).midi, 9, Some(36));
+    for bar in 0..6 {
+        assert!(kicks.iter().any(|k| (*k - bar as f64 * 3.0).abs() < 1e-6), "no kick on the downbeat of bar {}: {kicks:?}", bar + 1);
+    }
+    write_json("no-bar.json", &json!({ "beatsPerBar": 0, "chords": "C", "tracks": [{ "instrument": "piano" }] }));
+    let bad = cli(&["music", "compose", &file("no-bar.json"), &file("x.mid")]);
+    assert!(bad.stderr.contains("\"beatsPerBar\" is the number of quarter-note beats in a bar"), "{}", bad.stderr);
+}
+
+#[test]
+fn the_ballad_bass_rocks_within_the_octave() {
+    // At energy 4-5 it played C2 G1 C3 G1: two leaps of a 12th in every bar.
+    let score = json!({ "tempo": 80, "feel": "exact", "sections": [{ "name": "a", "bars": 4, "chords": "C | F | G | C", "energy": 5 }], "tracks": [{ "instrument": "bass", "rhythm": "ballad-bass" }] });
+    let (notes, _) = midi_messages(&midi_of(score).midi);
+    let bass: Vec<f64> = notes.iter().filter(|n| n.2 < 16.0).map(|n| f64::from(n.1)).collect();
+    let leap = bass.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+    assert!(leap <= 12.0, "{bass:?}");
+}
+
+#[test]
+fn keys_double_a_hair_apart_and_the_result_says_what_plays_twice() {
+    // Doubled keys and organs were detuned 8 cents apart (an out-of-tune keyboard); now 2 cents, guitars and pads more.
+    fs::create_dir_all(&*DIR).unwrap();
+    let samples = [TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 127) }];
+    fs::write(file("double-tone.sf2"), test_soundfont(&samples)).unwrap();
+    write_json("keys-double.json", &json!({ "tempo": 120, "feel": "exact", "master": false, "space": false, "sounds": file("double-tone.sf2"), "tracks": [{ "instrument": "piano", "role": "pad", "notes": [[69, 0, 8]] }] }));
+    let result = ok_json(&["music", "compose", &file("keys-double.json"), &file("keys-double.wav"), "--stems", &file("keys-double")]);
+    assert_eq!(result["doubled"], json!(["1-piano"]), "{result}");
+    let left = sound::decode(&file("keys-double/1-piano.wav"), 0.0, None).unwrap().remove(0);
+    let cents = 1200.0 * (pitch(&left[48000..57600]) / 441.0).log2();
+    assert!(cents.abs() < 2.5, "the left take is {cents:.1} cents off");
+}
+
+#[test]
+fn small_fixes_note_names_type_errors_and_mid_programs() {
+    assert_eq!(music::pitch_number(&music::NameOrNumber::Name("B#4".into())).unwrap(), 72.0);
+    assert_eq!(music::pitch_number(&music::NameOrNumber::Name("Cb4".into())).unwrap(), 59.0);
+    write_json("type-error.json", &json!({ "sections": [{ "name": "verse", "bars": 4, "energy": "high" }], "chords": "C", "tracks": [{ "instrument": "piano" }] }));
+    let bad = cli(&["music", "check", &file("type-error.json")]);
+    assert!(bad.stderr.contains("sections[0].energy"), "{}", bad.stderr);
+    let range = problems(&check_of("range.json", &json!({ "tracks": [{ "instrument": "flute", "melody": "C8 C5" }] })));
+    assert!(range.contains("note C8 (108) is outside this instrument's range (C4 (60) to C7 (96))"), "{range}");
+    let guitars = json!({ "tempo": 120, "chords": "E5", "bars": 1, "tracks": [{ "instrument": "pluck", "rhythm": "chug" }, { "instrument": "pluck", "rhythm": "chug", "fx": "metal" }] });
+    write_json("guitars.json", &guitars);
+    ok(&["music", "compose", &file("guitars.json"), &file("guitars.mid")]);
+    let programs = programs(&fs::read(file("guitars.mid")).unwrap());
+    assert!(programs.contains(&(0, 25)) && programs.contains(&(1, 30)), "a clean pluck is a steel guitar, through a metal amp a distortion guitar: {programs:?}");
+}
+
+#[test]
+fn review_knows_every_starter_genre_and_gives_no_single_score() {
+    fs::create_dir_all(&*DIR).unwrap();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=220:d=12", "-ac", "2", &file("genre-tone.wav")]);
+    for genre in ["funk", "synthwave", "ballad", "corporate", "dnb"] {
+        let result = ok_json(&["music", "review", &file("genre-tone.wav"), "--genre", genre]);
+        assert!(result.get("score").is_none() && result.get("verdict").is_none(), "{genre}: {result}");
+        assert_eq!(result["mix"]["confidence"], "high");
+        assert_eq!(result["music"]["confidence"], "low", "without stems the music is heard from the mix alone");
+    }
+}
+
+#[test]
+fn review_hears_the_old_slop_a_melody_on_the_beat_and_a_buried_one() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
+    // The old pop starter's hook plays every note on the beat; review used to call renders like it 10/10 "ready to use".
+    let mut old = old_pop();
+    for section in old["sections"].as_array_mut().unwrap() {
+        section["bars"] = json!((section["bars"].as_f64().unwrap() / 2.0).max(2.0));
+    }
+    write_json("slop.json", &old);
+    ok(&["music", "compose", &file("slop.json"), &file("slop.wav"), "--stems", &file("slop-stems")]);
+    let review = ok_json(&["music", "review", &file("slop.wav"), "--genre", "pop", "--stems", &file("slop-stems")]);
+    assert!(review.get("score").is_none(), "{review}");
+    assert_eq!(review["music"]["confidence"], "high");
+    assert!(problems_of_review(&review).contains("every melody note starts on the beat"), "{review}");
+    assert!(ok_json(&["listen", "loudness", &file("slop.wav")])["peak"].as_f64().unwrap() <= -1.0, "true peak under -1 dB");
+    // From the mix alone: a melody turned 14 dB under the band stands out less than one on top, and review says so.
+    let tune = json!({ "tempo": 100, "chords": "C | Am | F | G", "bars": 16, "drums": { "style": "pop" }, "tracks": [
+        { "instrument": "piano", "rhythm": "pop-piano" }, { "instrument": "strings", "role": "pad" }, { "instrument": "finger bass", "rhythm": "lock" },
+        { "instrument": "synth:lead", "melody": "-:0.5 E5:0.5 G5:1 E5:1 D5:1 C5:2 -:2 -:0.5 A5:0.5 G5:1 E5:1 C5:1 D5:4" }
+    ] });
+    let mut prominence = Vec::new();
+    for (name, volume) in [("on-top", 0.8), ("buried", 0.15)] {
+        let mut score = tune.clone();
+        score["tracks"][3]["volume"] = json!(volume);
+        write_json(&format!("{name}.json"), &score);
+        ok(&["music", "compose", &file(&format!("{name}.json")), &file(&format!("{name}.wav"))]);
+        let review = ok_json(&["music", "review", &file(&format!("{name}.wav"))]);
+        prominence.push(review["measured"]["melodyProminence"].as_f64().unwrap());
+    }
+    assert!(prominence[0] > prominence[1] + 3.0, "melody prominence on top / buried: {prominence:?}");
+}
+
+#[test]
+fn takes_keeps_every_take_to_choose_from() {
+    if !has_pack("song") {
+        return skip("song pack not installed");
+    }
+    // --takes used to keep the take with the best review "score" and throw the others away.
+    let result = ok_json(&["music", "song", &file("takes.wav"), "--prompt", "calm acoustic guitar instrumental", "--duration", "10", "--seed", "1", "--takes", "2"]);
+    let takes = result["takes"].as_array().unwrap();
+    assert_eq!(takes.len(), 2, "{result}");
+    for take in takes {
+        assert!(fs::metadata(take["file"].as_str().unwrap()).is_ok(), "{take}");
+        assert!(take.get("score").is_none() && take["mix"].is_array() && take["music"].is_array(), "{take}");
+    }
+    assert!(fs::metadata(file("takes.wav")).is_ok() && result["choose"].as_str().unwrap().contains("listen"));
 }
