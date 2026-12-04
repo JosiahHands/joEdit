@@ -2761,6 +2761,13 @@ pub fn cancel_job(id: &str) -> Result<Value> {
     }
     // The job and everything it started (ffmpeg, Blender ...), but not the shared pack workers.
     kill_tree(pid as u32);
+    // The message files of the programs it ran (named after it, see Messages): a forced stop (Windows) leaves them.
+    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+        let prefix = format!("joedit-messages-{pid}-");
+        for entry in entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&prefix)) {
+            remove_file_patiently(&entry.path());
+        }
+    }
     // Then its file, in one turn (see change_job): the job is stopped, so the temporary places it lists are final.
     let mut cancelled = job;
     change_job(id, |record| {
