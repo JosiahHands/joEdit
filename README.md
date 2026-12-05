@@ -7,10 +7,10 @@
 macOS (Apple Silicon), Windows or Linux. One program, nothing else to install. Run the same command again any time to update; your AI models and packs are kept.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.sh | bash      # macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.sh | bash
 ```
 ```powershell
-irm https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.ps1 | iex             # Windows PowerShell
+irm https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.ps1 | iex
 ```
 ```bat
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.ps1 | iex"
