@@ -1,5 +1,5 @@
 //! Voice: speaks text (the kokoro model via ONNX Runtime, or macOS `say`), clones voices with required consent
-//! (clone pack: Chatterbox) and splits music into stems (stems pack: Demucs). Movies use it for "voiceover".
+//! (clone pack: Chatterbox) and splits music into stems (stems model: Demucs v4 on ONNX Runtime). Movies use it for "voiceover".
 //! Kokoro reads sounds (phonemes), which eSpeak NG makes from the text (the pure Rust `espeak-ng` crate).
 
 use crate::core::shared::*;
@@ -780,56 +780,127 @@ pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64
     Ok(result)
 }
 
-/// The stems Demucs makes.
-pub const STEMS: &[&str] = &["vocals", "drums", "bass", "other"];
+/// The stems Demucs makes, in the order the model gives them.
+pub const STEMS: &[&str] = &["drums", "bass", "other", "vocals"];
 
-/// Split music into vocals.wav, drums.wav, bass.wav and other.wav (stems pack). only: one stem and the rest
-/// ("" = all). model: htdemucs. Answers { folder, stems, ... } (bench reads seconds, loadSeconds, ramGb, vramGb).
+// The stems model hears 7.8 s at a time at 44.1 kHz (Demucs' training length), in pieces that overlap by a quarter.
+const STEMS_RATE: u32 = 44100;
+const PIECE: usize = 343_980;
+
+// Split stereo music (44.1 kHz) into STEMS, each [left, right], the way Demucs does it (apply_model with its
+// defaults, no random shift): the song is normalized, cut into 7.8 s pieces that overlap by a quarter, and the
+// pieces are blended back with a triangle weight. The last piece is filled out with the music before it.
+fn separate(music: &[Vec<f32>]) -> Result<Vec<Vec<Vec<f32>>>> {
+    let length = music[0].len();
+    let model = onnx_model("stems", "htdemucs_fp16weights.onnx")?;
+    let mut session = model.lock().unwrap_or_else(|e| e.into_inner());
+    // Normalize by the whole song's mono level (Demucs' separate_tensor).
+    let mono = |i: usize| (f64::from(music[0][i]) + f64::from(music[1][i])) / 2.0;
+    let mean = (0..length).map(mono).sum::<f64>() / length as f64;
+    let spread = ((0..length).map(|i| (mono(i) - mean).powi(2)).sum::<f64>() / (length.max(2) - 1) as f64).sqrt() + 1e-8;
+    let (mean, spread) = (mean as f32, spread as f32);
+    // The blend weight: rises from the piece's start to its middle, falls to its end.
+    let half = PIECE / 2;
+    let weight: Vec<f32> = (0..PIECE).map(|i| if i < half { (i + 1) as f32 } else { (PIECE - i) as f32 } / half as f32).collect();
+    let mut stems = vec![vec![vec![0f32; length]; 2]; STEMS.len()];
+    let mut total = vec![0f32; length];
+    let step = PIECE * 3 / 4;
+    let pieces = length.div_ceil(step);
+    for (n, offset) in (0..length).step_by(step).enumerate() {
+        job_progress(&format!("stems: separating piece {} of {pieces}", n + 1));
+        // A short last piece is centered in a full one, with the music around it (or silence past the ends).
+        let used = PIECE.min(length - offset);
+        let before = (PIECE - used) / 2;
+        let mut input = vec![0f32; 2 * PIECE];
+        for (channel, samples) in music.iter().enumerate() {
+            for i in 0..PIECE {
+                if let Some(at) = (offset + i).checked_sub(before).filter(|at| *at < length) {
+                    input[channel * PIECE + i] = (samples[at] - mean) / spread;
+                }
+            }
+        }
+        let tensor = ort::value::Tensor::from_array((vec![1i64, 2, PIECE as i64], input)).map_err(|e| anyhow!("{e}"))?;
+        let outputs = session.run(ort::inputs!["mix" => tensor]).map_err(|e| anyhow!("The stems model failed: {e}"))?;
+        // stems: 1 x 4 stems x 2 channels x PIECE
+        let (_, out) = outputs[0].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
+        for (s, stem) in stems.iter_mut().enumerate() {
+            for (channel, samples) in stem.iter_mut().enumerate() {
+                let from = (s * 2 + channel) * PIECE + before;
+                for i in 0..used {
+                    samples[offset + i] += weight[i] * out[from + i];
+                }
+            }
+        }
+        for i in 0..used {
+            total[offset + i] += weight[i];
+        }
+    }
+    for stem in &mut stems {
+        for samples in stem.iter_mut() {
+            for (sample, total) in samples.iter_mut().zip(&total) {
+                *sample = *sample / total * spread + mean;
+            }
+        }
+    }
+    Ok(stems)
+}
+
+/// Split music into vocals.wav, drums.wav, bass.wav and other.wav (stems model: Demucs v4). only: one stem and the
+/// rest ("" = all). model: htdemucs. Answers { folder, stems, device, seconds, loadSeconds }.
 /// `only` keeps one stem plus everything else mixed together (e.g. only "vocals" gives vocals.wav and
 /// without-vocals.wav: voice isolation and karaoke).
 pub fn stems(input: &str, folder: &str, only: &str, model: &str) -> Result<Answer> {
     require_file(input)?;
     if !only.is_empty() && !STEMS.contains(&only) {
-        bail!("--only must be one of: {}", STEMS.join(", "));
+        bail!("--only must be one of: vocals, drums, bass, other");
+    }
+    if model != "htdemucs" {
+        bail!("--model must be htdemucs (the one stems model).");
     }
     if probe(input)?.audio().is_none() {
         bail!("\"{input}\" has no sound to split.");
     }
-    // The pack runs in its own folder, so it gets the full path of the output folder.
-    let given_folder = folder;
-    std::fs::create_dir_all(given_folder)?;
-    let folder = &path_string(dunce::canonicalize(given_folder)?);
-    let result = with_temp_dir(|temp| {
-        let prepared = file_in(temp, "music.wav");
-        ffmpeg(&strings!["-i", input, "-vn", "-ac", "2", "-ar", "44100", prepared])?;
-        run_pack("stems", &strings![prepared, folder, "--model", model])
-    })?;
-    // The pack answers { stems: { vocals: file, ... }, device, seconds, ramGb, ... }.
-    let mut measured = answer(result)?;
-    let files = measured.shift_remove("stems").unwrap_or(Value::Null);
-    let mut start = Answer::new();
-    start.insert("folder".into(), json!(given_folder));
-    if only.is_empty() {
-        let names: Vec<String> = files.as_object().map(|f| f.keys().cloned().collect()).unwrap_or_default();
-        start.insert("stems".into(), json!(names));
-        start.extend(measured);
-        return Ok(start);
+    require_model("stems")?;
+    let started = std::time::Instant::now();
+    onnx_model("stems", "htdemucs_fp16weights.onnx")?;
+    let load_seconds = started.elapsed().as_secs_f64();
+    let bytes = run_bytes("ffmpeg", &strings!["-hide_banner", "-loglevel", "error", "-i", input, "-vn", "-ac", "2", "-ar", STEMS_RATE, "-f", "f32le", "-"])?;
+    let mut music = vec![Vec::new(), Vec::new()];
+    for frame in bytes.chunks_exact(8) {
+        music[0].push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
+        music[1].push(f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]));
     }
-    // Mix the other stems into one file, then remove them.
-    let others: Vec<String> = STEMS.iter().filter(|name| **name != only).map(|name| file_in(folder, &format!("{name}.wav"))).collect();
-    let rest = file_in(folder, &format!("without-{only}.wav"));
-    let mut args = Vec::new();
-    for other in &others {
-        args.extend(strings!["-i", other]);
+    drop(bytes);
+    if music[0].is_empty() {
+        bail!("\"{input}\" has no sound to split.");
     }
-    args.extend(strings!["-filter_complex", format!("amix=inputs={}:normalize=0", others.len()), rest]);
-    ffmpeg(&args)?;
-    for other in &others {
-        let _ = std::fs::remove_file(other);
+    let working = std::time::Instant::now();
+    let mut separated = separate(&music)?;
+    let seconds = working.elapsed().as_secs_f64();
+    drop(music);
+    // Everything is worked out before anything is written: a job cancelled while separating leaves no files.
+    std::fs::create_dir_all(folder)?;
+    if !only.is_empty() {
+        // The one stem, and the others added together.
+        let kept = STEMS.iter().position(|name| *name == only).unwrap_or(0);
+        let mut rest = vec![vec![0f32; separated[0][0].len()]; 2];
+        for (_, stem) in separated.iter().enumerate().filter(|(s, _)| *s != kept) {
+            for (sum, channel) in rest.iter_mut().zip(stem) {
+                sum.iter_mut().zip(channel).for_each(|(sum, sample)| *sum += sample);
+            }
+        }
+        separated = vec![separated.swap_remove(kept), rest];
     }
-    start.insert("stems".into(), json!([only, format!("without-{only}")]));
-    start.extend(measured);
-    Ok(start)
+    let names: Vec<String> = if only.is_empty() { STEMS.iter().map(|s| s.to_string()).collect() } else { vec![only.to_string(), format!("without-{only}")] };
+    for (name, mut stem) in names.iter().zip(separated) {
+        // Turned down if it would clip.
+        let peak = stem.iter().flatten().fold(0f32, |peak, s| peak.max(s.abs()));
+        if peak > 0.99 {
+            stem.iter_mut().flatten().for_each(|s| *s *= 0.99 / peak);
+        }
+        crate::areas::sound::write_wav_16(&file_in(folder, &format!("{name}.wav")), &stem, STEMS_RATE)?;
+    }
+    answer(json!({ "folder": folder, "stems": names, "device": "cpu", "seconds": round_to(seconds, 1), "loadSeconds": round_to(load_seconds, 1) }))
 }
 
 // ---------- Commands ----------

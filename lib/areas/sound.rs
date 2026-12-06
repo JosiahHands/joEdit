@@ -78,32 +78,44 @@ pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
 /// Written a little at a time, so a long sound is not copied into memory again.
 pub fn write_wav(output: &str, channels: &[Vec<f32>], rate: u32) -> Result<()> {
     let refs: Vec<&[f32]> = channels.iter().map(Vec::as_slice).collect();
-    write_wav_slices(output, &refs, rate)
+    write_wav_slices(output, &refs, rate, false)
 }
 
-// write_wav for borrowed channels (a rendered Web Audio buffer).
-fn write_wav_slices(output: &str, channels: &[&[f32]], rate: u32) -> Result<()> {
+/// write_wav as 16-bit whole numbers (half the size; samples past -1..1 are clipped).
+pub fn write_wav_16(output: &str, channels: &[Vec<f32>], rate: u32) -> Result<()> {
+    let refs: Vec<&[f32]> = channels.iter().map(Vec::as_slice).collect();
+    write_wav_slices(output, &refs, rate, true)
+}
+
+// write_wav for borrowed channels (a rendered Web Audio buffer). sixteen: 16-bit whole numbers, not 32-bit floats.
+fn write_wav_slices(output: &str, channels: &[&[f32]], rate: u32, sixteen: bool) -> Result<()> {
     use std::io::Write;
     let frames = channels.first().map_or(0, |c| c.len());
     let count = channels.len() as u32;
-    let size = (frames * channels.len() * 4) as u32;
+    let bytes: u32 = if sixteen { 2 } else { 4 };
+    let size = frames as u32 * count * bytes;
     let mut data = std::io::BufWriter::new(fs::File::create(output)?);
     data.write_all(b"RIFF")?;
     data.write_all(&(36 + size).to_le_bytes())?;
     data.write_all(b"WAVEfmt ")?;
     data.write_all(&16u32.to_le_bytes())?;
-    data.write_all(&3u16.to_le_bytes())?; // 3 = float numbers
+    data.write_all(&(if sixteen { 1u16 } else { 3u16 }).to_le_bytes())?; // 1 = whole numbers, 3 = float numbers
     data.write_all(&(count as u16).to_le_bytes())?;
     data.write_all(&rate.to_le_bytes())?;
-    data.write_all(&(rate * count * 4).to_le_bytes())?;
-    data.write_all(&((count * 4) as u16).to_le_bytes())?;
-    data.write_all(&32u16.to_le_bytes())?;
+    data.write_all(&(rate * count * bytes).to_le_bytes())?;
+    data.write_all(&((count * bytes) as u16).to_le_bytes())?;
+    data.write_all(&(bytes as u16 * 8).to_le_bytes())?;
     data.write_all(b"data")?;
     data.write_all(&size.to_le_bytes())?;
     // Channels interleaved: left, right, left, right ...
     for i in 0..frames {
         for channel in channels {
-            data.write_all(&channel.get(i).copied().unwrap_or(0.0).to_le_bytes())?;
+            let sample = channel.get(i).copied().unwrap_or(0.0);
+            if sixteen {
+                data.write_all(&((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())?;
+            } else {
+                data.write_all(&sample.to_le_bytes())?;
+            }
         }
     }
     data.flush()?;
@@ -120,7 +132,7 @@ pub fn save_sound(channels: &[Vec<f32>], output: &str) -> Result<()> {
 fn save_slices(channels: &[&[f32]], output: &str) -> Result<()> {
     with_temp_dir(|folder| {
         let raw = file_in(folder, "sound.wav");
-        write_wav_slices(&raw, channels, RATE)?;
+        write_wav_slices(&raw, channels, RATE, false)?;
         let mut args = strings!["-i", raw];
         if output.to_lowercase().ends_with(".wav") {
             args.extend(strings!["-c:a", "pcm_s16le"]);
