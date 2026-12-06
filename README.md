@@ -31,7 +31,14 @@ And ask for what you want:
 
 ## What you get with 3.1
 
-A light core: the download is the program alone, which does pictures, titles, motion graphics, sound design and music out of the box. FFmpeg comes with setup; GPU effects, AI models, Three.js and the AI packs are downloaded only when you ask for them (`joedit install <name>`), so you never store what you don't use.
+A light core: the download is the program alone, and you add only what you use (`joedit install <name>`).
+
+| | 3.0 | 3.1 |
+|---|---|---|
+| Download (macOS) | 77 MB, everything | the program; FFmpeg comes with setup, the rest on request |
+| The program | 48 MB | **29 MB** (the AI engine is an add-on) |
+| Out of the box | everything, whether used or not | pictures, titles, motion graphics, sound, music, video editing |
+| Stem splitting, voice cloning | Python packs (uv, PyTorch, GBs) | **built in**, run inside joEdit: same quality, no Python |
 
 ## What you got with 3.0
 

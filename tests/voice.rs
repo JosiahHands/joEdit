@@ -219,6 +219,12 @@ fn stems_gives_four_stems_that_follow_the_music_across_pieces() {
         loudness(&file(&format!("end-{name}.wav")), 0.0)
     };
     assert!(end("drums") > end("bass") + 10.0);
+    // Splitting another song into the same folder with --only leaves no stem of the first song behind.
+    ok_json(&["voice", "stems", &file("parts.wav"), &file("four"), "--only", "bass"]);
+    for name in ["drums", "other", "vocals"] {
+        assert!(!std::path::Path::new(&file(&format!("four/{name}.wav"))).exists(), "{name}.wav is left from the earlier split");
+    }
+    assert!(std::path::Path::new(&file("four/without-bass.wav")).exists());
 }
 
 #[test]

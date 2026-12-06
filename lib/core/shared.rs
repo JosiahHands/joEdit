@@ -3121,7 +3121,9 @@ pub fn write_pack_files(name: &str) -> Result<PathBuf> {
     let written: HashMap<&str, &str> = stamp.lines().filter_map(|line| line.split_once(' ')).collect();
     let on_disk: Vec<Option<Vec<u8>>> = files.iter().map(|(file, _)| fs::read(place(file)).ok()).collect();
     let fresh = on_disk.iter().all(Option::is_none);
-    let ours = !written.is_empty() || fresh || files.iter().zip(&on_disk).all(|((_, bytes), have)| have.as_deref() == Some(*bytes));
+    // The same file with Windows line endings counts as the same (joEdit 3.0's Windows zip had them).
+    let same = |have: &[u8], bytes: &[u8]| have == bytes || have.iter().filter(|b| **b != b'\r').eq(bytes.iter().filter(|b| **b != b'\r'));
+    let ours = !written.is_empty() || fresh || files.iter().zip(&on_disk).all(|((_, bytes), have)| have.as_deref().is_some_and(|have| same(have, bytes)));
     if ours {
         let mut lines = Vec::new();
         for ((file, bytes), have) in files.iter().zip(&on_disk) {
@@ -4260,7 +4262,7 @@ pub fn install_add_on(name: &str) -> Result<Answer> {
         return answer(json!({ "addOn": name, "installed": true, "note": "already installed" }));
     }
     if is_source_checkout() {
-        bail!("This is a source checkout: lib/libs/{name} comes with the source (ffmpeg: `cargo build --release` fetches it). It is never downloaded here.");
+        bail!("This is a source checkout: lib/libs/{name} comes with the source (ffmpeg and onnxruntime: `cargo build --release` fetches them). It is never downloaded here.");
     }
     fs::create_dir_all(&*LIBS)?;
     // One install at a time in this joEdit folder (the same lock install.sh, install.ps1 and update take).

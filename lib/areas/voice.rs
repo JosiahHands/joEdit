@@ -1190,6 +1190,14 @@ pub fn stems(input: &str, folder: &str, only: &str, model: &str) -> Result<Answe
         separated = vec![separated.swap_remove(kept), rest];
     }
     let names: Vec<String> = if only.is_empty() { STEMS.iter().map(|s| s.to_string()).collect() } else { vec![only.to_string(), format!("without-{only}")] };
+    // Stems an earlier split left in the folder go, so every stem there is from this song.
+    for stem in STEMS {
+        for old in [stem.to_string(), format!("without-{stem}")] {
+            if !names.contains(&old) {
+                let _ = std::fs::remove_file(file_in(folder, &format!("{old}.wav")));
+            }
+        }
+    }
     for (name, mut stem) in names.iter().zip(separated) {
         // Turned down if it would clip.
         let peak = stem.iter().flatten().fold(0f32, |peak, s| peak.max(s.abs()));

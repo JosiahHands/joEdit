@@ -756,6 +756,13 @@ fn setup_writes_installed_packs_recipes_from_the_program_and_keeps_your_own() {
     }
     fs::create_dir_all(recipe("image")).unwrap();
     fs::write(recipe("image/run.py"), "mine").unwrap();
+    // joEdit 3.0's Windows zip gave the videogen recipe Windows line endings: still joEdit's own.
+    installed_pack(&home, "videogen");
+    fs::create_dir_all(recipe("videogen")).unwrap();
+    for file in ["pyproject.toml", "run.py", "uv.lock"] {
+        let lf = String::from_utf8(pack_file(&format!("videogen/{file}")).unwrap().to_vec()).unwrap();
+        fs::write(recipe(&format!("videogen/{file}")), lf.replace('\n', "\r\n")).unwrap();
+    }
     let first = cli_in(&home, &home, &["setup"], &[]);
     assert_eq!(first.code, 0, "{}", first.stderr);
     let answer: serde_json::Value = serde_json::from_str(first.stdout.trim()).unwrap();
@@ -768,6 +775,8 @@ fn setup_writes_installed_packs_recipes_from_the_program_and_keeps_your_own() {
     assert_eq!(fs::read(recipe("song/run.py")).unwrap(), pack_file("song/run.py").unwrap());
     assert_eq!(fs::read_to_string(recipe("image/run.py")).unwrap(), "mine");
     assert!(!recipe("image/uv.lock").exists());
+    assert_eq!(fs::read(recipe("videogen/run.py")).unwrap(), pack_file("videogen/run.py").unwrap());
+    assert!(recipe("videogen/.joedit-recipe").exists());
     // A file joEdit wrote follows the program (here: an older run.py joEdit wrote); one changed by hand is kept.
     let stamp = fs::read_to_string(recipe("song/.joedit-recipe")).unwrap();
     let older = format!("run.py {}", sha256_text("older"));

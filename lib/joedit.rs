@@ -431,6 +431,10 @@ pub fn update(check: bool) -> Result<Answer> {
         return answer(json!({ "from": VERSION, "to": VERSION, "updated": false, "changedPacks": [], "note": format!("joEdit {VERSION} is the newest release.") }));
     }
     let Some(zip_name) = release_zip() else { bail!("There is no joEdit release for {} {}.", platform(), arch()) };
+    // The program's real path (not a link to it), read now: after the swap, Linux names the running (deleted)
+    // program "joedit.old (deleted)".
+    let exe = std::env::current_exe()?;
+    let exe = dunce::canonicalize(&exe).unwrap_or(exe);
     {
         // One install or update at a time (install.sh and install.ps1 take the same lock), held until the swap is
         // done and let go before setup (which takes it for each add-on it installs).
@@ -446,15 +450,14 @@ pub fn update(check: bool) -> Result<Answer> {
         }
         let work = LIB.join(format!(".update-{}-{}", std::process::id(), random_id(6)));
         fs::create_dir_all(&work)?;
-        let (result, kept_safe) = download_and_swap(&latest, zip_name, &work);
+        let (result, kept_safe) = download_and_swap(&latest, zip_name, &work, &exe);
         // The work folder holds the old parts only when they could not all be put back: then it stays.
         if kept_safe {
             remove_folder(&work);
         }
         result?;
     }
-    // The new program brings the add-ons and pack recipes up to its version.
-    let exe = std::env::current_exe()?;
+    // The new program (now at the same path) brings the add-ons and pack recipes up to its version.
     let mut setup = std::process::Command::new(&exe);
     setup.arg("setup").env("JOEDIT_HOME", &*LIB).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
     let ran = output_safely(&mut setup);
@@ -471,7 +474,7 @@ pub fn update(check: bool) -> Result<Answer> {
 
 // Download the release into `work` and swap it in. Answers whether it worked, and whether every old part is back in
 // place or was replaced (false: some are still in `work`).
-fn download_and_swap(latest: &str, zip_name: &str, work: &Path) -> (Result<()>, bool) {
+fn download_and_swap(latest: &str, zip_name: &str, work: &Path, exe: &Path) -> (Result<()>, bool) {
     let prepared = (|| -> Result<_> {
         let zip = work.join("joEdit.zip");
         eprintln!("Downloading joEdit {latest} ({zip_name})");
@@ -482,7 +485,7 @@ fn download_and_swap(latest: &str, zip_name: &str, work: &Path) -> (Result<()>, 
         if !new.join("packs").join("joedit_pack.py").exists() {
             bail!("The download is not a joEdit release (no joEdit/packs/joedit_pack.py inside).");
         }
-        let exe = std::env::current_exe()?;
+        let exe = exe.to_path_buf();
         let program = new.join(exe_name("joedit"));
         if !program.exists() {
             bail!("The download is missing the joedit program: nothing was changed.");
