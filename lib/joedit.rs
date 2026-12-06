@@ -165,7 +165,7 @@ pub fn doctor() -> Result<Answer> {
         })
         .collect();
     // Outside programs that unlock extra areas. Install one only when a task needs it.
-    let optional = vec![chrome(), blender(), Tool { optional: Some(true), ..tool("uv", &["--version"], "Python AI packs: song, image, clone, stems, videogen", UV_INSTALL.to_string()) }];
+    let optional = vec![chrome(), blender(), Tool { optional: Some(true), ..tool("uv", &["--version"], "Python AI packs: song, image, clone, videogen", UV_INSTALL.to_string()) }];
 
     // The libraries, fonts and transitions are built into the program.
     let versions: Vec<&str> = CRATE_VERSIONS.split(',').collect();
@@ -344,9 +344,6 @@ pub fn bench(only: &[String], output: &str) -> Result<Answer> {
     let packs: Vec<PackInfo> = all.into_iter().filter(|p| p.installed && (only.is_empty() || only.contains(&p.name))).collect();
     let folder = make_temp_dir("joedit-bench-")?;
     let file = |name: &str| file_in(&folder, name);
-    // A 20-second mix of a tone and noise, for packs that need a sound to work on.
-    let mix = file("mix.wav");
-    run("ffmpeg", &["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=220:d=20", "-f", "lavfi", "-i", "anoisesrc=d=20:a=0.05", "-filter_complex", "amix=inputs=2", "-ac", "2", &mix])?;
     // The job each pack does (n = 1 cold, 2 warm).
     let job = |name: &str, n: u32| -> Option<(&'static str, Result<Answer>)> {
         let seed = Some(f64::from(n));
@@ -356,7 +353,6 @@ pub fn bench(only: &[String], output: &str) -> Result<Answer> {
                 picture::generate(&file(&format!("picture-{n}.png")), "a lighthouse on a cliff at dawn, film photo", &picture::GenerateOptions { width: Some(768.0), height: Some(768.0), seed, ..Default::default() }),
             ),
             "song" => ("30 s instrumental song", music::song(&file(&format!("song-{n}.wav")), "upbeat indie pop, guitar, drums, bass", &music::SongOptions { duration: Some(30.0), seed, ..Default::default() })),
-            "stems" => ("split 20 s of sound", voice::stems(&mix, &file(&format!("stems-{n}")), "", "htdemucs")),
             "clone" => ("one cloned sentence", {
                 let sample = file("voice.wav");
                 let spoken = if Path::new(&sample).exists() {

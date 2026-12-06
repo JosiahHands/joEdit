@@ -3495,6 +3495,8 @@ pub fn stop_workers() -> Vec<String> {
 #[derive(Debug, Clone, Serialize)]
 pub struct AiModel {
     pub repo: &'static str,
+    /// The repo's commit the files come from ("main" = its newest).
+    pub revision: &'static str,
     pub files: Vec<String>,
     pub does: &'static str,
     pub license: &'static str,
@@ -3509,7 +3511,7 @@ fn whisper_files(encoder: &str) -> Vec<String> {
 
 /// Every AI model joEdit can add, by name.
 pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(|| {
-    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license };
+    let model = |repo, files: Vec<String>, does, license| AiModel { repo, revision: "main", files, does, license };
     IndexMap::from([
         ("whisper", model("onnx-community/whisper-base_timestamped", whisper_files("encoder_model"), "listen transcribe, captions: speech to text with the time of every word (~100 languages). 210 MB", "MIT")),
         ("whisper-tiny", model("onnx-community/whisper-tiny_timestamped", whisper_files("encoder_model"), "transcribe --model tiny: fastest, rougher. 120 MB", "MIT")),
@@ -3575,6 +3577,14 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
         ),
         ("speakers", model("Xenova/wavlm-base-plus-sv", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "listen speakers: who speaks when, from voice fingerprints (WavLM). 400 MB", "MIT")),
         ("faces", model("opencv/face_detection_yunet", strings!["face_detection_yunet_2023mar.onnx"], "look faces, look track --what face, video blur-faces: find faces (YuNet). 0.2 MB", "MIT")),
+        (
+            "stems",
+            // Demucs v4 (htdemucs) as one ONNX file, the spectrogram steps inside it; its weights stored as 16-bit.
+            AiModel {
+                revision: "d54ed9eb60e258ea82131c6ee14578628816456a",
+                ..model("StemSplitio/htdemucs-onnx", strings!["htdemucs_fp16weights.onnx"], "voice stems: split music into vocals, drums, bass and other (Demucs v4). 170 MB", "MIT")
+            },
+        ),
     ])
 });
 
@@ -3655,7 +3665,7 @@ pub fn install_model(name: &str) -> Result<Answer> {
             continue;
         }
         eprintln!("Adding {name}: {file}");
-        download(&format!("https://huggingface.co/{}/resolve/main/{file}", model.repo), &target)?;
+        download(&format!("https://huggingface.co/{}/resolve/{}/{file}", model.repo, model.revision), &target)?;
     }
     answer(json!({ "model": name, "installed": true }))
 }

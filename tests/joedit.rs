@@ -472,7 +472,7 @@ fn an_asset_counts_as_installed_only_when_its_install_finished() {
 
 // Any installed pack's Python (the GPU lock test only needs joedit_pack.py).
 fn any_python() -> Option<String> {
-    ["song", "stems", "image", "clone", "videogen"].into_iter().find_map(pack_python)
+    ["song", "image", "clone", "videogen"].into_iter().find_map(pack_python)
 }
 
 #[test]
@@ -520,31 +520,39 @@ sys.exit(0 if lines == ["start", "end"] * 4 else 1)
 }
 
 #[test]
+fn stems_is_an_ai_model_pinned_to_one_commit_not_a_python_pack() {
+    // `install stems` adds a model (it is found among the models before the packs), from a fixed commit of its repo.
+    let listed = ok_json(&["packs"]);
+    let stems = listed["models"].as_array().unwrap().iter().find(|m| m["name"] == "stems").cloned();
+    assert!(stems.as_ref().is_some_and(|m| m["license"] == "MIT"), "{listed}");
+    assert!(!listed["packs"].as_array().unwrap().iter().any(|p| p["name"] == "stems"), "{listed}");
+    let model = &joedit::core::shared::AI_MODELS["stems"];
+    assert!(model.revision.len() == 40 && model.revision.chars().all(|c| c.is_ascii_hexdigit()), "{}", model.revision);
+    // Without the model, the command says how to add it.
+    if !has_model("stems") {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=1", "-ac", "2", &file("stems-none.wav")]);
+        let result = cli(&["voice", "stems", &file("stems-none.wav"), &file("stems-none")]);
+        assert!(result.stderr.contains("install stems"), "{}", result.stderr);
+    }
+}
+
+#[test]
 fn a_cancelled_stem_separation_stops_and_writes_nothing() {
-    let Some(py) = pack_python("stems").filter(|_| has_pack("stems")) else { return skip("stems pack not installed") };
-    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=12", "-ac", "2", "-ar", "44100", &file("stems-in.wav")]);
-    let script = format!(
-        r#"
-import os, sys
-sys.path.insert(0, os.path.join(os.environ["JOEDIT_LIB"], "packs", "stems"))
-import run, joedit_pack
-folder = {}
-args = run.parser.parse_args([{}, folder])
-def progress(step=None, total=None, phase=None):
-    if step is not None:  # cancelled while Demucs is working through the song
-        raise joedit_pack.Cancelled()
-try:
-    run.make({{}}, args, progress)
-    print("finished anyway")
-except joedit_pack.Cancelled:
-    print("cancelled; wrote files:", os.path.exists(folder))
-"#,
-        quoted(&file("stems-cancelled")),
-        quoted(&file("stems-in.wav"))
-    );
-    let (code, out) = python(&py, "stems-cancel.py", &script);
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("cancelled; wrote files: False"), "{out}");
+    if !has_model("stems") {
+        return skip("stems model not installed");
+    }
+    // A minute of sound: about ten pieces for the model, so it is still separating when the job is cancelled.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=60", "-ac", "2", "-ar", "44100", &file("stems-in.wav")]);
+    let folder = file("stems-cancelled");
+    let _ = fs::remove_dir_all(&folder);
+    let id = ok_json(&["voice", "stems", &file("stems-in.wav"), &folder, "--background"])["job"].as_str().unwrap().to_string();
+    let record = jobs_folder().join(format!("{id}.json"));
+    let separating = wait_until(120.0, || fs::read_to_string(&record).unwrap_or_default().contains("separating piece"));
+    assert!(separating, "{}", fs::read_to_string(&record).unwrap_or_default());
+    let cancelled = ok_json(&["jobs", "cancel", &id])["job"].clone();
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    let written: Vec<String> = fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(written.is_empty(), "{written:?}");
 }
 
 #[test]
