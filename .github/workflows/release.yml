@@ -1,6 +1,9 @@
 # Auto release: a commit on main whose title starts with a version, like "v2.1.1: color fixes",
 # is tagged v2.1.1 and published as "joEdit 2.1.1". The release notes are the commit message body.
-# Each release carries a ready-to-run joEdit folder for macOS, Windows and Linux (no Rust or Node needed).
+# Each release carries a ready-to-run joEdit folder for macOS, Windows and Linux (no Rust or Node needed): the
+# program, AGENTS.md, LICENSE, packs/joedit_pack.py and an empty libs/. Add-ons are separate files of the same
+# release that `joedit install <name>` downloads: raylib-<system>.zip and three.zip (made from lib/libs, checked file
+# by file against the SHA-256 built into the program). FFmpeg comes from jellyfin-ffmpeg (`joedit setup`).
 name: Release
 
 on:
@@ -37,10 +40,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: macos-latest, name: macos-arm64 }
-          - { os: ubuntu-latest, name: linux-x64 }
-          - { os: ubuntu-24.04-arm, name: linux-arm64 }
-          - { os: windows-latest, name: windows-x64 }
+          - { os: macos-latest, name: macos-arm64, raylib: libraylib.dylib }
+          - { os: ubuntu-latest, name: linux-x64, raylib: libraylib.so }
+          - { os: ubuntu-24.04-arm, name: linux-arm64, raylib: libraylib-arm64.so }
+          - { os: windows-latest, name: windows-x64, raylib: raylib.dll }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -54,31 +57,34 @@ jobs:
       - name: Build
         # The dist profile (lib/Cargo.toml): link-time optimized and stripped, for a smaller program.
         run: cargo build --profile dist --manifest-path lib/Cargo.toml
-      - name: Pack the joEdit folder
+      - name: Pack the joEdit folder and the add-ons
         shell: bash
         run: |
-          mkdir -p dist/joEdit
+          mkdir -p dist/joEdit/packs dist/joEdit/libs
           cp lib/target/dist/joedit* dist/joEdit/ 2>/dev/null || true
           rm -f dist/joEdit/*.d dist/joEdit/*.pdb
-          # Libraries the program loads from its own folder (ONNX Runtime's DirectML.dll on Windows).
-          cp lib/target/dist/*.dll lib/target/dist/*.so lib/target/dist/*.dylib dist/joEdit/ 2>/dev/null || true
-          cp -r lib/AGENTS.md lib/LICENSE lib/packs dist/joEdit/
-          mkdir -p dist/joEdit/libs
-          cp -r lib/libs/fonts lib/libs/raylib lib/libs/ffmpeg lib/libs/gl-transitions lib/libs/three dist/joEdit/libs/
-          find dist/joEdit -name __pycache__ -prune -exec rm -rf {} +
+          cp lib/AGENTS.md lib/LICENSE dist/joEdit/
+          # The pack runtime: the recipes are built into the program. joEdit 3.0's update and the installers need
+          # packs/joedit_pack.py and a libs/ folder in the zip (the placeholder keeps the folder in every zip).
+          cp lib/packs/joedit_pack.py dist/joEdit/packs/
+          echo "Add-ons go here: joedit install <name> (see joedit packs)." > dist/joEdit/libs/README.txt
           # Every system unzips to joEdit/: macOS and Linux zips hold a joEdit/ folder; Windows' "Extract All" names
           # the folder after the zip, so the Windows zip is joEdit.zip with the files at its top.
           if [ "${{ runner.os }}" = "Windows" ]; then
             (cd dist/joEdit && 7z a -tzip ../joEdit.zip . > /dev/null)
-            echo "ZIP=joEdit.zip" >> "$GITHUB_ENV"
           else
             (cd dist && 7z a -tzip "joEdit-${{ matrix.name }}.zip" joEdit > /dev/null)
-            echo "ZIP=joEdit-${{ matrix.name }}.zip" >> "$GITHUB_ENV"
           fi
+          # The raylib add-on for this system, and (once) the three add-on: their files at the top of the zip.
+          (cd lib/libs/raylib && 7z a -tzip "../../../dist/raylib-${{ matrix.name }}.zip" LICENSE "${{ matrix.raylib }}" > /dev/null)
+          if [ "${{ matrix.name }}" = "linux-x64" ]; then
+            (cd lib/libs/three && 7z a -tzip ../../../dist/three.zip . > /dev/null)
+          fi
+          rm -rf dist/joEdit
       - uses: actions/upload-artifact@v4
         with:
           name: joEdit-${{ matrix.name }}
-          path: dist/${{ env.ZIP }}
+          path: dist/*.zip
 
   release:
     needs: [version, build]

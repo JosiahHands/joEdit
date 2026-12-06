@@ -36,16 +36,10 @@ fn has_alpha(format: &str) -> bool {
 // into an off-screen picture (a render texture), which is then read back as RGBA pixels.
 // Texture coordinates: uv (0, 0) is the top-left corner, (1, 1) the bottom-right.
 
-/// The raylib 6.2 library file for a system (Node-style names: platform darwin | win32 | linux, arch arm64 | x64).
-/// libs/raylib has macOS (Intel and Apple), Windows x64 and Linux x64/arm64. This system: raylib_file(platform(), arch()).
+/// The raylib 6.2 library file for a system (Node-style names: platform darwin | win32 | linux, arch arm64 | x64),
+/// in the raylib add-on (libs/raylib: `joedit install raylib`). This system: raylib_file(platform(), arch()).
 pub fn raylib_file(platform: &str, arch: &str) -> PathBuf {
-    let name = match (platform, arch) {
-        ("darwin", _) => "libraylib.dylib",
-        ("win32", _) => "raylib.dll",
-        (_, "arm64") => "libraylib-arm64.so",
-        _ => "libraylib.so",
-    };
-    LIBS.join("raylib").join(name)
+    LIBS.join("raylib").join(raylib_library(platform, arch))
 }
 
 // raylib's structs, exactly as its C header lays them out.
@@ -196,11 +190,8 @@ unsafe fn gl_function<T: Copy>(library: &Library, name: &str) -> Result<T> {
 }
 
 fn start_gpu() -> Result<Gpu> {
+    require_add_on("raylib")?;
     let file = raylib_file(platform(), arch());
-    if !file.exists() {
-        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        bail!("GPU effects need raylib 6.2 at {}. joEdit includes macOS, Windows x64 and Linux builds; for this system place {name} there.", file.display());
-    }
     let gl_file = match platform() {
         "darwin" => "/System/Library/Frameworks/OpenGL.framework/OpenGL",
         "win32" => "opengl32.dll",
@@ -1645,8 +1636,8 @@ pub fn all_transitions() -> &'static IndexMap<String, Transition> {
     static LIST: LazyLock<IndexMap<String, Transition>> = LazyLock::new(|| {
         let mut list = IndexMap::new();
         let skip = ["luma", "displacement", "cannabisleaf"]; // these need extra pictures, or do not suit a studio
-        let file = path_string(LIBS.join("gl-transitions").join("gl-transitions.json"));
-        let collection = read_json(&file).unwrap_or_else(|error| panic!("joEdit's gl-transitions are missing or broken: {error:#}"));
+        // Built into the program (lib/libs/gl-transitions, MIT).
+        let collection: Value = serde_json::from_str(include_str!("../libs/gl-transitions/gl-transitions.json")).expect("joEdit's gl-transitions are broken");
         for t in collection.as_array().into_iter().flatten() {
             let name = t["name"].as_str().unwrap_or_default();
             if skip.contains(&name) {

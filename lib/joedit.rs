@@ -1,8 +1,8 @@
 //! joEdit: one entry point for every tool.
 //! Usage: joedit <area> <command> ...   (areas: picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d)
-//!        joedit doctor | check <file> | packs | install <model, asset or pack> | bench | jobs | update
+//!        joedit doctor | setup | check <file> | packs | install <add-on, model, asset or pack> | bench | jobs | update
 //!        joedit            (lists every command)
-//! This file also holds the top-level commands: doctor, check, bench, jobs and update.
+//! This file also holds the top-level commands: doctor, setup, check, bench, jobs and update.
 //! It is the program, and also the library's `joedit::cli` module (movie render uses `check`).
 
 use joedit::areas::{fx, graphics, listen, look, movie, music, picture, sound, three_d, video, voice};
@@ -121,15 +121,15 @@ const LIBRARIES: &[(&str, &str)] = &[
     ("ort", "runs AI models (ONNX Runtime): speech to text, voices, cutout, depth, search by meaning"),
     ("tokenizers", "turns text into tokens for the AI models"),
     ("rustysynth", "plays MIDI scores with the instruments SoundFont (music compose)"),
-    ("libloading", "loads raylib (libs/raylib) for GPU effects, transitions and shaders"),
+    ("libloading", "loads the raylib add-on (libs/raylib) for GPU effects, transitions and shaders"),
     ("rquickjs", "runs agent-written JavaScript (canvas drawings, sound designs)"),
     ("tungstenite", "talks to Chrome (DevTools protocol) for HTML pages"),
     ("ureq", "downloads for install and update (nothing else goes online)"),
 ];
 
 /// Check everything joEdit needs and say exactly how to install what is missing.
-/// Three groups: what joEdit needs (tools + libraries), downloads it makes on first use (assets, packs),
-/// and optional outside programs that unlock extra areas. Agents install optional ones only when a task needs them.
+/// Groups: what joEdit needs (ffmpeg and the built-in engine), add-ons (downloaded on request), downloads for AI
+/// (models, assets, packs), and optional outside programs. Agents install optional ones only when a task needs them.
 pub fn doctor() -> Result<Answer> {
     let tool = |name: &str, args: &[&str], needed_for: &str, fix: String| -> Tool {
         let version = version_of(name, args);
@@ -139,35 +139,35 @@ pub fn doctor() -> Result<Answer> {
             Tool { name: name.into(), found: true, version: Some(version), needed_for: needed_for.into(), ..Default::default() }
         }
     };
-    let bundled = format!("joEdit's FFmpeg belongs in {}: reinstall joEdit, or build it from source (the build fetches it)", path_string(LIBS.join("ffmpeg")));
-    let font = DEFAULT_FONT.exists();
-    let raylib = fx::raylib_file(platform(), arch());
-    let has_raylib = raylib.exists();
-    // joEdit's own ffmpeg and ffprobe: their paths are shown so they can be run directly for anything joEdit has no command for.
+    let fix = if is_source_checkout() {
+        format!("this source checkout's FFmpeg is fetched by the build into {}: run cargo build --release", path_string(LIBS.join("ffmpeg")))
+    } else {
+        format!("{CLI} setup (installs the ffmpeg add-on)")
+    };
+    // joEdit's ffmpeg and ffprobe: their paths are shown so they can be run directly for anything joEdit has no command for.
     let tools = vec![
-        Tool { path: Some(FFMPEG.clone()), ..tool("ffmpeg", &["-version"], "video, sound, look, listen, check", bundled.clone()) },
-        Tool { path: Some(FFPROBE.clone()), ..tool("ffprobe", &["-version"], "reading media files (every area)", bundled) },
-        Tool {
-            name: "font".into(),
-            found: font,
-            version: Some(path_string(&*DEFAULT_FONT)),
-            needed_for: "text and labels".into(),
-            fix: (!font).then(|| format!("the fonts come with joEdit in {}: restore that folder", path_string(&*FONTS))),
-            ..Default::default()
-        },
-        Tool {
-            name: "raylib".into(),
-            found: has_raylib,
-            version: Some(path_string(&raylib)),
-            needed_for: "fx (GPU effects, particles, transitions, LUTs)".into(),
-            fix: (!has_raylib).then(|| format!("joEdit includes raylib 6.2 for macOS, Windows x64 and Linux x64/arm64; on this system place it at {}", path_string(&raylib))),
-            ..Default::default()
-        },
+        Tool { path: Some(FFMPEG.clone()), ..tool("ffmpeg", &["-version"], "video, sound, look, listen, movie, check", fix.clone()) },
+        Tool { path: Some(FFPROBE.clone()), ..tool("ffprobe", &["-version"], "reading media files (every area)", fix) },
     ];
+    // Add-ons: optional, each installed with one command when a task needs it (ffmpeg is in tools above).
+    let add_ons: Vec<Value> = ADD_ONS
+        .iter()
+        .filter(|a| a.name != "ffmpeg")
+        .map(|a| {
+            let (found, current) = ((a.found)(), (a.current)());
+            let mut entry = json!({ "name": a.name, "found": found, "neededFor": a.does, "optional": true });
+            if !found {
+                entry["fix"] = json!(format!("{CLI} install {}", a.name));
+            } else if !current && !is_source_checkout() {
+                entry["fix"] = json!(format!("{CLI} setup (brings it up to this version)"));
+            }
+            entry
+        })
+        .collect();
     // Outside programs that unlock extra areas. Install one only when a task needs it.
     let optional = vec![chrome(), blender(), Tool { optional: Some(true), ..tool("uv", &["--version"], "Python AI packs: song, image, clone, stems, videogen", UV_INSTALL.to_string()) }];
 
-    // The libraries are built in; the transitions collection is a data file in libs/.
+    // The libraries, fonts and transitions are built into the program.
     let versions: Vec<&str> = CRATE_VERSIONS.split(',').collect();
     let mut list: Vec<String> = LIBRARIES
         .iter()
@@ -176,24 +176,20 @@ pub fn doctor() -> Result<Answer> {
             format!("{name} {version}: {does}")
         })
         .collect();
-    let transitions = LIBS.join("gl-transitions").join("gl-transitions.json");
     list.push("gl-transitions 1.43.0: transition shaders for fx and movies".into());
-    let libraries = if transitions.exists() {
-        json!({ "found": true, "list": list })
-    } else {
-        json!({ "found": false, "missing": ["gl-transitions"], "fix": format!("restore {} (it comes with joEdit)", path_string(LIBS.join("gl-transitions"))) })
-    };
-    let ready = tools.iter().all(|t| t.found) && transitions.exists();
+    list.push(format!("fonts: {} (SIL Open Font License)", FONT_FAMILIES.iter().map(|(_, family)| *family).collect::<Vec<_>>().join(", ")));
+    let ready = tools.iter().all(|t| t.found);
     let next = [
         if ready { "Everything needed is installed. Read AGENTS.md to start." } else { "Install what is missing (see each 'fix'), then run doctor again." },
-        "AI models, assets, packs and optional programs unlock extra features. Everything runs offline on this computer;",
-        &format!("add one only when a task needs it ({CLI} install <name> for models, assets and packs)."),
+        "Add-ons, AI models, assets, packs and optional programs unlock extra features. Everything runs offline on this computer;",
+        &format!("add one only when a task needs it ({CLI} install <name>)."),
     ]
     .join(" ");
     answer(json!({
         "ready": ready,
         "tools": tools,
-        "libraries": libraries,
+        "addOns": add_ons,
+        "libraries": { "found": true, "list": list },
         "optional": optional,
         "machine": machine(),
         "models": list_models(),
@@ -420,11 +416,12 @@ pub fn bench(only: &[String], output: &str) -> Result<Answer> {
 
 // ---------- update: the newest release, in place ----------
 
-/// Replace this joEdit (a release folder) with the newest release: the program, libs/, packs/, AGENTS.md and
-/// LICENSE. Your models, assets, packs, jobs and caches (.models, .assets, .packs, .jobs, .joedit-cache) are kept.
-/// check: only say whether there is a newer one. This and `install` are the only commands that go online.
+/// Replace this joEdit (a release folder) with the newest release: the program, AGENTS.md, LICENSE and the pack
+/// runtime (packs/joedit_pack.py), then run the new program's `setup` (add-ons and pack recipes up to the new version).
+/// Your add-ons, models, assets, packs, jobs and caches (libs/, .models, .assets, .packs, .jobs, .joedit-cache) are kept.
+/// check: only say whether there is a newer one. This, setup and `install` are the only commands that go online.
 pub fn update(check: bool) -> Result<Answer> {
-    if LIB.join("Cargo.toml").exists() {
+    if is_source_checkout() {
         bail!("This is a source checkout: update with `git pull` and `cargo build --release`.");
     }
     let latest = latest_release()?;
@@ -436,36 +433,47 @@ pub fn update(check: bool) -> Result<Answer> {
         return answer(json!({ "from": VERSION, "to": VERSION, "updated": false, "changedPacks": [], "note": format!("joEdit {VERSION} is the newest release.") }));
     }
     let Some(zip_name) = release_zip() else { bail!("There is no joEdit release for {} {}.", platform(), arch()) };
-    // One install or update at a time (install.sh and install.ps1 take the same lock), held until it is done.
-    let _lock = take_install_lock(&LIB)?;
-    // Work folders left by an update that was stopped by force (none is running: this one holds the lock). One that
-    // still holds old parts (old-libs ...) that could not be put back is kept.
-    for entry in fs::read_dir(&*LIB)?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let holds_old = fs::read_dir(entry.path()).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("old-"));
-        if (name == ".update" || name.starts_with(".update-")) && !holds_old {
-            remove_folder(&entry.path());
+    {
+        // One install or update at a time (install.sh and install.ps1 take the same lock), held until the swap is
+        // done and let go before setup (which takes it for each add-on it installs).
+        let _lock = take_install_lock(&LIB)?;
+        // Work folders left by an update that was stopped by force (none is running: this one holds the lock). One that
+        // still holds old parts (old-joedit_pack.py ...) that could not be put back is kept.
+        for entry in fs::read_dir(&*LIB)?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let holds_old = fs::read_dir(entry.path()).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("old-"));
+            if (name == ".update" || name.starts_with(".update-")) && !holds_old {
+                remove_folder(&entry.path());
+            }
         }
+        let work = LIB.join(format!(".update-{}-{}", std::process::id(), random_id(6)));
+        fs::create_dir_all(&work)?;
+        let (result, kept_safe) = download_and_swap(&latest, zip_name, &work);
+        // The work folder holds the old parts only when they could not all be put back: then it stays.
+        if kept_safe {
+            remove_folder(&work);
+        }
+        result?;
     }
-    let work = LIB.join(format!(".update-{}-{}", std::process::id(), random_id(6)));
-    fs::create_dir_all(&work)?;
-    let (result, kept_safe) = download_and_swap(&latest, zip_name, &work);
-    // The work folder holds the old parts only when they could not all be put back: then it stays.
-    if kept_safe {
-        remove_folder(&work);
-    }
-    let changed = result?;
-    let mut made = answer(json!({ "from": VERSION, "to": latest, "updated": true, "changedPacks": changed }))?;
-    if !changed.is_empty() {
-        let again: Vec<String> = changed.iter().map(|name| format!("{CLI} install {name}")).collect();
-        made.insert("next".into(), json!(format!("These packs changed; install them again: {}", again.join("  "))));
+    // The new program brings the add-ons and pack recipes up to its version.
+    let exe = std::env::current_exe()?;
+    let mut setup = std::process::Command::new(&exe);
+    setup.arg("setup").env("JOEDIT_HOME", &*LIB).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
+    let ran = output_safely(&mut setup);
+    let said = ran.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let setup_answer: Value = serde_json::from_str(said.trim()).unwrap_or(Value::Null);
+    let mut made = answer(json!({ "from": VERSION, "to": latest, "updated": true, "changedPacks": setup_answer["changedPacks"].as_array().cloned().unwrap_or_default() }))?;
+    if !ran.is_ok_and(|o| o.status.success()) {
+        made.insert("next".into(), json!(format!("joEdit {latest} is in place, but its setup did not finish: run {CLI} setup")));
+    } else if let Some(next) = setup_answer["next"].as_str() {
+        made.insert("next".into(), json!(next));
     }
     Ok(made)
 }
 
-// Download the release into `work` and swap it in. Answers the installed packs whose Python needs changed, and
-// whether every old part is back in place or was replaced (false: some are still in `work`).
-fn download_and_swap(latest: &str, zip_name: &str, work: &Path) -> (Result<Vec<String>>, bool) {
+// Download the release into `work` and swap it in. Answers whether it worked, and whether every old part is back in
+// place or was replaced (false: some are still in `work`).
+fn download_and_swap(latest: &str, zip_name: &str, work: &Path) -> (Result<()>, bool) {
     let prepared = (|| -> Result<_> {
         let zip = work.join("joEdit.zip");
         eprintln!("Downloading joEdit {latest} ({zip_name})");
@@ -478,18 +486,15 @@ fn download_and_swap(latest: &str, zip_name: &str, work: &Path) -> (Result<Vec<S
         }
         let exe = std::env::current_exe()?;
         let program = new.join(exe_name("joedit"));
-        if !program.exists() || !new.join("libs").is_dir() {
-            bail!("The download is missing the joedit program or libs/: nothing was changed.");
+        if !program.exists() {
+            bail!("The download is missing the joedit program: nothing was changed.");
         }
-        // Installed packs whose Python needs changed: they must be installed again.
-        let lock = |folder: &Path, name: &str| fs::read(folder.join("packs").join(name).join("uv.lock")).ok();
-        let changed: Vec<String> = list_packs().into_iter().filter(|p| p.installed && lock(&LIB, &p.name) != lock(&new, &p.name)).map(|p| p.name).collect();
         // The new program goes next to the old one first, so a full disk fails here, before anything changed.
         let incoming = exe.with_file_name(exe_name("joedit.new"));
         fs::copy(&program, &incoming)?;
-        Ok((new, exe, incoming, changed))
+        Ok((new, exe, incoming))
     })();
-    let (new, exe, incoming, changed) = match prepared {
+    let (new, exe, incoming) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return (Err(error), true),
     };
@@ -501,25 +506,30 @@ fn download_and_swap(latest: &str, zip_name: &str, work: &Path) -> (Result<Vec<S
         }
         return (Err(anyhow!("The update failed ({error:#}) and some old parts could not be put back: they are in {}. Move them back into {}.", path_string(work), path_string(&*LIB))), false);
     }
-    (Ok(changed), true)
+    (Ok(()), true)
 }
 
-// Move the new libs/, packs/, AGENTS.md, LICENSE and program into place. The old ones are moved aside first,
+// Move the new AGENTS.md, LICENSE, packs/joedit_pack.py and program into place (libs/ and the pack recipes are
+// left alone: add-ons and packs are yours, and setup brings them up to date). The old ones are moved aside first,
 // and put back if any step fails, so joEdit is never left half updated.
 // Answers whether it worked, and whether every old part is back in place after a failure.
 fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> (Result<()>, bool) {
     let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new(); // (where it was, where it is kept)
     let result = (|| -> Result<()> {
-        for name in ["libs", "packs", "AGENTS.md", "LICENSE"] {
-            if !new.join(name).exists() {
+        for name in ["AGENTS.md", "LICENSE", "packs/joedit_pack.py"] {
+            let (from, place) = (new.join(name), LIB.join(name));
+            if !from.exists() {
                 continue;
             }
-            let (place, kept) = (LIB.join(name), work.join(format!("old-{name}")));
+            let kept = work.join(format!("old-{}", name.replace('/', "-")));
             if place.exists() {
                 fs::rename(&place, &kept)?;
                 moved.push((place.clone(), kept));
             }
-            fs::rename(new.join(name), &place)?;
+            if let Some(folder) = place.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            fs::rename(&from, &place)?;
         }
         // The program: Windows cannot replace a running program, but it can rename it (the old one is deleted next start).
         let kept = exe.with_file_name(exe_name("joedit.old"));
@@ -527,31 +537,12 @@ fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> (Result<()>,
         fs::rename(exe, &kept)?;
         moved.push((exe.to_path_buf(), kept.clone()));
         fs::rename(incoming, exe)?;
-        // Libraries the program loads, next to it (DirectML.dll on Windows). A loaded one can be renamed, not replaced.
-        for entry in fs::read_dir(new)?.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !(name.ends_with(".dll") || name.ends_with(".so") || name.ends_with(".dylib")) {
-                continue;
-            }
-            let place = exe.with_file_name(&name);
-            if place.exists() {
-                let old = exe.with_file_name(format!("{name}.old"));
-                let _ = fs::remove_file(&old);
-                fs::rename(&place, &old)?;
-                moved.push((place.clone(), old));
-            }
-            fs::rename(entry.path(), &place)?;
-        }
+        fs::create_dir_all(LIB.join("libs"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(exe, fs::Permissions::from_mode(0o755))?;
             let _ = fs::remove_file(&kept); // a running program can be deleted on macOS and Linux
-            for (_, old) in &moved {
-                if old.to_string_lossy().ends_with(".old") {
-                    let _ = fs::remove_file(old);
-                }
-            }
         }
         Ok(())
     })();
@@ -559,11 +550,7 @@ fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> (Result<()>,
     if result.is_err() {
         // Only this update changes the folder now (it holds the install lock), so what is in each place is its own.
         for (place, kept) in moved.iter().rev() {
-            if place.is_dir() {
-                remove_folder(place);
-            } else {
-                let _ = fs::remove_file(place);
-            }
+            let _ = fs::remove_file(place);
             all_back &= fs::rename(kept, place).is_ok();
         }
     }
@@ -576,14 +563,20 @@ fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> (Result<()>,
 fn tools() -> Commands {
     Commands::from([
         ("doctor", Command::new("doctor", |_| doctor())),
+        (
+            "setup",
+            Command::new("setup  → installs what every install needs (the ffmpeg add-on) and brings add-ons and packs up to this version (offline when all match)", |_| setup()),
+        ),
         ("check", Command::new("check <file>", |a| answer(check(&require_file(a.arg(0))?, None)?))),
         (
             "packs",
-            Command::new("packs  → AI models, assets and packs, and which are installed", |_| answer(json!({ "models": list_models(), "assets": list_assets(), "packs": list_packs() }))),
+            Command::new("packs  → add-ons, AI models, assets and packs, and which are installed", |_| {
+                answer(json!({ "addOns": list_add_ons(), "models": list_models(), "assets": list_assets(), "packs": list_packs() }))
+            }),
         ),
         (
             "install",
-            Command::new("install <model, asset or pack> [--extra sft,base,xl]  (--extra: the song pack's bigger models)", |a| install(a.arg(0), a.flag("extra").unwrap_or(""))),
+            Command::new("install <add-on, model, asset or pack> [--extra sft,base,xl]  (--extra: the song pack's bigger models)", |a| install(a.arg(0), a.flag("extra").unwrap_or(""))),
         ),
         (
             "bench",
@@ -683,8 +676,8 @@ pub fn run_joedit(argv: &[String]) -> i32 {
 }
 
 pub fn main() {
-    // An update on Windows leaves the old program and its libraries as joedit.old.exe and *.dll.old: delete them now
-    // that they are not running.
+    // An update on Windows leaves the old program and its libraries as joedit.old.exe and *.dll.old, and an add-on
+    // install the files that were in use as libs/<add-on>/*.old: delete them now that they are not running.
     if cfg!(windows)
         && let Ok(exe) = std::env::current_exe()
     {
@@ -694,6 +687,7 @@ pub fn main() {
                 let _ = fs::remove_file(entry.path());
             }
         }
+        remove_old_add_on_files();
     }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     std::process::exit(run_joedit(&argv));

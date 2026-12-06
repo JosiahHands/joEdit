@@ -23,13 +23,15 @@ joedit = { path = "lib" }
 # What lib/joedit.rs names directly (the same versions as lib/Cargo.toml).
 regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sysinfo = "0.39.6"
 
 [dev-dependencies]
 image = "0.25.10"
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # Colour profiles and drawing, to make test pictures (the same versions as lib/Cargo.toml).
 moxcms = "0.8.1"
 skia-safe = { version = "0.158.0", features = ["textlayout"] }
-# Test release and asset zips (the same version as lib/Cargo.toml).
+# Test archives: .tar.gz add-ons, release and asset zips (the same versions as lib/Cargo.toml).
+flate2 = "1.1.11"
+tar = { version = "0.4.46", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate"] }

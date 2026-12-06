@@ -307,10 +307,11 @@ fn file_url(path: impl AsRef<Path>) -> Result<String> {
 // Script added to every page before it loads. It replaces the page's clock with one joEdit controls,
 // and adds the fonts that come with joEdit.
 fn clock_script(info: &Value) -> String {
+    // The fonts as files (written from the built-in ones the first time).
+    let fonts = fonts_folder().ok();
     let font_faces: String = FONT_FAMILIES
         .iter()
-        .filter(|(file, _)| FONTS.join(file).exists())
-        .filter_map(|(file, family)| Some(format!("@font-face{{font-family:'{family}';src:url('{}')}}", file_url(FONTS.join(file)).ok()?)))
+        .filter_map(|(file, family)| Some(format!("@font-face{{font-family:'{family}';src:url('{}')}}", file_url(fonts.as_ref()?.join(file)).ok()?)))
         .collect();
     let info = json_text(info);
     let font_faces = json_text(&font_faces);

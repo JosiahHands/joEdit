@@ -27,10 +27,14 @@ dunce = "1.0.5"
 espeak-ng = { version = "0.3.0", default-features = false, features = ["bundled-data-en", "bundled-data-es", "bundled-data-fr", "bundled-data-it", "bundled-data-pt"] }
 # Regular expressions with look-around (voice: the text clean-up Kokoro was made with).
 fancy-regex = "0.17.0"
+# .tar.gz add-on downloads (pure Rust: miniz_oxide).
+flate2 = "1.1.11"
 hex = "0.4.3"
 image = "0.25.10"
 indexmap = { version = "2.14.2", features = ["serde"] }
 libloading = "0.9.1"
+# .tar.xz add-on downloads (FFmpeg), pure Rust.
+lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std", "xz"] }
 # Colour profiles (ICC): Display P3 / Adobe RGB photos are converted to sRGB as they are opened (also used by image).
 moxcms = "0.8.1"
 ndarray = "0.17.2"
@@ -48,6 +52,8 @@ skia-safe = { version = "0.158.0", features = ["textlayout"] }
 sysinfo = "0.39.6"
 # Ogg Vorbis, to unpack .sf3 instrument sounds for rustysynth (the same symphonia web-audio-api uses).
 symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis"] }
+# Unpacking add-on downloads (.tar.xz, .tar.gz) in Rust: no tar program needed.
+tar = { version = "0.4.46", default-features = false }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tungstenite = "0.30.0"
 ureq = "3.5.2"

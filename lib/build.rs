@@ -1,9 +1,11 @@
-// Build step: put joEdit's own FFmpeg 8 (ffmpeg and ffprobe) in libs/ffmpeg/, for the system being built for.
-// It is a pinned, checksum-verified portable build from jellyfin-ffmpeg (GPL, with x264/x265, libass,
-// drawtext, VideoToolbox/NVENC ...). It is fetched once, at build time; joEdit itself never goes online for it.
-// JOEDIT_SKIP_FFMPEG=1 skips the fetch (joEdit then uses an ffmpeg on the PATH).
-//
-// It also hands the versions of the engine crates (from Cargo.lock) to `joedit doctor`.
+// Build step:
+// - joEdit's own FFmpeg 8 (ffmpeg and ffprobe) in libs/ffmpeg/, for the system being built for, so a source checkout
+//   works like a release with the ffmpeg add-on (core/pins.rs pins the build, the same one `joedit setup` installs).
+//   It is fetched once, at build time. JOEDIT_SKIP_FFMPEG=1 skips the fetch (joEdit then uses an ffmpeg on the PATH).
+// - The pack recipes (packs/, see pack_files.rs) built into the program, so a release needs no packs/ folders.
+// - The SHA-256 of every file of the raylib and three add-ons (libs/raylib, libs/three; see add_on_files.rs), which
+//   `joedit install` checks the downloaded add-on against.
+// - The versions of the engine crates (from Cargo.lock) for `joedit doctor`.
 
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -11,27 +13,22 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const RELEASE: &str = "8.1.3-2";
-
-// The portable build for each system, with its SHA-256 (from the GitHub release).
-fn build_for(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
-    Some(match (os, arch) {
-        ("macos", "aarch64") => ("macarm64-gpl.tar.xz", "d898cc819e7c4e9219d6410ddbdaada0838f14bec6ff89e283639915394cb43f"),
-        ("macos", "x86_64") => ("mac64-gpl.tar.xz", "d394180f1155f84857544a48a99869f5741ccc50c5a1f73d2797429a2b326448"),
-        ("linux", "x86_64") => ("linux64-gpl.tar.xz", "1df84d04c4322902dba81c290508cdf3d89524d210b9fe03154bea6c4e3bfbb6"),
-        ("linux", "aarch64") => ("linuxarm64-gpl.tar.xz", "6522585818059cc886363fb1dee86ac9b8579fec3b914337fb92974ef9eb9884"),
-        ("windows", "x86_64") => ("win64-clang-gpl.zip", "b65dd5011a80b5abec08bd559489cf188217238c8e38b5bf553504c974f5694d"),
-        _ => return None,
-    })
-}
+include!("core/pins.rs");
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=libs/ffmpeg");
+    println!("cargo:rerun-if-changed=core/pins.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
+    println!("cargo:rerun-if-changed=packs");
+    println!("cargo:rerun-if-changed=libs/raylib");
+    println!("cargo:rerun-if-changed=libs/three");
     println!("cargo:rerun-if-env-changed=JOEDIT_SKIP_FFMPEG");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     crate_versions(&manifest);
+    pack_files(&manifest, &out);
+    add_on_files(&manifest, &out);
     if std::env::var("JOEDIT_SKIP_FFMPEG").is_ok_and(|v| !v.is_empty()) {
         return;
     }
@@ -63,20 +60,20 @@ fn crate_versions(manifest: &Path) {
 fn fetch_ffmpeg(folder: &Path) -> Result<(), String> {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let Some((asset, sha256)) = build_for(&os, &arch) else {
+    let Some((asset, sha256)) = ffmpeg_build(&os, &arch) else {
         println!("cargo:warning=joEdit has no bundled FFmpeg for {os} {arch}: it will use an ffmpeg on the PATH.");
         return Ok(());
     };
     let exe = if os == "windows" { ".exe" } else { "" };
     let stamp = folder.join("VERSION");
-    let wanted = format!("jellyfin-ffmpeg {RELEASE} {asset}");
+    let wanted = ffmpeg_stamp(asset);
     let ready = ["ffmpeg", "ffprobe"].iter().all(|name| folder.join(format!("{name}{exe}")).exists());
     if ready && fs::read_to_string(&stamp).is_ok_and(|text| text.lines().next() == Some(wanted.as_str())) {
         return Ok(());
     }
 
     // Download and check it.
-    let url = format!("https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v{RELEASE}/jellyfin-ffmpeg_{RELEASE}_portable_{asset}");
+    let url = ffmpeg_url(asset);
     let mut bytes = Vec::new();
     ureq::get(&url)
         .call()
@@ -120,6 +117,57 @@ fn fetch_ffmpeg(folder: &Path) -> Result<(), String> {
     let _ = fs::remove_dir_all(&unpack);
     fs::write(&stamp, format!("{wanted}\n{url}\nsha256 {sha256}\nGPL-3.0-or-later: https://github.com/jellyfin/jellyfin-ffmpeg\n")).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// Every file in a folder and the folders inside it, as paths relative to it with "/" (sorted). Python caches and
+// hidden files are left out.
+fn files_in(folder: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![(folder.to_path_buf(), String::new())];
+    while let Some((at, prefix)) = pending.pop() {
+        for entry in fs::read_dir(&at).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "__pycache__" || name.ends_with(".pyc") {
+                continue;
+            }
+            if entry.path().is_dir() {
+                pending.push((entry.path(), format!("{prefix}{name}/")));
+            } else {
+                found.push(format!("{prefix}{name}"));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+// pack_files.rs: PACK_FILES, every file of packs/ ("joedit_pack.py", "song/uv.lock" ...) with its bytes.
+fn pack_files(manifest: &Path, out: &Path) {
+    let packs = manifest.join("packs");
+    let mut code = String::from("/// The pack recipes built into joEdit: (path inside packs/, bytes). Made by build.rs from lib/packs.\n");
+    code.push_str("pub static PACK_FILES: &[(&str, &[u8])] = &[\n");
+    for file in files_in(&packs) {
+        let path = packs.join(&file).to_string_lossy().into_owned();
+        code.push_str(&format!("    ({file:?}, include_bytes!({path:?})),\n"));
+    }
+    code.push_str("];\n");
+    fs::write(out.join("pack_files.rs"), code).expect("writing pack_files.rs");
+}
+
+// add_on_files.rs: ADD_ON_FILES, (add-on, file, SHA-256) for every file of libs/raylib and libs/three.
+fn add_on_files(manifest: &Path, out: &Path) {
+    let mut code = String::from("/// The files of the add-ons joEdit's releases carry: (add-on, path inside libs/<add-on>/, SHA-256). Made by build.rs.\n");
+    code.push_str("pub static ADD_ON_FILES: &[(&str, &str, &str)] = &[\n");
+    for name in ["raylib", "three"] {
+        let folder = manifest.join("libs").join(name);
+        for file in files_in(&folder) {
+            let bytes = fs::read(folder.join(&file)).expect("reading an add-on file");
+            let sha256 = hex::encode(Sha256::digest(&bytes));
+            code.push_str(&format!("    ({name:?}, {file:?}, {sha256:?}),\n"));
+        }
+    }
+    code.push_str("];\n");
+    fs::write(out.join("add_on_files.rs"), code).expect("writing add_on_files.rs");
 }
 
 // A file with this name somewhere inside a folder.
