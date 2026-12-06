@@ -1,4 +1,4 @@
-//! Video editing with the bundled FFmpeg 8: trim, resize, crop, join, fades, overlays, text, color grades and
+//! Video editing with joEdit's FFmpeg 8 (the ffmpeg add-on): trim, resize, crop, join, fades, overlays, text, color grades and
 //! film effects, captions, jump cuts, filler removal, face blurring, subject-following reframes, AI upscaling and
 //! interpolation (assets) and AI video generation (videogen pack).
 //!

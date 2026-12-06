@@ -1,0 +1,4 @@
+# The add-on files (lib/libs) and pack recipes (lib/packs) are built into the program or checked against SHA-256
+# sums built into it, so every checkout (Windows too) must keep them byte for byte: no line-ending conversion.
+lib/libs/** -text
+lib/packs/** text eol=lf

@@ -1,5 +1,6 @@
 //! Voice: speaks text (the kokoro model via ONNX Runtime, or macOS `say`), clones voices with required consent
-//! (clone pack: Chatterbox) and splits music into stems (stems pack: Demucs). Movies use it for "voiceover".
+//! (the clone model: Chatterbox via ONNX Runtime) and splits music into stems (the stems model: Demucs v4 via ONNX
+//! Runtime). Movies use it for "voiceover".
 //! Kokoro reads sounds (phonemes), which eSpeak NG makes from the text (the pure Rust `espeak-ng` crate).
 
 use crate::core::shared::*;
@@ -720,10 +721,10 @@ pub fn voices() -> Result<Answer> {
     answer(json!({ "kokoro": kokoro, "say": say }))
 }
 
-/// Speak text in the voice of a sample (clone pack). consent: who agreed, and when (required).
-/// emotion and pace: 0..1 (default 0.5). Answers the pack's result plus { consentFile }
-/// (bench reads seconds, loadSeconds, ramGb, vramGb).
-/// The consent is saved next to the output and in its metadata, and Chatterbox watermarks the audio.
+/// Speak text in the voice of a sample (the clone model: Chatterbox). consent: who agreed, and when (required).
+/// emotion and pace: 0..1 (default 0.5). Answers { duration, device, seconds, loadSeconds?, consentFile, ... }
+/// (bench reads seconds and loadSeconds).
+/// The consent is saved next to the output and in its metadata, and the speech carries the Perth watermark.
 pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64, pace: f64) -> Result<Answer> {
     use sha2::{Digest, Sha256};
     require_file(sample)?;
@@ -749,13 +750,19 @@ pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64
     if length < 2.0 {
         bail!("The voice sample is {} s long: give 5-20 seconds of clear speech.", round(length));
     }
-    let made = with_temp_dir(|folder| {
-        let prepared = file_in(folder, "sample.wav");
-        ffmpeg(&strings!["-i", sample, "-ac", "1", "-ar", "24000", prepared])?;
+    require_model("clone")?;
+    let started = std::time::Instant::now();
+    let models = clone_models()?;
+    let load_seconds = started.elapsed().as_secs_f64();
+    let started = std::time::Instant::now();
+    let (speech, cut_short) = chatterbox(&models, &sound_samples(sample, 24000)?, text, emotion as f32, pace as f32)?;
+    with_temp_dir(|folder| {
         let raw = file_in(folder, "speech.wav");
-        let made = run_pack("clone", &strings![raw, "--sample", prepared, "--text", text, "--emotion", emotion, "--pace", pace])?;
-        ffmpeg(&strings!["-i", raw, "-metadata", format!("comment=AI voice clone (Chatterbox, watermarked). Consent: {consent}"), output])?;
-        Ok(made)
+        crate::areas::sound::write_wav(&raw, &[speech], 24000)?;
+        let marked = file_in(folder, "marked.wav");
+        crate::areas::sound::write_wav(&marked, &[watermark(&models, &raw)?], WATERMARK_RATE)?;
+        let comment = format!("comment=AI voice clone (Chatterbox, watermarked). Consent: {consent}");
+        ffmpeg(&strings!["-i", marked, "-ar", "24000", "-metadata", comment, output])
     })?;
     let name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // The command line hands this command a temporary output name (".joedit-k3x9q2-clone.wav") that becomes the
@@ -772,64 +779,434 @@ pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64
     .join("\n");
     let consent_file = format!("{output}.consent.txt");
     std::fs::write(&consent_file, record + "\n")?;
-    let mut result = answer(made)?;
+    let mut result = Answer::new();
+    result.insert("duration".into(), json!(round(probe(output)?.duration())));
+    result.insert("device".into(), json!("cpu"));
+    result.insert("seconds".into(), json!(round_to(started.elapsed().as_secs_f64(), 1)));
+    // Only when the models were loaded by this command (they stay loaded for the rest of a run, e.g. a movie).
+    if load_seconds >= 0.1 {
+        result.insert("loadSeconds".into(), json!(round_to(load_seconds, 1)));
+    }
     result.insert("consentFile".into(), json!(consent_file));
     if length > 30.0 {
         result.insert("note".into(), json!(format!("The sample is {} s long; 5-20 seconds of clear speech works best.", round(length))));
     }
+    if cut_short {
+        result.insert("warnings".into(), json!([format!("The speech stopped at {} s, the most one clone says: clone a long script in parts.", MOST_SPEECH_TOKENS / 25)]));
+    }
     Ok(result)
 }
 
-/// The stems Demucs makes.
-pub const STEMS: &[&str] = &["vocals", "drums", "bass", "other"];
+// ---------- Voice cloning: Chatterbox in ONNX Runtime ----------
+// Chatterbox (Resemble AI, MIT) as onnx-community exported it, run the way chatterbox-tts 0.1.7 runs it:
+// 1. speech_encoder hears the sample (24 kHz): the voice for the language model, the sample's own speech tokens,
+//    and the speaker's fingerprint and sound for the decoder.
+// 2. embed_tokens + language_model write speech tokens (25 per second) for the text, one at a time. Each step is
+//    run twice in one batch, with and without the text, and the difference is pushed further ("classifier-free
+//    guidance"; --pace is how far). --emotion goes in as Chatterbox's exaggeration.
+// 3. conditional_decoder turns the speech tokens into 24 kHz sound in the sample's voice.
+// 4. Perth (watermark model) hides an inaudible watermark in it, as Chatterbox does.
 
-/// Split music into vocals.wav, drums.wav, bass.wav and other.wav (stems pack). only: one stem and the rest
-/// ("" = all). model: htdemucs. Answers { folder, stems, ... } (bench reads seconds, loadSeconds, ramGb, vramGb).
+// The speech tokens that start and end the speech.
+const START_SPEECH: i64 = 6561;
+const STOP_SPEECH: i64 = 6562;
+// The most speech tokens one clone writes (40 seconds), like Chatterbox.
+const MOST_SPEECH_TOKENS: usize = 1000;
+// The language model's memory: 30 layers of 16 heads of 64 numbers; 1024 numbers per token.
+const LAYERS: usize = 30;
+const HEADS: usize = 16;
+const HEAD_SIZE: usize = 64;
+const WIDTH: usize = 1024;
+// Where embed_tokens.onnx_data keeps text_pos_emb.weight (2050 positions x 1024 numbers) at the pinned revision,
+// and the file's size, to know it is that file.
+const TEXT_POSITIONS_AT: u64 = 36_450_304;
+const TEXT_POSITIONS: usize = 2050;
+const EMBED_DATA_SIZE: u64 = 61_640_704;
+// Perth works at 32 kHz.
+const WATERMARK_RATE: u32 = 32000;
+
+type Model = std::sync::Arc<std::sync::Mutex<ort::session::Session>>;
+
+// The models of clone, loaded once per run.
+struct CloneModels {
+    tokenizer: std::sync::Arc<tokenizers::Tokenizer>,
+    encoder: Model,
+    embed: Model,
+    language: Model,
+    decoder: Model,
+    watermark: Model,
+}
+
+fn clone_models() -> Result<CloneModels> {
+    let tokenizer = load_model("clone-tokenizer", || {
+        tokenizers::Tokenizer::from_file(require_model("clone")?.join("tokenizer.json")).map_err(|e| anyhow!("Could not read the clone tokenizer: {e}"))
+    })?;
+    Ok(CloneModels {
+        tokenizer,
+        encoder: onnx_model("clone", "onnx/speech_encoder.onnx")?,
+        embed: onnx_model("clone", "onnx/embed_tokens.onnx")?,
+        language: onnx_model("clone", "onnx/language_model.onnx")?,
+        decoder: clone_decoder()?,
+        watermark: onnx_model("watermark", "perth_embed.onnx")?,
+    })
+}
+
+// The decoder, run in ONNX Runtime's parallel mode: in the usual (sequential) mode, the ONNX Runtime joEdit has
+// (1.31) takes about 30 s to plan the memory of this 24,000-step model before it can run; this way, 3.
+fn clone_decoder() -> Result<Model> {
+    use ort::session::{Session, builder::AutoDevicePolicy};
+    let file = require_model("clone")?.join("onnx").join("conditional_decoder.onnx");
+    load_model("clone:decoder", || {
+        let session = Session::builder(&onnx_environment()?)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_auto_device(AutoDevicePolicy::PreferCPU)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_parallel_execution(true)
+            .map_err(|e| anyhow!("{e}"))?
+            .commit_from_file(&file)
+            .map_err(|e| anyhow!("Could not load {}: {e}", file.display()))?;
+        Ok(std::sync::Mutex::new(session))
+    })
+}
+
+// A sound's samples: mono, at this rate.
+fn sound_samples(input: &str, rate: u32) -> Result<Vec<f32>> {
+    let bytes = run_bytes("ffmpeg", &strings!["-hide_banner", "-loglevel", "error", "-i", input, "-vn", "-ac", "1", "-ar", rate, "-f", "f32le", "-"])?;
+    Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
+// Lock a model to run it (a panic elsewhere does not make it unusable).
+fn lock(model: &Model) -> std::sync::MutexGuard<'_, ort::session::Session> {
+    model.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+// A tensor for ONNX Runtime.
+fn tensor<T: ort::value::PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(shape: &[usize], data: Vec<T>) -> Result<ort::value::DynValue> {
+    let shape: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
+    Ok(ort::value::Tensor::from_array((shape, data))?.into_dyn())
+}
+
+// The text the way Chatterbox cleans it (its punc_norm): a capital first letter, single spaces, plain punctuation,
+// and a full stop at the end when there is no ending mark.
+fn clone_text(text: &str) -> String {
+    let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(first) = text.chars().next().filter(|c| c.is_lowercase()) {
+        text = first.to_uppercase().chain(text.chars().skip(1)).collect();
+    }
+    for (old, new) in [("...", ", "), ("…", ", "), (":", ","), (" - ", ", "), (";", ", "), ("—", "-"), ("–", "-"), (" ,", ","), ("“", "\""), ("”", "\""), ("‘", "'"), ("’", "'")] {
+        text = text.replace(old, new);
+    }
+    let mut text = text.trim_end().to_string();
+    if !text.ends_with(['.', '!', '?', '-', ',']) {
+        text.push('.');
+    }
+    text
+}
+
+// Quick random numbers for picking speech tokens (a fresh seed every run, like Chatterbox).
+struct Random(u64);
+
+impl Random {
+    // A number from 0 to 1 (xorshift64*).
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+// The next speech token from the language model's scores, as Chatterbox picks it: scores of tokens already said are
+// lowered (repetition penalty 1.2), then one is drawn at temperature 0.8 from those at least 5% as likely as the
+// likeliest (min_p 0.05).
+fn pick_token(scores: &mut [f32], said: &std::collections::HashSet<i64>, random: &mut Random) -> i64 {
+    for &token in said {
+        let score = &mut scores[token as usize];
+        *score = if *score < 0.0 { *score * 1.2 } else { *score / 1.2 };
+    }
+    let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut chances: Vec<f32> = scores.iter().map(|&s| ((s - best) / 0.8).exp()).collect();
+    for chance in chances.iter_mut().filter(|c| **c < 0.05) {
+        *chance = 0.0;
+    }
+    let mut left = random.next() * chances.iter().sum::<f32>();
+    for (token, &chance) in chances.iter().enumerate() {
+        left -= chance;
+        if left <= 0.0 && chance > 0.0 {
+            return token as i64;
+        }
+    }
+    scores.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (t, &s)| if s > b.1 { (t, s) } else { b }).0 as i64
+}
+
+// The text's positions alone (text_pos_emb), for the run without the text: Chatterbox zeroes the text's own
+// embeddings there and keeps their positions.
+fn text_positions(count: usize) -> Result<Vec<f32>> {
+    use std::io::{Read, Seek};
+    let path = require_model("clone")?.join("onnx/embed_tokens.onnx_data");
+    let mut file = std::fs::File::open(&path)?;
+    if file.metadata()?.len() != EMBED_DATA_SIZE || count > TEXT_POSITIONS {
+        bail!("{} is not the expected file. Add the model again: delete it, then run {CLI} install clone", path.display());
+    }
+    let mut bytes = vec![0u8; count * WIDTH * 4];
+    file.seek(std::io::SeekFrom::Start(TEXT_POSITIONS_AT))?;
+    file.read_exact(&mut bytes)?;
+    Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
+// Embeddings for tokens at positions (with the exaggeration). Answers [count x 1024] numbers.
+fn embed_tokens(models: &CloneModels, ids: Vec<i64>, positions: Vec<i64>, emotion: f32) -> Result<Vec<f32>> {
+    let count = ids.len();
+    let inputs = ort::inputs![
+        "input_ids" => tensor(&[1, count], ids)?,
+        "position_ids" => tensor(&[1, count], positions)?,
+        "exaggeration" => tensor(&[1], vec![emotion])?,
+    ];
+    let mut session = lock(&models.embed);
+    let outputs = session.run(inputs)?;
+    Ok(outputs["inputs_embeds"].try_extract_tensor::<f32>()?.1.to_vec())
+}
+
+/// Chatterbox: the text in the voice of the sample (24 kHz samples). Answers 24 kHz speech, and whether it was cut
+/// short at the most speech one clone says.
+fn chatterbox(models: &CloneModels, sample: &[f32], text: &str, emotion: f32, pace: f32) -> Result<(Vec<f32>, bool)> {
+    // The text's tokens: [EXAGGERATION] [START] text [STOP] [START_SPEECH] [START_SPEECH] (the tokenizer adds the marks).
+    let ids: Vec<i64> = models.tokenizer.encode(clone_text(text), true).map_err(|e| anyhow!("{e}"))?.get_ids().iter().map(|&id| i64::from(id)).collect();
+    if ids.len() > TEXT_POSITIONS - 2 {
+        bail!("The text is too long to clone at once ({} tokens): clone it in parts.", ids.len());
+    }
+    // Text tokens count their positions from [START] = 0; the marks at or above START_SPEECH sit at position 0.
+    let positions: Vec<i64> = ids.iter().enumerate().map(|(at, &id)| if id >= START_SPEECH { 0 } else { at as i64 - 1 }).collect();
+    let text_part = embed_tokens(models, ids.clone(), positions.clone(), emotion)?;
+
+    // The sample: the voice for the language model, and the speaker for the decoder.
+    let (voice, voice_tokens, speaker, speaker_sound) = {
+        let mut session = lock(&models.encoder);
+        let outputs = session.run(ort::inputs!["audio_values" => tensor(&[1, sample.len()], sample.to_vec())?])?;
+        let voice = outputs["audio_features"].try_extract_tensor::<f32>()?.1.to_vec();
+        let voice_tokens = outputs["audio_tokens"].try_extract_tensor::<i64>()?.1.to_vec();
+        let speaker = outputs["speaker_embeddings"].try_extract_tensor::<f32>()?.1.to_vec();
+        let (shape, sound) = outputs["speaker_features"].try_extract_tensor::<f32>()?;
+        (voice, voice_tokens, speaker, (shape[1] as usize, sound.to_vec()))
+    };
+
+    // The first input: the voice then the text, once with the text and (for --pace) once without it.
+    let guided = pace > 0.0;
+    let mut first = [voice.as_slice(), &text_part].concat();
+    if guided {
+        let mut without_text = text_part.clone();
+        let table = text_positions(ids.len())?;
+        for (at, (&id, &position)) in ids.iter().zip(&positions).enumerate() {
+            if id < START_SPEECH {
+                let row = position as usize * WIDTH;
+                without_text[at * WIDTH..(at + 1) * WIDTH].copy_from_slice(&table[row..row + WIDTH]);
+            }
+        }
+        first.extend_from_slice(&voice);
+        first.extend_from_slice(&without_text);
+    }
+    let batch = if guided { 2 } else { 1 };
+    let mut length = first.len() / batch / WIDTH;
+    let mut input = tensor(&[batch, length, WIDTH], first)?;
+    // The language model's memory, empty at first.
+    let mut memory: Vec<(String, ort::value::DynValue)> = Vec::new();
+    for layer in 0..LAYERS {
+        for part in ["key", "value"] {
+            memory.push((format!("past_key_values.{layer}.{part}"), tensor::<f32>(&[batch, HEADS, 0, HEAD_SIZE], Vec::new())?));
+        }
+    }
+
+    let mut random = Random(random_u64() | 1);
+    let mut said = std::collections::HashSet::from([START_SPEECH]);
+    let mut speech_tokens: Vec<i64> = voice_tokens;
+    let mut stopped = false;
+    for step in 0..MOST_SPEECH_TOKENS {
+        let mut inputs: Vec<(std::borrow::Cow<'_, str>, ort::session::SessionInputValue<'_>)> =
+            vec![("inputs_embeds".into(), (&input).into()), ("attention_mask".into(), tensor(&[batch, length], vec![1i64; batch * length])?.into())];
+        for (name, value) in &memory {
+            inputs.push((name.as_str().into(), value.into()));
+        }
+        let mut scores = {
+            let mut session = lock(&models.language);
+            let outputs = session.run(inputs)?;
+            let (shape, logits) = outputs["logits"].try_extract_tensor::<f32>()?;
+            let (rows, vocabulary) = (shape[1] as usize, shape[2] as usize);
+            let last = |b: usize| &logits[(b * rows + rows - 1) * vocabulary..(b * rows + rows) * vocabulary];
+            let scores: Vec<f32> = if guided { last(0).iter().zip(last(1)).map(|(&with, &without)| with + pace * (with - without)).collect() } else { last(0).to_vec() };
+            memory = outputs.into_iter().filter_map(|(name, value)| name.strip_prefix("present").map(|rest| (format!("past_key_values{rest}"), value))).collect();
+            scores
+        };
+        let token = pick_token(&mut scores, &said, &mut random);
+        if token == STOP_SPEECH {
+            stopped = true;
+            break;
+        }
+        said.insert(token);
+        if token < START_SPEECH {
+            speech_tokens.push(token);
+        }
+        let next = embed_tokens(models, vec![token], vec![step as i64 + 1], emotion)?;
+        input = tensor(&[batch, 1, WIDTH], next.repeat(batch))?;
+        length += 1;
+    }
+
+    // The speech tokens (after the sample's own) as sound.
+    let mut session = lock(&models.decoder);
+    let (frames, sound) = speaker_sound;
+    let outputs = session.run(ort::inputs![
+        "speech_tokens" => tensor(&[1, speech_tokens.len()], speech_tokens)?,
+        "speaker_embeddings" => tensor(&[1, speaker.len()], speaker)?,
+        "speaker_features" => tensor(&[1, frames, 80], sound)?,
+    ])?;
+    Ok((outputs["waveform"].try_extract_tensor::<f32>()?.1.to_vec(), !stopped))
+}
+
+// Perth's inaudible watermark on a sound file: answers its samples at 32 kHz.
+fn watermark(models: &CloneModels, input: &str) -> Result<Vec<f32>> {
+    let sound = sound_samples(input, WATERMARK_RATE)?;
+    let mut session = lock(&models.watermark);
+    let outputs = session.run(ort::inputs!["audio" => tensor(&[sound.len()], sound)?])?;
+    Ok(outputs["audio_marked"].try_extract_tensor::<f32>()?.1.to_vec())
+}
+
+/// How sure Perth is (0..1) that a sound carries its watermark (every voice clone does): about 1 when it does.
+pub fn watermark_score(input: &str) -> Result<f64> {
+    let detector = onnx_model("watermark", "perth_detect.onnx")?;
+    let sound = sound_samples(input, WATERMARK_RATE)?;
+    let mut session = lock(&detector);
+    let outputs = session.run(ort::inputs!["audio" => tensor(&[sound.len()], sound)?])?;
+    Ok(f64::from(outputs["score"].try_extract_tensor::<f32>()?.1[0]))
+}
+
+/// The stems Demucs makes, in the order the model gives them.
+pub const STEMS: &[&str] = &["drums", "bass", "other", "vocals"];
+
+// The stems model hears 7.8 s at a time at 44.1 kHz (Demucs' training length), in pieces that overlap by a quarter.
+const STEMS_RATE: u32 = 44100;
+const PIECE: usize = 343_980;
+
+// Split stereo music (44.1 kHz) into STEMS, each [left, right], the way Demucs does it (apply_model with its
+// defaults, no random shift): the song is normalized, cut into 7.8 s pieces that overlap by a quarter, and the
+// pieces are blended back with a triangle weight. The last piece is filled out with the music before it.
+fn separate(music: &[Vec<f32>]) -> Result<Vec<Vec<Vec<f32>>>> {
+    let length = music[0].len();
+    let model = onnx_model("stems", "htdemucs_fp16weights.onnx")?;
+    let mut session = model.lock().unwrap_or_else(|e| e.into_inner());
+    // Normalize by the whole song's mono level (Demucs' separate_tensor).
+    let mono = |i: usize| (f64::from(music[0][i]) + f64::from(music[1][i])) / 2.0;
+    let mean = (0..length).map(mono).sum::<f64>() / length as f64;
+    let spread = ((0..length).map(|i| (mono(i) - mean).powi(2)).sum::<f64>() / (length.max(2) - 1) as f64).sqrt() + 1e-8;
+    let (mean, spread) = (mean as f32, spread as f32);
+    // The blend weight: rises from the piece's start to its middle, falls to its end.
+    let half = PIECE / 2;
+    let weight: Vec<f32> = (0..PIECE).map(|i| if i < half { (i + 1) as f32 } else { (PIECE - i) as f32 } / half as f32).collect();
+    let mut stems = vec![vec![vec![0f32; length]; 2]; STEMS.len()];
+    let mut total = vec![0f32; length];
+    let step = PIECE * 3 / 4;
+    let pieces = length.div_ceil(step);
+    for (n, offset) in (0..length).step_by(step).enumerate() {
+        job_progress(&format!("stems: separating piece {} of {pieces}", n + 1));
+        // A short last piece is centered in a full one, with the music around it (or silence past the ends).
+        let used = PIECE.min(length - offset);
+        let before = (PIECE - used) / 2;
+        let mut input = vec![0f32; 2 * PIECE];
+        for (channel, samples) in music.iter().enumerate() {
+            for i in 0..PIECE {
+                if let Some(at) = (offset + i).checked_sub(before).filter(|at| *at < length) {
+                    input[channel * PIECE + i] = (samples[at] - mean) / spread;
+                }
+            }
+        }
+        let tensor = ort::value::Tensor::from_array((vec![1i64, 2, PIECE as i64], input)).map_err(|e| anyhow!("{e}"))?;
+        let outputs = session.run(ort::inputs!["mix" => tensor]).map_err(|e| anyhow!("The stems model failed: {e}"))?;
+        // stems: 1 x 4 stems x 2 channels x PIECE
+        let (_, out) = outputs[0].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
+        for (s, stem) in stems.iter_mut().enumerate() {
+            for (channel, samples) in stem.iter_mut().enumerate() {
+                let from = (s * 2 + channel) * PIECE + before;
+                for i in 0..used {
+                    samples[offset + i] += weight[i] * out[from + i];
+                }
+            }
+        }
+        for i in 0..used {
+            total[offset + i] += weight[i];
+        }
+    }
+    for stem in &mut stems {
+        for samples in stem.iter_mut() {
+            for (sample, total) in samples.iter_mut().zip(&total) {
+                *sample = *sample / total * spread + mean;
+            }
+        }
+    }
+    Ok(stems)
+}
+
+/// Split music into vocals.wav, drums.wav, bass.wav and other.wav (stems model: Demucs v4). only: one stem and the
+/// rest ("" = all). model: htdemucs. Answers { folder, stems, device, seconds, loadSeconds }.
 /// `only` keeps one stem plus everything else mixed together (e.g. only "vocals" gives vocals.wav and
 /// without-vocals.wav: voice isolation and karaoke).
 pub fn stems(input: &str, folder: &str, only: &str, model: &str) -> Result<Answer> {
     require_file(input)?;
     if !only.is_empty() && !STEMS.contains(&only) {
-        bail!("--only must be one of: {}", STEMS.join(", "));
+        bail!("--only must be one of: vocals, drums, bass, other");
+    }
+    if model != "htdemucs" {
+        bail!("--model must be htdemucs (the one stems model).");
     }
     if probe(input)?.audio().is_none() {
         bail!("\"{input}\" has no sound to split.");
     }
-    // The pack runs in its own folder, so it gets the full path of the output folder.
-    let given_folder = folder;
-    std::fs::create_dir_all(given_folder)?;
-    let folder = &path_string(dunce::canonicalize(given_folder)?);
-    let result = with_temp_dir(|temp| {
-        let prepared = file_in(temp, "music.wav");
-        ffmpeg(&strings!["-i", input, "-vn", "-ac", "2", "-ar", "44100", prepared])?;
-        run_pack("stems", &strings![prepared, folder, "--model", model])
-    })?;
-    // The pack answers { stems: { vocals: file, ... }, device, seconds, ramGb, ... }.
-    let mut measured = answer(result)?;
-    let files = measured.shift_remove("stems").unwrap_or(Value::Null);
-    let mut start = Answer::new();
-    start.insert("folder".into(), json!(given_folder));
-    if only.is_empty() {
-        let names: Vec<String> = files.as_object().map(|f| f.keys().cloned().collect()).unwrap_or_default();
-        start.insert("stems".into(), json!(names));
-        start.extend(measured);
-        return Ok(start);
+    require_model("stems")?;
+    let started = std::time::Instant::now();
+    onnx_model("stems", "htdemucs_fp16weights.onnx")?;
+    let load_seconds = started.elapsed().as_secs_f64();
+    let bytes = run_bytes("ffmpeg", &strings!["-hide_banner", "-loglevel", "error", "-i", input, "-vn", "-ac", "2", "-ar", STEMS_RATE, "-f", "f32le", "-"])?;
+    let mut music = vec![Vec::new(), Vec::new()];
+    for frame in bytes.chunks_exact(8) {
+        music[0].push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
+        music[1].push(f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]));
     }
-    // Mix the other stems into one file, then remove them.
-    let others: Vec<String> = STEMS.iter().filter(|name| **name != only).map(|name| file_in(folder, &format!("{name}.wav"))).collect();
-    let rest = file_in(folder, &format!("without-{only}.wav"));
-    let mut args = Vec::new();
-    for other in &others {
-        args.extend(strings!["-i", other]);
+    drop(bytes);
+    if music[0].is_empty() {
+        bail!("\"{input}\" has no sound to split.");
     }
-    args.extend(strings!["-filter_complex", format!("amix=inputs={}:normalize=0", others.len()), rest]);
-    ffmpeg(&args)?;
-    for other in &others {
-        let _ = std::fs::remove_file(other);
+    let working = std::time::Instant::now();
+    let mut separated = separate(&music)?;
+    let seconds = working.elapsed().as_secs_f64();
+    drop(music);
+    // Everything is worked out before anything is written: a job cancelled while separating leaves no files.
+    std::fs::create_dir_all(folder)?;
+    if !only.is_empty() {
+        // The one stem, and the others added together.
+        let kept = STEMS.iter().position(|name| *name == only).unwrap_or(0);
+        let mut rest = vec![vec![0f32; separated[0][0].len()]; 2];
+        for (_, stem) in separated.iter().enumerate().filter(|(s, _)| *s != kept) {
+            for (sum, channel) in rest.iter_mut().zip(stem) {
+                sum.iter_mut().zip(channel).for_each(|(sum, sample)| *sum += sample);
+            }
+        }
+        separated = vec![separated.swap_remove(kept), rest];
     }
-    start.insert("stems".into(), json!([only, format!("without-{only}")]));
-    start.extend(measured);
-    Ok(start)
+    let names: Vec<String> = if only.is_empty() { STEMS.iter().map(|s| s.to_string()).collect() } else { vec![only.to_string(), format!("without-{only}")] };
+    // Stems an earlier split left in the folder go, so every stem there is from this song.
+    for stem in STEMS {
+        for old in [stem.to_string(), format!("without-{stem}")] {
+            if !names.contains(&old) {
+                let _ = std::fs::remove_file(file_in(folder, &format!("{old}.wav")));
+            }
+        }
+    }
+    for (name, mut stem) in names.iter().zip(separated) {
+        // Turned down if it would clip.
+        let peak = stem.iter().flatten().fold(0f32, |peak, s| peak.max(s.abs()));
+        if peak > 0.99 {
+            stem.iter_mut().flatten().for_each(|s| *s *= 0.99 / peak);
+        }
+        crate::areas::sound::write_wav_16(&file_in(folder, &format!("{name}.wav")), &stem, STEMS_RATE)?;
+    }
+    answer(json!({ "folder": folder, "stems": names, "device": "cpu", "seconds": round_to(seconds, 1), "loadSeconds": round_to(load_seconds, 1) }))
 }
 
 // ---------- Commands ----------

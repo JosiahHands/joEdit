@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Install or update joEdit on macOS or Linux:
 #   curl -fsSL https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.sh | bash
-# It installs into ./joEdit (or the folder in $JOEDIT_DIR). Run it again to update: the program
-# is replaced and your installed models, assets and packs (.models, .assets, .packs) are kept.
+# It installs into ./joEdit (or the folder in $JOEDIT_DIR), then runs `joedit setup` (the ffmpeg add-on, and
+# installed add-ons and packs brought up to this version). Run it again to update: the program is replaced and
+# your add-ons, models, assets and packs (libs, .models, .assets, .packs) are kept.
 set -euo pipefail
 
 dir="${JOEDIT_DIR:-$PWD/joEdit}"
@@ -22,13 +23,14 @@ if [ -f "$dir/Cargo.toml" ]; then
 fi
 
 # The new release is unpacked next to the installation (stage) and the parts that were there are kept aside (keep)
-# until the end. Whatever stops the installer before it is done (an error, Ctrl+C, a closed terminal, an agent
+# until the end. The parts are the program, AGENTS.md, LICENSE and the pack runtime: libs/ (add-ons) and the pack
+# recipes are left alone (setup brings them up to date). Whatever stops the installer before it is done (an error, Ctrl+C, a closed terminal, an agent
 # cancelling it) puts the old parts back, so joEdit is never left half installed.
 mkdir -p "$dir"
 tmp=""
 stage="$dir/.joedit-new-$$"
 keep="$dir/.joedit-old-$$"
-parts="joedit libs packs AGENTS.md LICENSE"
+parts="joedit packs/joedit_pack.py AGENTS.md LICENSE"
 done_installing=0
 locked=0
 finish() {
@@ -104,26 +106,32 @@ fi
 
 # Check the download before touching anything. (Python's unzip drops the "can run" mark, so set it first.)
 new="$stage/joEdit"
-chmod +x "$new/joedit" "$new"/libs/ffmpeg/* 2> /dev/null || true
-if [ ! -x "$new/joedit" ] || [ ! -d "$new/libs" ] || [ ! -f "$new/packs/joedit_pack.py" ]; then
+chmod +x "$new/joedit" 2> /dev/null || true
+if [ ! -x "$new/joedit" ] || [ ! -f "$new/packs/joedit_pack.py" ]; then
   echo "The download is not a complete joEdit release: nothing was changed." >&2
   exit 1
 fi
 
 # Put it in place: each part of the program is swapped whole (renamed, so no old files stay behind). Everything
-# else in the folder (installed models, assets, packs, jobs) is left alone.
+# else in the folder (add-ons, installed models, assets, packs, jobs) is left alone.
 if [ -x "$dir/joedit" ]; then action=Updated; else action=Installed; fi
-for lib in "$new"/*.so "$new"/*.dylib; do # libraries the program loads from its folder, if any
-  if [ -e "$lib" ]; then parts="$parts $(basename "$lib")"; fi
-done
-mkdir -p "$keep"
+mkdir -p "$keep/packs" "$dir/packs" "$dir/libs"
 for part in $parts; do
   if [ ! -e "$new/$part" ]; then continue; fi
   if [ -e "$dir/$part" ]; then mv "$dir/$part" "$keep/$part"; fi
   mv "$new/$part" "$dir/$part"
 done
-chmod +x "$dir/joedit" "$dir"/libs/ffmpeg/* 2> /dev/null || true
+chmod +x "$dir/joedit" 2> /dev/null || true
 done_installing=1
 
+# Let go of the lock before setup: it takes the same lock for each add-on it installs.
+rm -rf "$stage" "$tmp" "$keep" "$lock"
+locked=0
 echo "$action joEdit in $dir"
+
+# What every install needs (the ffmpeg add-on), and installed add-ons and packs brought up to this version.
+if ! "$dir/joedit" setup; then
+  echo "joEdit is in place, but its setup did not finish: run \`$dir/joedit setup\` again." >&2
+  exit 1
+fi
 echo "Next: tell your AI agent to read $dir/AGENTS.md, then run \`$dir/joedit doctor\`."

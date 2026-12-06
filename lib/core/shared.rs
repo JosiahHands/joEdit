@@ -1,6 +1,6 @@
 //! Shared helpers used by every joEdit area: running programs, reading arguments, the CLI,
-//! FFmpeg (probe, frames in and out), pictures and Skia text, packs (local AI tools), AI models,
-//! assets (downloaded fonts and tools), background jobs, updates and the brand kit.
+//! FFmpeg (probe, frames in and out), pictures and Skia text with the built-in fonts, packs (local AI tools), AI
+//! models, assets (downloaded tools), add-ons and setup, background jobs, updates and the brand kit.
 //!
 //! Areas use it with `use crate::core::shared::*;`, which also brings in anyhow's `Result`, `bail!`,
 //! `anyhow!` and `Context`, serde's `Serialize`/`Deserialize`, serde_json's `json!`/`Value`/`Map`,
@@ -32,6 +32,7 @@ pub use serde_json::{Map, Value, json};
 
 use image::RgbaImage;
 use serde::de::DeserializeOwned;
+use sha2::Digest;
 use skia_safe::textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextShadow, TypefaceFontProvider};
 use skia_safe::{Canvas, Color, FontMgr, FontStyle, Paint, Surface};
 
@@ -62,12 +63,19 @@ pub static LIB: LazyLock<PathBuf> = LazyLock::new(find_lib);
 pub static ASSETS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join(".assets"));
 /// AI models (`install <model>`).
 pub static MODELS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join(".models"));
-/// Vendored files that come with joEdit: ffmpeg/, raylib/, fonts/, gl-transitions/, three/.
+/// Add-ons (`joedit install <name>`, see ADD_ONS): libs/ffmpeg, libs/raylib, libs/three ... In a source checkout
+/// lib/libs also holds the vendored raylib, three, fonts and gl-transitions, and the FFmpeg build.rs fetched.
 pub static LIBS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join("libs"));
-/// Free fonts that come with joEdit (SIL Open Font License, see libs/fonts/OFL-*.txt).
+/// joEdit's fonts as files, for what needs a path (HTML pages, Blender): written from the built-in fonts by
+/// fonts_folder() (Skia and SVG pictures use the built-in bytes directly).
 pub static FONTS: LazyLock<PathBuf> = LazyLock::new(|| LIBS.join("fonts"));
-/// The default font file (Inter, included with joEdit).
-pub static DEFAULT_FONT: LazyLock<PathBuf> = LazyLock::new(|| FONTS.join("Inter.ttf"));
+/// Written by `joedit setup` when it finished (it holds the version that ran it).
+pub static SETUP_STAMP: LazyLock<PathBuf> = LazyLock::new(|| LIB.join(".joedit-setup"));
+
+/// True in a source checkout (lib/, which has a Cargo.toml), false in a release folder.
+pub fn is_source_checkout() -> bool {
+    LIB.join("Cargo.toml").exists()
+}
 
 fn find_lib() -> PathBuf {
     if let Some(home) = std::env::var_os("JOEDIT_HOME").filter(|home| !home.is_empty()) {
@@ -124,15 +132,18 @@ pub fn exe_name(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
 }
 
-/// The ffmpeg program: the full FFmpeg 8 that comes with joEdit (libs/ffmpeg, fetched by the build: x264/x265,
-/// VideoToolbox/NVENC, libass, drawtext ...), or else one installed on this computer.
+/// The ffmpeg program: joEdit's full FFmpeg 8 (the ffmpeg add-on in libs/ffmpeg: x264/x265, VideoToolbox/NVENC,
+/// libass, drawtext ...), or else one installed on this computer.
 pub static FFMPEG: LazyLock<String> = LazyLock::new(|| bundled_program("ffmpeg"));
 /// ffprobe, from the same FFmpeg build.
 pub static FFPROBE: LazyLock<String> = LazyLock::new(|| bundled_program("ffprobe"));
 
+// The add-on's program, or the one on the PATH. Before `joedit setup` has run in a release folder (an update from
+// joEdit 3.0 leaves no ffmpeg add-on), the PATH is not used: the add-on's missing file is named, so running it
+// fails with "run joedit setup" (not_installed) instead of quietly using another FFmpeg.
 fn bundled_program(name: &str) -> String {
     let file = LIBS.join("ffmpeg").join(exe_name(name));
-    if file.exists() { path_string(&file) } else { name.to_string() }
+    if file.exists() || !(SETUP_STAMP.exists() || is_source_checkout()) { path_string(&file) } else { name.to_string() }
 }
 
 /// A path as a String (for program arguments and JSON).
@@ -370,7 +381,9 @@ fn program_path(program: &str) -> String {
 }
 
 fn not_installed(program: &str, error: std::io::Error) -> Error {
-    if error.kind() == std::io::ErrorKind::NotFound {
+    if error.kind() == std::io::ErrorKind::NotFound && (program == "ffmpeg" || program == "ffprobe") {
+        anyhow!("This needs the ffmpeg add-on (video, sound and most commands). Run: {CLI} setup")
+    } else if error.kind() == std::io::ErrorKind::NotFound {
         anyhow!("\"{program}\" is not installed. Run: {CLI} doctor")
     } else {
         anyhow!("{program} failed: {error}")
@@ -1460,7 +1473,9 @@ pub fn svg_picture_sized(bytes: &[u8], folder: Option<&Path>, size: Option<(u32,
     static FONTS_FOR_SVG: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
         let mut fonts = usvg::fontdb::Database::new();
         fonts.load_system_fonts();
-        fonts.load_fonts_dir(&*FONTS);
+        for (file, _) in FONT_FAMILIES {
+            fonts.load_font_data(font_bytes(file).unwrap_or_default().to_vec());
+        }
         fonts.set_sans_serif_family("Inter");
         Arc::new(fonts)
     });
@@ -1590,7 +1605,52 @@ pub fn write_webp(picture: &RgbaImage, output: &str, quality: u32) -> Result<()>
 // Skia draws text, titles, captions and labels natively: fast, with color emoji, strokes and shadows.
 // A canvas is a `skia_safe::Surface` (RGBA, premultiplied); draw on `surface.canvas()`.
 
-/// Font family names for the font files that come with joEdit (libs/fonts).
+/// The fonts built into joEdit (from lib/libs/fonts, SIL Open Font License), with their licenses: (file, bytes).
+pub const FONT_FILES: &[(&str, &[u8])] = &[
+    ("Inter.ttf", include_bytes!("../libs/fonts/Inter.ttf")),
+    ("Montserrat.ttf", include_bytes!("../libs/fonts/Montserrat.ttf")),
+    ("BebasNeue.ttf", include_bytes!("../libs/fonts/BebasNeue.ttf")),
+    ("PlayfairDisplay.ttf", include_bytes!("../libs/fonts/PlayfairDisplay.ttf")),
+    ("JetBrainsMono.ttf", include_bytes!("../libs/fonts/JetBrainsMono.ttf")),
+    ("OFL-inter.txt", include_bytes!("../libs/fonts/OFL-inter.txt")),
+    ("OFL-montserrat.txt", include_bytes!("../libs/fonts/OFL-montserrat.txt")),
+    ("OFL-bebasneue.txt", include_bytes!("../libs/fonts/OFL-bebasneue.txt")),
+    ("OFL-playfairdisplay.txt", include_bytes!("../libs/fonts/OFL-playfairdisplay.txt")),
+    ("OFL-jetbrainsmono.txt", include_bytes!("../libs/fonts/OFL-jetbrainsmono.txt")),
+];
+
+/// A built-in font file's bytes ("Inter.ttf").
+pub fn font_bytes(file: &str) -> Option<&'static [u8]> {
+    FONT_FILES.iter().find(|(name, _)| *name == file).map(|(_, bytes)| *bytes)
+}
+
+/// joEdit's fonts as files (libs/fonts), for what needs a path: HTML pages and Blender. They are written from the
+/// built-in fonts the first time (no download), and again if one is missing or changed.
+pub fn fonts_folder() -> Result<PathBuf> {
+    for (file, bytes) in FONT_FILES {
+        write_if_changed(&FONTS.join(file), bytes)?;
+    }
+    Ok(FONTS.clone())
+}
+
+/// Write a file unless it already holds exactly these bytes (answers whether it wrote). It is written whole under
+/// another name first, so nobody reading it ever sees half a file.
+pub fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
+    if fs::read(path).is_ok_and(|have| have == bytes) {
+        return Ok(false);
+    }
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let part = with_suffix(path, &format!(".{}.part", random_id(6)));
+    fs::write(&part, bytes)?;
+    fs::rename(&part, path).inspect_err(|_| {
+        let _ = fs::remove_file(&part);
+    })?;
+    Ok(true)
+}
+
+/// Font family names for the font files built into joEdit (FONT_FILES).
 pub const FONT_FAMILIES: &[(&str, &str)] = &[
     ("Inter.ttf", "Inter"),
     ("Montserrat.ttf", "Montserrat"),
@@ -1636,8 +1696,8 @@ fn make_font_collection() -> (TypefaceFontProvider, FontCollection) {
     let system = FontMgr::new();
     let mut own = TypefaceFontProvider::new();
     for (file, family) in FONT_FAMILIES {
-        if let Ok(bytes) = fs::read(FONTS.join(file))
-            && let Some(typeface) = system.new_from_data(skia_safe::Data::new_copy(&bytes), None)
+        if let Some(bytes) = font_bytes(file)
+            && let Some(typeface) = system.new_from_data(skia_safe::Data::new_copy(bytes), None)
         {
             register_family(&mut own, typeface, family);
         }
@@ -2918,10 +2978,13 @@ pub fn kill_process(pid: u32) -> bool {
 
 // ---------- Packs ----------
 // Packs are optional AI tools (open models) that run on this computer, no API keys needed.
-// Each pack is a folder in packs/ with a pyproject.toml (its Python needs) and a run.py (prints JSON).
+// Each pack's recipe is a pyproject.toml (its Python needs), a uv.lock and a run.py (prints JSON). The recipes are
+// built into the program (PACK_FILES) and written to packs/<name>/ when the pack is installed or run.
 // `uv` installs each pack into its own private environment in .packs/<name>, so packs never clash.
 
-/// Pack recipes (part of joEdit).
+include!(concat!(env!("OUT_DIR"), "/pack_files.rs"));
+
+/// Where pack recipes are written (packs/joedit_pack.py, the pack runtime, comes with every release).
 pub static PACK_RECIPES: LazyLock<PathBuf> = LazyLock::new(|| LIB.join("packs"));
 /// Installed packs (created by `install`).
 pub static PACK_ENVIRONMENTS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join(".packs"));
@@ -2940,20 +3003,28 @@ fn yes() -> bool {
     true
 }
 
+/// A file of the built-in pack recipes, by its path inside packs/ ("song/uv.lock").
+pub fn pack_file(path: &str) -> Option<&'static [u8]> {
+    PACK_FILES.iter().find(|(name, _)| *name == path).map(|(_, bytes)| *bytes)
+}
+
+// The pack's built-in pyproject.toml, as text ("" for a name that is not a pack).
+fn pack_toml(name: &str) -> String {
+    String::from_utf8_lossy(pack_file(&format!("{name}/pyproject.toml")).unwrap_or_default()).into_owned()
+}
+
+/// The names of joEdit's packs (from the built-in recipes), sorted.
+pub fn pack_names() -> Vec<String> {
+    PACK_FILES.iter().filter_map(|(path, _)| path.strip_suffix("/pyproject.toml")).map(str::to_string).collect()
+}
+
 /// Every available pack, and whether it is installed.
 pub fn list_packs() -> Vec<PackInfo> {
     static DESCRIPTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?m)^description\s*=\s*"(.*)""#).expect("pattern"));
-    let Ok(entries) = fs::read_dir(&*PACK_RECIPES) else { return Vec::new() };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| PACK_RECIPES.join(name).join("pyproject.toml").exists())
-        .collect();
-    names.sort(); // readdir order is alphabetical on macOS and Windows, not always on Linux
-    names
+    pack_names()
         .into_iter()
         .map(|name| {
-            let toml = fs::read_to_string(PACK_RECIPES.join(&name).join("pyproject.toml")).unwrap_or_default();
+            let toml = pack_toml(&name);
             let description = DESCRIPTION.captures(&toml).map(|c| c[1].to_string()).unwrap_or_default();
             let installed = is_pack_installed(&name);
             let supported = pack_runs_here(&toml);
@@ -3020,14 +3091,67 @@ pub fn is_pack_installed(name: &str) -> bool {
     home.join("pyvenv.cfg").exists() && home.join("models-ready").exists()
 }
 
-// The pack's recipe folder. Fails with a helpful error for unknown names.
+// The pack's recipe folder, written from the built-in recipe (write_pack_files). Fails with a helpful error for
+// unknown names.
 fn pack_recipe(name: &str) -> Result<PathBuf> {
+    if name.is_empty() || pack_file(&format!("{name}/pyproject.toml")).is_none() {
+        bail!("Unknown pack \"{name}\". Available packs: {}", pack_names().join(", "));
+    }
+    write_pack_files(name)
+}
+
+/// The stamp joEdit keeps in a recipe folder it wrote: one "file sha256" line per file, as written.
+const RECIPE_STAMP: &str = ".joedit-recipe";
+
+/// Write a recipe's built-in files ("song": packs/song/; "blender": packs/blender/run.py and kit.py) and answer the
+/// folder. A recipe joEdit wrote (its stamp says so) is kept up to date. One that is not joEdit's is left alone
+/// (your own run.py, or a test's stand-in): it only gets the stamp once every file matches the built-in one
+/// (a joEdit 3.0 folder). A recipe that is not there is written whole. packs/joedit_pack.py is written if missing.
+pub fn write_pack_files(name: &str) -> Result<PathBuf> {
     let folder = PACK_RECIPES.join(name);
-    if name.is_empty() || !folder.join("pyproject.toml").exists() {
-        let names: Vec<String> = list_packs().into_iter().map(|p| p.name).collect();
-        bail!("Unknown pack \"{name}\". Available packs: {}", names.join(", "));
+    let prefix = format!("{name}/");
+    let files: Vec<(&str, &[u8])> = PACK_FILES.iter().filter_map(|(path, bytes)| Some((path.strip_prefix(&prefix)?, *bytes))).collect();
+    if files.is_empty() {
+        bail!("joEdit has no recipe called \"{name}\".");
+    }
+    let place = |file: &str| file.split('/').fold(folder.clone(), |path, part| path.join(part));
+    let sha = |bytes: &[u8]| hex::encode(sha2::Sha256::digest(bytes));
+    let stamp_file = folder.join(RECIPE_STAMP);
+    let stamp = fs::read_to_string(&stamp_file).unwrap_or_default();
+    let written: HashMap<&str, &str> = stamp.lines().filter_map(|line| line.split_once(' ')).collect();
+    let on_disk: Vec<Option<Vec<u8>>> = files.iter().map(|(file, _)| fs::read(place(file)).ok()).collect();
+    let fresh = on_disk.iter().all(Option::is_none);
+    // The same file with Windows line endings counts as the same (joEdit 3.0's Windows zip had them).
+    let same = |have: &[u8], bytes: &[u8]| have == bytes || have.iter().filter(|b| **b != b'\r').eq(bytes.iter().filter(|b| **b != b'\r'));
+    let ours = !written.is_empty() || fresh || files.iter().zip(&on_disk).all(|((_, bytes), have)| have.as_deref().is_some_and(|have| same(have, bytes)));
+    if ours {
+        let mut lines = Vec::new();
+        for ((file, bytes), have) in files.iter().zip(&on_disk) {
+            // A file changed by hand since joEdit wrote it stays as it is.
+            let changed_by_hand = have.as_ref().is_some_and(|have| written.get(file).is_some_and(|sum| *sum != sha(have)) && have != bytes);
+            if !changed_by_hand {
+                write_if_changed(&place(file), bytes)?;
+            }
+            lines.push(format!("{file} {}", sha(bytes)));
+        }
+        let stamp_text = lines.join("\n") + "\n";
+        if stamp != stamp_text {
+            fs::write(&stamp_file, stamp_text)?;
+        }
+    }
+    let runtime = PACK_RECIPES.join("joedit_pack.py");
+    if !runtime.exists()
+        && let Some(bytes) = pack_file("joedit_pack.py")
+    {
+        write_if_changed(&runtime, bytes)?;
     }
     Ok(folder)
+}
+
+// The SHA-256 of a pack's built-in uv.lock: kept in .packs/<name>/recipe-lock when it is installed, so setup can
+// tell when its Python needs changed.
+fn pack_lock_sum(name: &str) -> String {
+    hex::encode(sha2::Sha256::digest(pack_file(&format!("{name}/uv.lock")).unwrap_or_default()))
 }
 
 // The pack's environment lives in .packs/<name>, and its models in .packs/<name>/models (not in a cache elsewhere).
@@ -3116,7 +3240,7 @@ pub const UV_INSTALL: &str = if cfg!(windows) {
 pub fn install_pack(name: &str, extra: &str) -> Result<Answer> {
     let folder = pack_recipe(name)?;
     let recipe = folder.join("pyproject.toml");
-    if !pack_runs_here(&fs::read_to_string(&recipe).unwrap_or_default()) {
+    if !pack_runs_here(&pack_toml(name)) {
         bail!("The \"{name}\" pack does not run on {} {} yet (see the environments in {}).", platform(), arch(), path_string(&recipe));
     }
     if !has_program("uv") {
@@ -3136,6 +3260,7 @@ pub fn install_pack(name: &str, extra: &str) -> Result<Answer> {
             bail!("Installing the \"{name}\" pack failed. See the messages above.");
         }
     }
+    fs::write(PACK_ENVIRONMENTS.join(name).join("recipe-lock"), pack_lock_sum(name))?;
     fs::write(PACK_ENVIRONMENTS.join(name).join("models-ready"), iso_now())?;
     answer(json!({ "pack": name, "installed": true }))
 }
@@ -3375,6 +3500,10 @@ pub struct AiModel {
     pub files: Vec<String>,
     pub does: &'static str,
     pub license: &'static str,
+    /// The repo's commit the files come from: "main" (the newest), or a pinned commit.
+    pub revision: &'static str,
+    /// Another model that is installed with this one (clone: the watermark it puts on every voice).
+    pub with: Option<&'static str>,
 }
 
 // The files of a Whisper model (the encoder hears, the decoder writes the words).
@@ -3386,7 +3515,7 @@ fn whisper_files(encoder: &str) -> Vec<String> {
 
 /// Every AI model joEdit can add, by name.
 pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(|| {
-    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license };
+    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license, revision: "main", with: None };
     IndexMap::from([
         ("whisper", model("onnx-community/whisper-base_timestamped", whisper_files("encoder_model"), "listen transcribe, captions: speech to text with the time of every word (~100 languages). 210 MB", "MIT")),
         ("whisper-tiny", model("onnx-community/whisper-tiny_timestamped", whisper_files("encoder_model"), "transcribe --model tiny: fastest, rougher. 120 MB", "MIT")),
@@ -3452,6 +3581,45 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
         ),
         ("speakers", model("Xenova/wavlm-base-plus-sv", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "listen speakers: who speaks when, from voice fingerprints (WavLM). 400 MB", "MIT")),
         ("faces", model("opencv/face_detection_yunet", strings!["face_detection_yunet_2023mar.onnx"], "look faces, look track --what face, video blur-faces: find faces (YuNet). 0.2 MB", "MIT")),
+        (
+            "stems",
+            // Demucs v4 (htdemucs) as one ONNX file, the spectrogram steps inside it; its weights stored as 16-bit.
+            AiModel {
+                revision: "d54ed9eb60e258ea82131c6ee14578628816456a",
+                ..model("StemSplitio/htdemucs-onnx", strings!["htdemucs_fp16weights.onnx"], "voice stems: split music into vocals, drums, bass and other (Demucs v4). 170 MB", "MIT")
+            },
+        ),
+        (
+            "clone",
+            AiModel {
+                // Resemble AI's Chatterbox, exported to ONNX by onnx-community (pinned: voice.rs reads one table of
+                // embed_tokens.onnx_data at a fixed place).
+                revision: "3cab09af388d3f02bba43443fce88c1f4525ac43",
+                with: Some("watermark"),
+                ..model(
+                    "onnx-community/chatterbox-ONNX",
+                    ["tokenizer.json", "onnx/speech_encoder.onnx", "onnx/embed_tokens.onnx", "onnx/language_model.onnx", "onnx/conditional_decoder.onnx"]
+                        .into_iter()
+                        .flat_map(|file| if file.ends_with(".onnx") { vec![file.to_string(), format!("{file}_data")] } else { vec![file.to_string()] })
+                        .collect(),
+                    "voice clone: say new words in the voice of a short sample, with consent (Chatterbox). 3.3 GB",
+                    "MIT",
+                )
+            },
+        ),
+        (
+            "watermark",
+            AiModel {
+                // Resemble AI's Perth watermarker (the one Chatterbox uses), exported to ONNX with its weights unchanged.
+                revision: "1c22fd5ff7c3a5a5d9091a02175bf7e7a1d7970d",
+                ..model(
+                    "codebucketsolutions/perth-onnx",
+                    strings!["perth_embed.onnx", "perth_detect.onnx", "LICENSE"],
+                    "voice clone: the inaudible Perth watermark on every cloned voice, and its detector (installed with clone). 56 MB",
+                    "MIT",
+                )
+            },
+        ),
     ])
 });
 
@@ -3465,7 +3633,7 @@ pub fn model_folder(name: &str) -> Result<PathBuf> {
 
 pub fn is_model_installed(name: &str) -> bool {
     let (Some(model), Ok(folder)) = (AI_MODELS.get(name), model_folder(name)) else { return false };
-    model.files.iter().all(|file| folder.join(file).exists())
+    model.files.iter().all(|file| folder.join(file).exists()) && model.with.is_none_or(is_model_installed)
 }
 
 /// The model's folder, or a clear message saying how to add it.
@@ -3497,6 +3665,8 @@ pub fn download(url: &str, target: &Path) -> Result<()> {
                 fs::rename(&part, target)?;
                 return Ok(());
             }
+            // Not there (404) or refused: trying again would not help.
+            Err(error) if error.to_string().starts_with("http status: 4") => bail!("Downloading {name} failed: {url} answered {error:#}."),
             Err(error) if attempt == 3 => bail!("Downloading {name} failed: {error:#}. Run the same install again to carry on."),
             Err(error) => eprintln!("  connection dropped ({error:#}), trying again..."),
         }
@@ -3517,17 +3687,23 @@ fn download_once(url: &str, part: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Add a model to .models/ (the only step that goes online).
+/// Add a model to .models/ (the only step that goes online), and the onnxruntime add-on it runs on.
 pub fn install_model(name: &str) -> Result<Answer> {
     let folder = model_folder(name)?;
+    if !(find_add_on("onnxruntime")?.current)() && !is_source_checkout() {
+        install_add_on("onnxruntime")?;
+    }
     let model = &AI_MODELS[name];
+    if let Some(with) = model.with {
+        install_model(with)?;
+    }
     for file in &model.files {
         let target = folder.join(file);
         if target.exists() {
             continue;
         }
         eprintln!("Adding {name}: {file}");
-        download(&format!("https://huggingface.co/{}/resolve/main/{file}", model.repo), &target)?;
+        download(&format!("https://huggingface.co/{}/resolve/{}/{file}", model.repo, model.revision), &target)?;
     }
     answer(json!({ "model": name, "installed": true }))
 }
@@ -3566,12 +3742,38 @@ pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Sess
 static ONNX: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
 
 /// ONNX Runtime, started once per run (sessions are made with `Session::builder(&onnx_environment()?)`).
+/// It is not part of the program: its library is loaded from libs/onnxruntime (`joedit install onnxruntime`;
+/// in a source checkout build.rs puts it there).
 pub fn onnx_environment() -> Result<ort::environment::Environment> {
     if let Some(environment) = ONNX.get() {
         return Ok(environment.clone());
     }
-    let environment = ort::init().with_name("joedit").build().map_err(|e| anyhow!("Could not start ONNX Runtime: {e}"))?;
+    require_add_on("onnxruntime")?;
+    let library = onnxruntime_file();
+    // By its full path: Windows has an older onnxruntime.dll of its own in System32.
+    let environment = ort::init_from(dunce::simplified(&library))
+        .map_err(|e| anyhow!("Could not load ONNX Runtime ({e}). Install it again: joedit install onnxruntime"))?
+        .with_name("joedit")
+        .build()
+        .map_err(|e| anyhow!("Could not start ONNX Runtime: {e}"))?;
     Ok(ONNX.get_or_init(|| environment).clone())
+}
+
+/// Install ONNX Runtime, the engine every ONNX AI model runs on, into a folder (libs/onnxruntime).
+pub fn install_onnxruntime(folder: &Path) -> Result<()> {
+    eprintln!("Adding the onnxruntime add-on (ONNX Runtime {ONNXRUNTIME_VERSION})");
+    fetch_onnxruntime(folder, std::env::consts::OS, std::env::consts::ARCH).map_err(|e| anyhow!(e))
+}
+
+/// ONNX Runtime's library in the onnxruntime add-on (libonnxruntime.dylib, onnxruntime.dll ...).
+pub fn onnxruntime_file() -> PathBuf {
+    LIBS.join("onnxruntime").join(format!("{}onnxruntime{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX))
+}
+
+fn onnxruntime_current() -> bool {
+    let Some((entry, ..)) = onnxruntime_build(std::env::consts::OS, std::env::consts::ARCH) else { return false };
+    let stamp = fs::read_to_string(LIBS.join("onnxruntime").join("VERSION")).unwrap_or_default();
+    stamp.lines().next() == Some(onnxruntime_stamp(entry).as_str()) && onnxruntime_file().exists()
 }
 
 // ---------- Assets ----------
@@ -3606,7 +3808,7 @@ fn helper_system() -> &'static str {
     }
 }
 
-/// Optional downloads, added only by `joedit install <name>`. (Fonts and Three.js come with joEdit in libs/.)
+/// Optional downloads, added only by `joedit install <name>` into .assets/. (The fonts are built in; Three.js is the three add-on.)
 pub static ASSET_LIST: LazyLock<Vec<Asset>> = LazyLock::new(|| {
     let file = |url: String, path: &str, unzip| AssetFile { url, path: path.to_string(), unzip };
     vec![
@@ -3799,21 +4001,398 @@ pub fn unzip(zip: &Path, folder: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Install an AI model, an asset or a pack by name.
+/// Install an add-on, an AI model, an asset or a pack by name.
 pub fn install(name: &str, extra: &str) -> Result<Answer> {
+    if ADD_ONS.iter().any(|a| a.name == name) {
+        return install_add_on(name);
+    }
     if AI_MODELS.contains_key(name) {
         return install_model(name);
     }
     if ASSET_LIST.iter().any(|a| a.name == name) {
         return install_asset(name);
     }
-    if name.is_empty() || !PACK_RECIPES.join(name).join("pyproject.toml").exists() {
+    if name.is_empty() || pack_file(&format!("{name}/pyproject.toml")).is_none() {
+        let add_ons: Vec<&str> = ADD_ONS.iter().map(|a| a.name).collect();
         let models: Vec<&str> = AI_MODELS.keys().copied().collect();
         let assets: Vec<&str> = ASSET_LIST.iter().map(|a| a.name).collect();
-        let packs: Vec<String> = list_packs().into_iter().map(|p| p.name).collect();
-        bail!("Nothing to install called \"{name}\". AI models: {}. Assets: {}. Packs: {}", models.join(", "), assets.join(", "), packs.join(", "));
+        bail!(
+            "Nothing to install called \"{name}\". Add-ons: {}. AI models: {}. Assets: {}. Packs: {}",
+            add_ons.join(", "),
+            models.join(", "),
+            assets.join(", "),
+            pack_names().join(", ")
+        );
     }
     install_pack(name, extra)
+}
+
+// ---------- Add-ons ----------
+// The program alone does the basics: pictures, text and graphics, music, sound design. Add-ons are the bigger
+// engines some work needs, downloaded once into libs/<name>/ by `joedit install <name>` (ffmpeg by `joedit setup`,
+// which every install runs). Each download is pinned by this program and checked (SHA-256), so an add-on is always
+// the one the program was made with. In a source checkout lib/libs already holds them (vendored, or fetched by
+// build.rs) and they are never downloaded or changed there.
+
+include!(concat!(env!("OUT_DIR"), "/add_on_files.rs"));
+// The pinned FFmpeg and ONNX Runtime builds (core/pins.rs, shared with build.rs).
+include!("pins.rs");
+
+/// An add-on: a part of joEdit downloaded on request into libs/<name>/.
+pub struct AddOn {
+    pub name: &'static str,
+    /// What it is for.
+    pub does: &'static str,
+    /// What needs it, for the one-line message when it is missing: "GPU effects need the raylib add-on: ...".
+    pub needed_by: &'static str,
+    pub license: &'static str,
+    /// It is in libs/<name> and can be used.
+    pub found: fn() -> bool,
+    /// It is there and exactly the one this program pins (else setup brings it up to date).
+    pub current: fn() -> bool,
+    /// setup installs it even when it is not there yet (ffmpeg: every install needs it).
+    pub wanted: fn() -> bool,
+    /// Download it and put its files in the given new, empty folder (they are then moved into libs/<name>).
+    pub install: fn(&Path) -> Result<()>,
+}
+
+/// Every add-on.
+pub static ADD_ONS: &[AddOn] = &[
+    AddOn {
+        name: "ffmpeg",
+        does: "FFmpeg 8 (ffmpeg and ffprobe): video, sound, look, listen, movie and check, almost everything",
+        needed_by: "Video and sound",
+        license: "GPL-3.0-or-later (jellyfin-ffmpeg)",
+        found: || ["ffmpeg", "ffprobe"].iter().all(|name| LIBS.join("ffmpeg").join(exe_name(name)).exists()),
+        current: ffmpeg_current,
+        wanted: || true,
+        install: install_ffmpeg,
+    },
+    AddOn {
+        name: "onnxruntime",
+        does: "ONNX Runtime 1.31 (Microsoft): runs the AI models (speech to text, voices, cutout, depth, search by meaning ...); added with any model",
+        needed_by: "AI models",
+        license: "MIT",
+        found: || onnxruntime_file().exists(),
+        current: onnxruntime_current,
+        // setup installs it whenever .models/ holds a model (an update from joEdit 3.0, where it was built in).
+        wanted: || AI_MODELS.keys().any(|name| is_model_installed(name)),
+        install: install_onnxruntime,
+    },
+    AddOn {
+        name: "raylib",
+        does: "raylib 6.2: GPU effects, particles, transitions, LUTs, your own GLSL, parallax (fx and movies)",
+        needed_by: "GPU effects",
+        license: "zlib",
+        found: || LIBS.join("raylib").join(raylib_library(platform(), arch())).exists(),
+        current: || add_on_matches("raylib", &LIBS.join("raylib")),
+        wanted: || false,
+        install: |folder| install_release_add_on("raylib", folder),
+    },
+    AddOn {
+        name: "three",
+        does: "Three.js: real-time 3D in HTML pages (graphics render and still, movie scenes with \"html\")",
+        needed_by: "3D in HTML pages",
+        license: "MIT",
+        found: || LIBS.join("three").join("three.module.js").exists(),
+        current: || add_on_matches("three", &LIBS.join("three")),
+        wanted: || false,
+        install: |folder| install_release_add_on("three", folder),
+    },
+];
+
+fn find_add_on(name: &str) -> Result<&'static AddOn> {
+    ADD_ONS.iter().find(|a| a.name == name).ok_or_else(|| anyhow!("Unknown add-on \"{name}\"."))
+}
+
+/// An add-on's folder (libs/<name>), or the one-line error saying how to add it:
+/// "GPU effects need the raylib add-on: joedit install raylib".
+pub fn require_add_on(name: &str) -> Result<PathBuf> {
+    let add_on = find_add_on(name)?;
+    if !(add_on.found)() {
+        let how = if name == "ffmpeg" { format!("{CLI} setup") } else { format!("{CLI} install {name}") };
+        bail!("{} need the {name} add-on: {how}", add_on.needed_by);
+    }
+    Ok(LIBS.join(name))
+}
+
+/// Every add-on: { name, does, license, installed, current }.
+pub fn list_add_ons() -> Vec<Value> {
+    ADD_ONS
+        .iter()
+        .map(|a| json!({ "name": a.name, "does": a.does, "license": a.license, "installed": (a.found)(), "current": (a.current)() }))
+        .collect()
+}
+
+/// raylib's library file for a system (Node-style names: platform darwin | win32 | linux, arch arm64 | x64).
+pub fn raylib_library(platform: &str, arch: &str) -> &'static str {
+    match (platform, arch) {
+        ("darwin", _) => "libraylib.dylib",
+        ("win32", _) => "raylib.dll",
+        (_, "arm64") => "libraylib-arm64.so",
+        _ => "libraylib.so",
+    }
+}
+
+// The files of an add-on this system uses, with their SHA-256 (raylib: only this system's library and LICENSE).
+fn add_on_files(name: &str) -> Vec<(&'static str, &'static str)> {
+    let library = raylib_library(platform(), arch());
+    ADD_ON_FILES.iter().filter(|(add_on, file, _)| *add_on == name && (name != "raylib" || *file == "LICENSE" || *file == library)).map(|(_, file, sum)| (*file, *sum)).collect()
+}
+
+/// The SHA-256 of a file, as hex.
+pub fn sha256_of(file: &Path) -> Result<String> {
+    let mut hasher = sha2::Sha256::new();
+    let mut reader = fs::File::open(file)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// True if a folder holds every file of the add-on this system uses, each with its pinned SHA-256.
+pub fn add_on_matches(name: &str, folder: &Path) -> bool {
+    let files = add_on_files(name);
+    !files.is_empty() && files.iter().all(|(file, sum)| sha256_of(&file.split('/').fold(folder.to_path_buf(), |path, part| path.join(part))).is_ok_and(|have| have == *sum))
+}
+
+fn ffmpeg_current() -> bool {
+    let Some((asset, _)) = ffmpeg_build(std::env::consts::OS, std::env::consts::ARCH) else { return false };
+    let folder = LIBS.join("ffmpeg");
+    let stamp = fs::read_to_string(folder.join("VERSION")).unwrap_or_default();
+    stamp.lines().next() == Some(ffmpeg_stamp(asset).as_str()) && ["ffmpeg", "ffprobe"].iter().all(|name| folder.join(exe_name(name)).exists())
+}
+
+// The pinned jellyfin-ffmpeg build for this system (core/pins.rs, the same one build.rs fetches): only ffmpeg and
+// ffprobe are kept, with the VERSION stamp build.rs writes.
+fn install_ffmpeg(folder: &Path) -> Result<()> {
+    let Some((asset, sha256)) = ffmpeg_build(std::env::consts::OS, std::env::consts::ARCH) else {
+        bail!("joEdit has no FFmpeg build for {} {}: install ffmpeg with your package manager (joEdit then uses it).", platform(), arch());
+    };
+    let url = ffmpeg_url(asset);
+    let archive = download_checked(&url, sha256)?;
+    let unpacked = folder.join("unpack");
+    unpack_archive(&archive, &unpacked)?;
+    for name in ["ffmpeg", "ffprobe"] {
+        let from = program_inside(&unpacked, name).with_context(|| format!("{} is missing from {asset}", exe_name(name)))?;
+        fs::rename(&from, folder.join(exe_name(name)))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(folder.join(name), fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    remove_folder(&unpacked);
+    fs::write(folder.join("VERSION"), format!("{}\n{url}\nsha256 {sha256}\nGPL-3.0-or-later: https://github.com/jellyfin/jellyfin-ffmpeg\n", ffmpeg_stamp(asset)))?;
+    let _ = fs::remove_file(&archive);
+    Ok(())
+}
+
+/// The name of an add-on's zip in a joEdit release (release.yml makes them): raylib-macos-arm64.zip, three.zip ...
+pub fn add_on_asset(name: &str) -> Option<String> {
+    if name != "raylib" {
+        return Some(format!("{name}.zip"));
+    }
+    Some(format!("raylib-{}.zip", release_system()?))
+}
+
+// raylib and three come from this program's own release (made from lib/libs), checked file by file.
+fn install_release_add_on(name: &str, folder: &Path) -> Result<()> {
+    let asset = add_on_asset(name).with_context(|| format!("There is no {name} add-on for {} {}.", platform(), arch()))?;
+    let url = format!("{RELEASES}/download/v{VERSION}/{asset}");
+    let archive = download_checked(&url, "")?;
+    unpack_archive(&archive, folder)?;
+    let _ = fs::remove_file(&archive);
+    if !add_on_matches(name, folder) {
+        bail!("The {name} add-on from {url} is not the one joEdit {VERSION} was made with (a file is missing or its checksum differs).");
+    }
+    Ok(())
+}
+
+/// Download a file into libs/.downloads/ (where a dropped download carries on next time) and check its SHA-256
+/// (none given: checked file by file after unpacking). Answers the file.
+pub fn download_checked(url: &str, sha256: &str) -> Result<PathBuf> {
+    let name = url.rsplit('/').next().unwrap_or("download");
+    let file = LIBS.join(".downloads").join(name);
+    if !(file.exists() && !sha256.is_empty() && sha256_of(&file).is_ok_and(|have| have == sha256)) {
+        let _ = fs::remove_file(&file);
+        eprintln!("Downloading {url}");
+        download(url, &file)?;
+    }
+    if !sha256.is_empty() {
+        let have = sha256_of(&file)?;
+        if have != sha256 {
+            let _ = fs::remove_file(&file);
+            bail!("{url} has the wrong checksum (expected {sha256}, got {have}); nothing was changed.");
+        }
+    }
+    Ok(file)
+}
+
+/// Unpack a .zip, .tar.xz, .tar.gz or .tgz file into a folder (made if needed), in Rust: no unzip or tar program is
+/// needed. Unix "can run" marks are kept; links inside tar files are kept as links.
+pub fn unpack_archive(archive: &Path, folder: &Path) -> Result<()> {
+    let name = archive.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    fs::create_dir_all(folder)?;
+    let file = std::io::BufReader::new(fs::File::open(archive)?);
+    let failed = |error: std::io::Error| anyhow!("Unpacking {} failed: {error}", archive.display());
+    if name.ends_with(".zip") {
+        return unzip(archive, folder);
+    }
+    if name.ends_with(".tar.xz") || name.ends_with(".txz") {
+        return tar::Archive::new(lzma_rust2::XzReader::new(file, true)).unpack(folder).map_err(failed);
+    }
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        return tar::Archive::new(flate2::read::GzDecoder::new(file)).unpack(folder).map_err(failed);
+    }
+    bail!("joEdit cannot unpack {name} (it knows .zip, .tar.xz and .tar.gz).")
+}
+
+/// Install an add-on into libs/<name> (or say it is already there). The download is unpacked and checked in a new
+/// folder first, then its files are moved in one by one. A file in use (Windows: a loaded raylib.dll, a running
+/// ffmpeg.exe) is renamed to <file>.old first, and deleted the next time joEdit starts.
+pub fn install_add_on(name: &str) -> Result<Answer> {
+    let add_on = find_add_on(name)?;
+    if (add_on.current)() {
+        return answer(json!({ "addOn": name, "installed": true, "note": "already installed" }));
+    }
+    if is_source_checkout() {
+        bail!("This is a source checkout: lib/libs/{name} comes with the source (ffmpeg and onnxruntime: `cargo build --release` fetches them). It is never downloaded here.");
+    }
+    fs::create_dir_all(&*LIBS)?;
+    // One install at a time in this joEdit folder (the same lock install.sh, install.ps1 and update take).
+    let _lock = take_install_lock(&LIB)?;
+    // Work folders left by an install that was stopped by force (none is running: this one holds the lock).
+    for entry in fs::read_dir(&*LIBS)?.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".new-") {
+            remove_folder(&entry.path());
+        }
+    }
+    let new = LIBS.join(format!(".new-{name}-{}", random_id(6)));
+    fs::create_dir_all(&new)?;
+    let installed = (add_on.install)(&new).and_then(|()| move_files_into(&new, &LIBS.join(name)));
+    remove_folder(&new);
+    let _ = fs::remove_dir(LIBS.join(".downloads")); // only when nothing is left in it
+    installed.map_err(|error| anyhow!("Installing the {name} add-on failed: {error:#}"))?;
+    answer(json!({ "addOn": name, "installed": true }))
+}
+
+// Move every file of `from` (and the folders inside it) into `to`, replacing what is there.
+fn move_files_into(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)?.flatten() {
+        let place = to.join(entry.file_name());
+        if entry.path().is_dir() && !entry.path().is_symlink() {
+            move_files_into(&entry.path(), &place)?;
+            continue;
+        }
+        if fs::rename(entry.path(), &place).is_err() {
+            // In use (Windows cannot replace a loaded library or a running program, but it can rename it).
+            let old = with_suffix(&place, ".old");
+            let _ = fs::remove_file(&old);
+            fs::rename(&place, &old)?;
+            fs::rename(entry.path(), &place)?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete the <file>.old files a Windows add-on install left in libs/<add-on>/ (they were in use then).
+pub fn remove_old_add_on_files() {
+    for add_on in fs::read_dir(&*LIBS).into_iter().flatten().flatten() {
+        for entry in fs::read_dir(add_on.path()).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".old") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+// ---------- setup ----------
+
+/// Bring this joEdit folder in line with the program: install the add-ons every install needs (ffmpeg), bring
+/// installed add-ons up to this program's pins, write installed packs' recipes from the program, and name the packs
+/// whose Python needs changed (install them again) and old pack folders nothing uses. Offline and quick when
+/// everything already matches. install.sh, install.ps1 and `joedit update` run it.
+pub fn setup_folder() -> Result<Answer> {
+    fs::create_dir_all(&*LIBS)?;
+    let mut add_ons = Vec::new();
+    let mut failed = Vec::new();
+    for add_on in ADD_ONS {
+        let found = (add_on.found)();
+        let state = if (add_on.current)() {
+            "ready"
+        } else if !found && !(add_on.wanted)() {
+            "not installed"
+        } else if is_source_checkout() {
+            if found { "from the source checkout" } else { "missing: cargo build --release fetches it" }
+        } else {
+            match install_add_on(add_on.name) {
+                Ok(_) if found => "updated",
+                Ok(_) => "installed",
+                Err(error) => {
+                    failed.push(format!("{error:#}"));
+                    "failed"
+                }
+            }
+        };
+        add_ons.push(json!({ "name": add_on.name, "state": state }));
+    }
+    // Installed packs: their recipes from the program, and whether their Python needs changed since they were installed.
+    let mut changed = Vec::new();
+    for pack in list_packs().into_iter().filter(|p| p.installed) {
+        write_pack_files(&pack.name)?;
+        let record = PACK_ENVIRONMENTS.join(&pack.name).join("recipe-lock");
+        match fs::read_to_string(&record) {
+            Ok(sum) if sum.trim() != pack_lock_sum(&pack.name) => changed.push(pack.name),
+            Ok(_) => {}
+            // Installed by joEdit 3.0, which kept no record (3.1 changed no pack): it is the one installed.
+            Err(_) => fs::write(&record, pack_lock_sum(&pack.name))?,
+        }
+    }
+    // Pack folders in .packs/ that are no longer a pack (a pack that became part of the program).
+    let known = pack_names();
+    let unused: Vec<Value> = fs::read_dir(&*PACK_ENVIRONMENTS)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_dir() && entry.path().join("pyvenv.cfg").exists())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !known.contains(name))
+        .map(|name| {
+            let folder = PACK_ENVIRONMENTS.join(&name);
+            json!({ "pack": name, "folder": path_string(&folder), "sizeGB": round_to(folder_size(&folder) as f64 / 1024f64.powi(3), 2), "note": "no longer used: delete this folder to free the space" })
+        })
+        .collect();
+    if !failed.is_empty() {
+        bail!("Setup could not finish: {}. Run `{CLI} setup` again (it carries on where it stopped).", failed.join("; "));
+    }
+    fs::write(&*SETUP_STAMP, format!("{VERSION}\n"))?;
+    let mut made = answer(json!({ "version": VERSION, "addOns": add_ons, "changedPacks": changed, "unusedPacks": unused }))?;
+    if !changed.is_empty() {
+        let again: Vec<String> = changed.iter().map(|name| format!("{CLI} install {name}")).collect();
+        made.insert("next".into(), json!(format!("These packs changed; install them again: {}", again.join("  "))));
+    }
+    Ok(made)
+}
+
+// The size of everything in a folder, in bytes.
+fn folder_size(folder: &Path) -> u64 {
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => folder_size(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 // ---------- Updates ----------
@@ -3825,11 +4404,21 @@ pub const RELEASES: &str = "https://github.com/JosiahHands/joEdit/releases";
 /// This system's release zip. Each holds a joEdit/ folder, except Windows': there it is joEdit.zip with the files at
 /// its top, because Windows' "Extract All" names the folder after the zip (so every system unzips to joEdit/).
 pub fn release_zip() -> Option<&'static str> {
+    Some(match release_system()? {
+        "macos-arm64" => "joEdit-macos-arm64.zip",
+        "linux-x64" => "joEdit-linux-x64.zip",
+        "linux-arm64" => "joEdit-linux-arm64.zip",
+        _ => "joEdit.zip",
+    })
+}
+
+/// The systems releases are made for, by the names release files use: macos-arm64, linux-x64, linux-arm64, windows-x64.
+pub fn release_system() -> Option<&'static str> {
     Some(match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "joEdit-macos-arm64.zip",
-        ("linux", "x86_64") => "joEdit-linux-x64.zip",
-        ("linux", "aarch64") => "joEdit-linux-arm64.zip",
-        ("windows", "x86_64") => "joEdit.zip",
+        ("macos", "aarch64") => "macos-arm64",
+        ("linux", "x86_64") => "linux-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("windows", "x86_64") => "windows-x64",
         _ => return None,
     })
 }

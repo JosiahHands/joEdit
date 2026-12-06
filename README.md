@@ -4,7 +4,7 @@
 
 ## Install
 
-macOS (Apple Silicon), Windows or Linux. One program, nothing else to install. Run the same command again any time to update; your AI models and packs are kept.
+macOS (Apple Silicon), Windows or Linux. One command installs joEdit and sets it up. Run the same command again any time to update; your add-ons, AI models and packs are kept.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.sh | bash
@@ -17,11 +17,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 ```
 (The last one is for Windows Command Prompt.)
 
-Or download the zip for your system from [Releases](https://github.com/JosiahHands/joEdit/releases/latest), unzip it, and update later with `joEdit/joedit update`.
+Or download the zip for your system from [Releases](https://github.com/JosiahHands/joEdit/releases/latest), unzip it, run `joEdit/joedit setup` once, and update later with `joEdit/joedit update`.
 
 Then paste this into your AI CLI, from the folder that holds `joEdit/`:
 ```text
-Read joEdit/AGENTS.md, run `joEdit/joedit doctor`, and tell me which optional models and packs would help with what I make (`joEdit/joedit packs`). Ask me before large downloads.
+Read joEdit/AGENTS.md and follow its first run: ask me what I make, then add only what that needs. Ask me before large downloads.
 ```
 
 And ask for what you want:
@@ -29,7 +29,17 @@ And ask for what you want:
 - "Make a 30 second explainer with a voice-over, music, an animated chart and a 3D title."
 - "Remove the background from `product.jpg` and make a slow parallax shot of it with falling snow."
 
-## What you get with 3.0
+## What you get with 3.1
+
+A light core: you download the basics and add the rest only when you use it.
+
+| | 3.0 | 3.1 |
+|---|---|---|
+| The program | 48 MB | **29 MB** |
+| Download | everything, used or not | the basics; extras with `joedit install <name>` |
+| Stems, voice cloning | Python packs (PyTorch, GBs) | **built in**, no Python |
+
+## What you got with 3.0
 
 joEdit 3.0 was rewritten in Rust, audited end to end and rebuilt where it fell short.
 
@@ -57,11 +67,11 @@ joEdit 3.0 was rewritten in Rust, audited end to end and rebuilt where it fell s
 - **Films from one JSON file:** scenes, 100+ transitions, layers with keyframes, titles, captions, voice-over, music that ducks under speech, GPU effects and looks. Cached, so a music change re-renders in seconds.
 - **Edit:** trims, joins, jump cuts, filler removal, phone reframes that follow the subject, face blurring, stabilizing, grades, mixing, denoising.
 - **Create:** titles and motion graphics, your own canvas animations and GLSL, designed pictures, sound design, composed music and AI songs, 3D scenes in Blender.
-- **AI, run locally (optional):** speech-to-text, voices, speakers, object and face tracking, on-screen text, search by meaning, background removal, depth, upscaling, plus packs for picture, song, voice-clone and video generation.
+- **AI, run locally (optional):** speech-to-text, voices, speakers, object and face tracking, on-screen text, search by meaning, background removal, depth, upscaling, voice cloning, plus packs for picture, song and video generation.
 - **See & hear:** contact sheets, footage index, loudness, beats, transcripts, subtitles and a one-command quality `check` with fixes.
 
 Every command is `joedit <area> <command>` and prints one line of JSON. The full guide, written for agents, is [lib/AGENTS.md](lib/AGENTS.md). To build from source: install Rust, then `cargo build --release` in `lib/`.
 
 ## License
 
-GPL-3.0-or-later (joEdit includes a GPL build of FFmpeg). Bundled fonts are under the SIL Open Font License, raylib under zlib; each optional model and pack shows its own license in `packs`.
+GPL-3.0-or-later (joEdit's ffmpeg add-on is a GPL build of FFmpeg). The built-in fonts are under the SIL Open Font License; each add-on (raylib: zlib, ONNX Runtime and Three.js: MIT), model and pack shows its own license in `packs`.

@@ -101,10 +101,10 @@ pub fn font_file(name: &str) -> Result<String> {
     let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let wanted = plain(name.trim_end_matches(".ttf").trim_end_matches(".otf"));
     if let Some((file, _)) = FONT_FAMILIES.iter().find(|(file, family)| plain(family) == wanted || plain(file.trim_end_matches(".ttf")) == wanted) {
-        return Ok(path_string(FONTS.join(file)));
+        return Ok(path_string(fonts_folder()?.join(file)));
     }
     // Font folders: joEdit's, then the system's and the user's.
-    let mut folders = vec![FONTS.to_path_buf()];
+    let mut folders = vec![fonts_folder()?];
     if cfg!(target_os = "macos") {
         folders.extend(["/System/Library/Fonts", "/Library/Fonts"].map(std::path::PathBuf::from));
         folders.extend(std::env::var_os("HOME").map(|home| Path::new(&home).join("Library/Fonts")));
@@ -219,10 +219,11 @@ fn render_with_view(script: &str, output: &str, options: &RenderOptions, view: &
             &json!({
                 "script": path_string(std::path::absolute(script)?), "folder": path_string(&frame_folder), "width": width, "height": height,
                 "fps": fps, "frames": frames, "engine": engine, "samples": samples, "transparent": options.transparent,
-                "fonts": path_string(&*FONTS), "still": if still { still_frame } else { 0.0 }, "printed": path_string(&printed_file), "view": view,
+                "fonts": path_string(fonts_folder()?), "still": if still { still_frame } else { 0.0 }, "printed": path_string(&printed_file), "view": view,
             }),
         )?;
-        let run_py = LIB.join("packs").join("blender").join("run.py");
+        // The scene runner (built into the program, written to packs/blender/ the first time).
+        let run_py = write_pack_files("blender")?.join("run.py");
         let mut command = std::process::Command::new(find_blender()?);
         command.args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"]).arg(&run_py).arg("--").arg(&settings).stdin(std::process::Stdio::null());
         let blender = output_safely(&mut command)

@@ -1,8 +1,9 @@
 # Install or update joEdit on Windows.
 #   PowerShell:      irm https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.ps1 | iex
 #   Command Prompt:  powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.ps1 | iex"
-# It installs into .\joEdit (or the folder in $env:JOEDIT_DIR). Run it again to update: the program
-# is replaced and your installed models, assets and packs (.models, .assets, .packs) are kept.
+# It installs into .\joEdit (or the folder in $env:JOEDIT_DIR), then runs `joedit setup` (the ffmpeg add-on, and
+# installed add-ons and packs brought up to this version). Run it again to update: the program is replaced and
+# your add-ons, models, assets and packs (libs, .models, .assets, .packs) are kept.
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue" # Invoke-WebRequest is much faster without its progress bar
 
@@ -16,7 +17,8 @@ if (Test-Path (Join-Path $dir "Cargo.toml")) {
 
 # The new release is unpacked next to the installation ($stage) and the parts that were there are kept aside ($old)
 # until the end. Whatever stops the installer before it is done (an error, Ctrl+C, a closed window) puts the old
-# parts back in the finally block, so joEdit is never left half installed.
+# parts back in the finally block, so joEdit is never left half installed. The parts are the program, AGENTS.md,
+# LICENSE and the pack runtime: libs\ (add-ons) and the pack recipes are left alone (setup brings them up to date).
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
 # One install or update of this folder at a time (install.sh and `joedit update` take the same lock): a folder made
@@ -52,7 +54,7 @@ if (-not $locked) { throw "Could not take the install lock $lock." }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("joEdit-" + [Guid]::NewGuid())
 $stage = Join-Path $dir (".joedit-new-" + $PID)
 $old = Join-Path $dir (".joedit-old-" + $PID)
-$parts = @("joedit.exe", "libs", "packs", "AGENTS.md", "LICENSE")
+$parts = @("joedit.exe", "packs\joedit_pack.py", "AGENTS.md", "LICENSE")
 $installed = $false
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
@@ -63,16 +65,16 @@ try {
   Expand-Archive -Path (Join-Path $tmp "joEdit.zip") -DestinationPath $stage
 
   # Check the download before touching anything.
-  foreach ($part in "joedit.exe", "libs", "packs\joedit_pack.py") {
+  foreach ($part in "joedit.exe", "packs\joedit_pack.py") {
     if (-not (Test-Path (Join-Path $stage $part))) { throw "The download is not a complete joEdit release: nothing was changed." }
   }
 
   # Put it in place: each part of the program is swapped whole (renamed, so no old files stay behind). Everything
-  # else in the folder (installed models, assets, packs, jobs) is left alone.
+  # else in the folder (add-ons, installed models, assets, packs, jobs) is left alone.
   $action = if (Test-Path (Join-Path $dir "joedit.exe")) { "Updated" } else { "Installed" }
-  # The program's parts, including the libraries it loads from its folder (DirectML.dll).
-  $parts += @(Get-ChildItem -Path $stage -Filter *.dll | ForEach-Object { $_.Name })
-  New-Item -ItemType Directory -Force -Path $old | Out-Null
+  foreach ($folder in (Join-Path $old "packs"), (Join-Path $dir "packs"), (Join-Path $dir "libs")) {
+    New-Item -ItemType Directory -Force -Path $folder | Out-Null
+  }
   foreach ($part in $parts) {
     if (-not (Test-Path (Join-Path $stage $part))) { continue }
     if (Test-Path (Join-Path $dir $part)) { Move-Item (Join-Path $dir $part) (Join-Path $old $part) }
@@ -80,7 +82,6 @@ try {
   }
   $installed = $true
   Write-Host "$action joEdit in $dir"
-  Write-Host "Next: tell your AI agent to read $dir\AGENTS.md, then run ``$dir\joedit.exe doctor``."
 } catch {
   Write-Host "The install failed (is joEdit still running?): $_"
   throw
@@ -99,3 +100,9 @@ try {
   if ($safe) { Remove-Item -Recurse -Force $old -ErrorAction SilentlyContinue }
   Remove-Item -Recurse -Force $lock -ErrorAction SilentlyContinue
 }
+
+# After the lock is let go (setup takes it for each add-on it installs): what every install needs (the ffmpeg
+# add-on), and installed add-ons and packs brought up to this version.
+& (Join-Path $dir "joedit.exe") setup
+if ($LASTEXITCODE -ne 0) { throw "joEdit is in place, but its setup did not finish: run ``$dir\joedit.exe setup`` again." }
+Write-Host "Next: tell your AI agent to read $dir\AGENTS.md, then run ``$dir\joedit.exe doctor``."

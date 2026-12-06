@@ -4,7 +4,10 @@
 mod common;
 
 use common::*;
-use joedit::core::shared::{ASSETS, arch, is_asset_installed, is_newer_version, marker_matches, platform, unpack_asset_zip};
+use joedit::core::shared::{
+    ASSETS, add_on_matches, arch, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, raylib_library, sha256_of, unpack_archive,
+    unpack_asset_zip,
+};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -469,7 +472,7 @@ fn an_asset_counts_as_installed_only_when_its_install_finished() {
 
 // Any installed pack's Python (the GPU lock test only needs joedit_pack.py).
 fn any_python() -> Option<String> {
-    ["song", "stems", "image", "clone", "videogen"].into_iter().find_map(pack_python)
+    ["song", "image", "videogen"].into_iter().find_map(pack_python)
 }
 
 #[test]
@@ -517,31 +520,39 @@ sys.exit(0 if lines == ["start", "end"] * 4 else 1)
 }
 
 #[test]
+fn stems_is_an_ai_model_pinned_to_one_commit_not_a_python_pack() {
+    // `install stems` adds a model (it is found among the models before the packs), from a fixed commit of its repo.
+    let listed = ok_json(&["packs"]);
+    let stems = listed["models"].as_array().unwrap().iter().find(|m| m["name"] == "stems").cloned();
+    assert!(stems.as_ref().is_some_and(|m| m["license"] == "MIT"), "{listed}");
+    assert!(!listed["packs"].as_array().unwrap().iter().any(|p| p["name"] == "stems"), "{listed}");
+    let model = &joedit::core::shared::AI_MODELS["stems"];
+    assert!(model.revision.len() == 40 && model.revision.chars().all(|c| c.is_ascii_hexdigit()), "{}", model.revision);
+    // Without the model, the command says how to add it.
+    if !has_model("stems") {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=1", "-ac", "2", &file("stems-none.wav")]);
+        let result = cli(&["voice", "stems", &file("stems-none.wav"), &file("stems-none")]);
+        assert!(result.stderr.contains("install stems"), "{}", result.stderr);
+    }
+}
+
+#[test]
 fn a_cancelled_stem_separation_stops_and_writes_nothing() {
-    let Some(py) = pack_python("stems").filter(|_| has_pack("stems")) else { return skip("stems pack not installed") };
-    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=12", "-ac", "2", "-ar", "44100", &file("stems-in.wav")]);
-    let script = format!(
-        r#"
-import os, sys
-sys.path.insert(0, os.path.join(os.environ["JOEDIT_LIB"], "packs", "stems"))
-import run, joedit_pack
-folder = {}
-args = run.parser.parse_args([{}, folder])
-def progress(step=None, total=None, phase=None):
-    if step is not None:  # cancelled while Demucs is working through the song
-        raise joedit_pack.Cancelled()
-try:
-    run.make({{}}, args, progress)
-    print("finished anyway")
-except joedit_pack.Cancelled:
-    print("cancelled; wrote files:", os.path.exists(folder))
-"#,
-        quoted(&file("stems-cancelled")),
-        quoted(&file("stems-in.wav"))
-    );
-    let (code, out) = python(&py, "stems-cancel.py", &script);
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("cancelled; wrote files: False"), "{out}");
+    if !has_model("stems") {
+        return skip("stems model not installed");
+    }
+    // A minute of sound: about ten pieces for the model, so it is still separating when the job is cancelled.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=60", "-ac", "2", "-ar", "44100", &file("stems-in.wav")]);
+    let folder = file("stems-cancelled");
+    let _ = fs::remove_dir_all(&folder);
+    let id = ok_json(&["voice", "stems", &file("stems-in.wav"), &folder, "--background"])["job"].as_str().unwrap().to_string();
+    let record = jobs_folder().join(format!("{id}.json"));
+    let separating = wait_until(120.0, || fs::read_to_string(&record).unwrap_or_default().contains("separating piece"));
+    assert!(separating, "{}", fs::read_to_string(&record).unwrap_or_default());
+    let cancelled = ok_json(&["jobs", "cancel", &id])["job"].clone();
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    let written: Vec<String> = fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(written.is_empty(), "{written:?}");
 }
 
 #[test]
@@ -711,6 +722,162 @@ fn packs_say_which_systems_they_run_on() {
     assert_eq!(song["supported"], song_systems.contains(&format!("{} {}", platform(), arch()).as_str()), "{song}");
 }
 
+// ---------- setup and add-ons ----------
+
+// A release folder (a fake home) whose ffmpeg add-on is in place: stand-in programs with the pinned VERSION stamp,
+// so setup needs no network. None on a system joEdit has no FFmpeg build for.
+fn home_with_ffmpeg(name: &str) -> Option<std::path::PathBuf> {
+    let (asset, _) = ffmpeg_build(std::env::consts::OS, std::env::consts::ARCH)?;
+    let home = fake_home(name);
+    let ffmpeg = home.join("libs").join("ffmpeg");
+    fs::create_dir_all(&ffmpeg).unwrap();
+    for program in ["ffmpeg", "ffprobe"] {
+        fs::write(ffmpeg.join(exe_name(program)), "stand-in").unwrap();
+    }
+    fs::write(ffmpeg.join("VERSION"), format!("{}\n", ffmpeg_stamp(asset))).unwrap();
+    Some(home)
+}
+
+// A pack folder in .packs/ that counts as installed.
+fn installed_pack(home: &Path, name: &str) {
+    let folder = home.join(".packs").join(name);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("pyvenv.cfg"), "home = test").unwrap();
+    fs::write(folder.join("models-ready"), "test").unwrap();
+}
+
+#[test]
+fn setup_writes_installed_packs_recipes_from_the_program_and_keeps_your_own() {
+    let Some(home) = home_with_ffmpeg("setup-recipes") else { return skip("no FFmpeg build for this system") };
+    let recipe = |file: &str| home.join("packs").join(file);
+    // Installed by joEdit 3.0 (no record of their uv.lock), your own image recipe, and an old pack nothing uses.
+    for pack in ["song", "image", "oldpack"] {
+        installed_pack(&home, pack);
+    }
+    fs::create_dir_all(recipe("image")).unwrap();
+    fs::write(recipe("image/run.py"), "mine").unwrap();
+    // joEdit 3.0's Windows zip gave the videogen recipe Windows line endings: still joEdit's own.
+    installed_pack(&home, "videogen");
+    fs::create_dir_all(recipe("videogen")).unwrap();
+    for file in ["pyproject.toml", "run.py", "uv.lock"] {
+        let lf = String::from_utf8(pack_file(&format!("videogen/{file}")).unwrap().to_vec()).unwrap();
+        fs::write(recipe(&format!("videogen/{file}")), lf.replace('\n', "\r\n")).unwrap();
+    }
+    let first = cli_in(&home, &home, &["setup"], &[]);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let answer: serde_json::Value = serde_json::from_str(first.stdout.trim()).unwrap();
+    assert!(answer["addOns"].as_array().unwrap().iter().any(|a| a["name"] == "ffmpeg" && a["state"] == "ready"), "{answer}");
+    assert_eq!(answer["changedPacks"], serde_json::json!([]));
+    assert!(answer["unusedPacks"].as_array().unwrap().iter().any(|p| p["pack"] == "oldpack"), "{answer}");
+    assert!(home.join(".joedit-setup").exists(), "setup left no stamp");
+    // The song recipe comes from the program; your own image recipe is left as it is (nothing added to it).
+    assert_eq!(fs::read(recipe("song/uv.lock")).unwrap(), pack_file("song/uv.lock").unwrap());
+    assert_eq!(fs::read(recipe("song/run.py")).unwrap(), pack_file("song/run.py").unwrap());
+    assert_eq!(fs::read_to_string(recipe("image/run.py")).unwrap(), "mine");
+    assert!(!recipe("image/uv.lock").exists());
+    assert_eq!(fs::read(recipe("videogen/run.py")).unwrap(), pack_file("videogen/run.py").unwrap());
+    assert!(recipe("videogen/.joedit-recipe").exists());
+    // A file joEdit wrote follows the program (here: an older run.py joEdit wrote); one changed by hand is kept.
+    let stamp = fs::read_to_string(recipe("song/.joedit-recipe")).unwrap();
+    let older = format!("run.py {}", sha256_text("older"));
+    let stamp: Vec<String> = stamp.lines().map(|line| if line.starts_with("run.py ") { older.clone() } else { line.to_string() }).collect();
+    fs::write(recipe("song/.joedit-recipe"), stamp.join("\n")).unwrap();
+    fs::write(recipe("song/run.py"), "older").unwrap();
+    fs::write(recipe("song/pyproject.toml"), "changed by hand").unwrap();
+    // The song pack's Python needs changed since it was installed: setup names it.
+    fs::write(home.join(".packs").join("song").join("recipe-lock"), "an older uv.lock").unwrap();
+    let second = cli_in(&home, &home, &["setup"], &[]);
+    assert_eq!(second.code, 0, "{}", second.stderr);
+    assert_eq!(fs::read(recipe("song/run.py")).unwrap(), pack_file("song/run.py").unwrap());
+    assert_eq!(fs::read_to_string(recipe("song/pyproject.toml")).unwrap(), "changed by hand");
+    assert!(second.stdout.contains(r#""changedPacks":["song"]"#), "{}", second.stdout);
+    assert!(second.stdout.contains("joedit install song"), "{}", second.stdout);
+}
+
+fn sha256_text(text: &str) -> String {
+    let file = DIR.join(format!("sha-{}.txt", std::process::id()));
+    fs::create_dir_all(&*DIR).unwrap();
+    fs::write(&file, text).unwrap();
+    let sum = sha256_of(&file).unwrap();
+    let _ = fs::remove_file(&file);
+    sum
+}
+
+#[test]
+fn before_setup_a_release_folder_says_to_run_it_and_missing_add_ons_name_their_install() {
+    setup();
+    let home = fake_home("before-setup");
+    // No ffmpeg add-on and no setup yet (an update from joEdit 3.0): even an ffmpeg on the PATH is not used.
+    let video = cli_in(&home, &home, &["video", "info", &file("in.mp4")], &[]);
+    assert_eq!(video.code, 1);
+    assert!(video.stderr.contains("needs the ffmpeg add-on") && video.stderr.contains("joedit setup"), "{}", video.stderr);
+    let effect = cli_in(&home, &home, &["fx", "apply", &file("in.png"), &path(&home.join("glow.png")), "--effect", "bloom"], &[]);
+    assert_eq!(effect.code, 1);
+    assert!(effect.stderr.contains("GPU effects need the raylib add-on: joedit install raylib"), "{}", effect.stderr);
+    // doctor names the fix for each.
+    let doctor: serde_json::Value = serde_json::from_str(cli_in(&home, &home, &["doctor"], &[]).stdout.trim()).unwrap();
+    assert_eq!(doctor["ready"], false);
+    assert!(doctor["tools"].as_array().unwrap().iter().all(|t| t["fix"].as_str().unwrap_or("").contains("joedit setup")), "{doctor}");
+    assert!(doctor["addOns"].as_array().unwrap().iter().any(|a| a["name"] == "raylib" && a["optional"] == true && a["fix"] == "joedit install raylib"), "{doctor}");
+}
+
+#[test]
+fn a_source_checkout_has_every_add_on_and_never_downloads_one() {
+    // lib/libs holds them (vendored, and the FFmpeg build.rs fetched): installed and the pinned ones.
+    let packs = ok_json(&["packs"]);
+    for add_on in packs["addOns"].as_array().unwrap() {
+        assert_eq!((add_on["installed"].as_bool(), add_on["current"].as_bool()), (Some(true), Some(true)), "{add_on}");
+    }
+    assert!(ok(&["install", "three"]).contains("already installed"));
+    let report = ok_json(&["setup"]);
+    assert!(report["addOns"].as_array().unwrap().iter().all(|a| a["state"] == "ready"), "{report}");
+}
+
+#[test]
+fn add_on_files_are_checked_against_the_sums_built_into_the_program() {
+    let folder = DIR.join("raylib-check");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let library = raylib_library(platform(), arch());
+    for name in ["LICENSE", library] {
+        fs::copy(lib().join("libs").join("raylib").join(name), folder.join(name)).unwrap();
+    }
+    assert!(add_on_matches("raylib", &folder));
+    fs::write(folder.join(library), "not raylib").unwrap();
+    assert!(!add_on_matches("raylib", &folder));
+    fs::remove_file(folder.join(library)).unwrap();
+    assert!(!add_on_matches("raylib", &folder));
+}
+
+#[test]
+fn archives_unpack_in_rust() {
+    let folder = DIR.join("archives");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    // A .tar.gz with a program in a folder (its "can run" mark is kept on macOS and Linux) ...
+    let tgz = folder.join("tool.tgz");
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(fs::File::create(&tgz).unwrap(), flate2::Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(5);
+    header.set_mode(0o755);
+    tar.append_data(&mut header, "tool-1.0/bin/tool", "hello".as_bytes()).unwrap();
+    tar.into_inner().unwrap().finish().unwrap();
+    unpack_archive(&tgz, &folder.join("from-tgz")).unwrap();
+    let tool = folder.join("from-tgz").join("tool-1.0").join("bin").join("tool");
+    assert_eq!(fs::read_to_string(&tool).unwrap(), "hello");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&tool).unwrap().permissions().mode() & 0o111, 0o111);
+    }
+    // ... a .zip, and something it does not know.
+    make_zip(&folder.join("pack.zip"), &[("inside/a.txt", "zip")]);
+    unpack_archive(&folder.join("pack.zip"), &folder.join("from-zip")).unwrap();
+    assert_eq!(fs::read_to_string(folder.join("from-zip").join("inside").join("a.txt")).unwrap(), "zip");
+    fs::write(folder.join("odd.rar"), "?").unwrap();
+    assert!(unpack_archive(&folder.join("odd.rar"), &folder.join("odd")).unwrap_err().to_string().contains("cannot unpack"));
+}
+
 // ---------- assets ----------
 
 // A zip with these (name, content) files.
@@ -811,10 +978,10 @@ fn install_sh(dir: &Path, release: &Path, stop_after: Option<u32>) -> i32 {
 #[cfg(unix)]
 fn release_and_old_install(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let release = DIR.join(format!("{name}.zip"));
-    make_zip(&release, &[("joEdit/joedit", "#!/bin/sh\necho new\n"), ("joEdit/libs/ffmpeg/VERSION", "new"), ("joEdit/packs/joedit_pack.py", "new"), ("joEdit/AGENTS.md", "new"), ("joEdit/LICENSE", "new")]);
+    make_zip(&release, &[("joEdit/joedit", "#!/bin/sh\necho new \"$@\"\n"), ("joEdit/libs/README.txt", "add-ons"), ("joEdit/packs/joedit_pack.py", "new"), ("joEdit/AGENTS.md", "new"), ("joEdit/LICENSE", "new")]);
     let dir = DIR.join(name);
     let _ = fs::remove_dir_all(&dir);
-    for (part, content) in [("joedit", "old"), ("libs/ffmpeg/VERSION", "old"), ("packs/joedit_pack.py", "old"), ("AGENTS.md", "old"), ("LICENSE", "old"), (".models/kept", "mine")] {
+    for (part, content) in [("joedit", "old"), ("libs/ffmpeg/VERSION", "old"), ("packs/joedit_pack.py", "old"), ("packs/song/run.py", "mine"), ("AGENTS.md", "old"), ("LICENSE", "old"), (".models/kept", "mine")] {
         fs::create_dir_all(dir.join(part).parent().unwrap()).unwrap();
         fs::write(dir.join(part), content).unwrap();
     }
@@ -834,8 +1001,8 @@ fn two_installers_at_once_never_mix_or_undo_each_other() {
     }
     let (release, dir) = release_and_old_install("installed-race");
     let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_else(|_| format!("{name} is missing"));
-    let parts = ["joedit", "libs/ffmpeg/VERSION", "packs/joedit_pack.py", "AGENTS.md", "LICENSE"];
-    // A is part way (its old libs are moved aside) when B starts: B changes nothing and says why.
+    let parts = ["joedit", "packs/joedit_pack.py", "AGENTS.md", "LICENSE"];
+    // A is part way (its old pack runtime is moved aside) when B starts: B changes nothing and says why.
     let mut first = installer(&dir, &release, "race-a", Some(4), Some(3)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     let paused = DIR.join("installer-moves-race-a.paused");
     assert!(wait_until(60.0, || paused.exists()), "the first installer never got to its third move");
@@ -851,6 +1018,7 @@ fn two_installers_at_once_never_mix_or_undo_each_other() {
         assert_eq!(read(name), "old", "{name}");
     }
     assert_eq!(read(".models/kept"), "mine");
+    assert_eq!(read("libs/ffmpeg/VERSION"), "old");
     assert!(!dir.join(".joedit-installing").exists(), "the lock was left behind");
     // A lock left by an installer that was stopped by force (its program is gone) is taken over.
     let gone = std::process::Command::new("true").spawn().unwrap();
@@ -863,6 +1031,9 @@ fn two_installers_at_once_never_mix_or_undo_each_other() {
         assert_eq!(read(name), "new", "{name}");
     }
     assert!(read("joedit").contains("echo new"));
+    // The add-ons and your own pack recipes are never replaced by an install.
+    assert_eq!(read("libs/ffmpeg/VERSION"), "old");
+    assert_eq!(read("packs/song/run.py"), "mine");
     // `joedit update` takes the same lock: while it holds it, install.sh waits its turn, and so does another update.
     let held = joedit::core::shared::take_install_lock(&dir).unwrap();
     let blocked = installer(&dir, &release, "race-d", None, None).output().unwrap();
@@ -882,32 +1053,37 @@ fn install_sh_never_leaves_joedit_half_installed() {
         return skip("no unzip and no curl");
     }
     let release = DIR.join("release.zip");
-    make_zip(&release, &[("joEdit/joedit", "#!/bin/sh\necho new\n"), ("joEdit/libs/ffmpeg/VERSION", "new"), ("joEdit/packs/joedit_pack.py", "new"), ("joEdit/AGENTS.md", "new"), ("joEdit/LICENSE", "new")]);
+    make_zip(&release, &[("joEdit/joedit", "#!/bin/sh\necho new \"$@\"\n"), ("joEdit/libs/README.txt", "add-ons"), ("joEdit/packs/joedit_pack.py", "new"), ("joEdit/AGENTS.md", "new"), ("joEdit/LICENSE", "new")]);
     let dir = DIR.join("installed");
     let old_install = || {
         let _ = fs::remove_dir_all(&dir);
-        for (name, content) in [("joedit", "old"), ("libs/ffmpeg/VERSION", "old"), ("packs/joedit_pack.py", "old"), ("AGENTS.md", "old"), ("LICENSE", "old"), (".models/kept", "mine")] {
+        for (name, content) in [("joedit", "old"), ("libs/ffmpeg/VERSION", "old"), ("packs/joedit_pack.py", "old"), ("packs/song/run.py", "mine"), ("AGENTS.md", "old"), ("LICENSE", "old"), (".models/kept", "mine")] {
             fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
             fs::write(dir.join(name), content).unwrap();
         }
     };
     let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_else(|_| format!("{name} is missing"));
     // Stopped after each of its moves (two per part: the old one aside, the new one in): the old joEdit is back.
-    for stop in 1..=10 {
+    for stop in 1..=8 {
         old_install();
         let code = install_sh(&dir, &release, Some(stop));
         assert_ne!(code, 0, "stopped after move {stop}");
-        for name in ["joedit", "libs/ffmpeg/VERSION", "packs/joedit_pack.py", "AGENTS.md", "LICENSE"] {
+        for name in ["joedit", "packs/joedit_pack.py", "AGENTS.md", "LICENSE"] {
             assert_eq!(read(name), "old", "stopped after move {stop}: {name}");
         }
         assert_eq!(read(".models/kept"), "mine");
     }
-    // Not stopped: the new joEdit is in place, the models are kept, and nothing temporary is left.
+    // Not stopped: the new joEdit is in place and its setup ran; the add-ons, models and your own recipes are kept,
+    // and nothing temporary is left.
     old_install();
-    assert_eq!(install_sh(&dir, &release, None), 0);
-    for name in ["libs/ffmpeg/VERSION", "packs/joedit_pack.py", "AGENTS.md", "LICENSE"] {
+    let installed = installer(&dir, &release, "single", None, None).output().unwrap();
+    assert_eq!(installed.status.code(), Some(0), "{}", String::from_utf8_lossy(&installed.stderr));
+    assert!(String::from_utf8_lossy(&installed.stdout).contains("new setup"), "setup did not run");
+    for name in ["packs/joedit_pack.py", "AGENTS.md", "LICENSE"] {
         assert_eq!(read(name), "new", "{name}");
     }
+    assert_eq!(read("libs/ffmpeg/VERSION"), "old");
+    assert_eq!(read("packs/song/run.py"), "mine");
     assert_eq!(read(".models/kept"), "mine");
     let names: Vec<String> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".joedit")).collect();
     assert!(names.is_empty(), "{names:?}");

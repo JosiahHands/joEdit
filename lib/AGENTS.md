@@ -5,18 +5,40 @@ joEdit is a studio for editing pictures, video and sound, making motion graphics
 ```
 joedit <area> <command> ...      areas: picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d
 joedit                           prints every command
+joedit setup                     once after installing: adds FFmpeg and brings add-ons and packs up to this version
 joedit doctor                    shows what this computer has and how to add what is missing
 ```
 `joedit` is the program in this folder: run it as `./joedit` on macOS and Linux, `.\joedit` on Windows, or `joEdit/joedit` from the folder above. Paths here are written as if you are in this folder.
-`joedit update` updates joEdit to the newest release and keeps your installed models, assets and packs (`joedit update --check` only says whether there is one).
+`joedit update` updates joEdit to the newest release, keeps your add-ons, models, assets and packs, and runs `setup` (`joedit update --check` only says whether there is one).
+
+## First run
+1. Run `joedit setup`. The installers and `update` already did; after unzipping a release by hand, run it once. It adds the ffmpeg add-on (video and sound need it) and is quick and offline when everything is in place.
+2. Ask the user what they make, then install only what that needs (`joedit install <name>`, one each; say how big a download is and ask before large ones):
+
+| They make | Add |
+|---|---|
+| edited video, sound, podcasts, pictures, titles, motion graphics, composed music | nothing more (music compose: `instruments`) |
+| captions, transcripts, cutting by what is said, filler removal | `whisper` |
+| voice-overs | `kokoro` |
+| GPU effects, transitions, looks (LUTs), particles, parallax | `raylib` |
+| cut-outs, depth, photo parallax | `cutout`, `depth` (+ `raylib`) |
+| footage search, tracking, reframing, face blurring, text in pictures | `vision`, `objects`, `faces`, `read` |
+| splitting music into vocals, drums, bass and other | `stems` |
+| cloned voices (with consent) | `clone` |
+| AI songs, pictures, video | the packs `song`, `image`, `videogen` (need `uv`) |
+| 3D | Blender (`doctor` says how); `three` for 3D in HTML pages |
+
+AI models bring the `onnxruntime` add-on with them. Add more later when a task needs it: every missing piece says in one line what to install.
 
 joEdit is written in Rust. Its source (on GitHub, in `lib/`) follows who calls whom, top to bottom:
 ```
 joedit.rs        every command starts here, and passes it to its area
 areas/           one file per area (picture.rs, video.rs, music.rs …); movie.rs combines the others into films
 core/shared.rs   what every area uses: ffmpeg, frames, text, installs, hardware, pack workers, jobs
-packs/           the Python side of the AI packs (run by shared.rs as workers; joedit_pack.py is their plumbing)
-libs/            the bundled files (FFmpeg, raylib, fonts, gl-transitions, Three.js)
+packs/           the Python side of the AI packs (run by shared.rs as workers; joedit_pack.py is their plumbing).
+                 Their recipes are built into the program and written to packs/<name>/ when a pack is installed.
+libs/            add-ons, downloaded on request (`install <name>`): ffmpeg, onnxruntime, raylib, three. In the source
+                 also the fonts and gl-transitions, which are built into the program
 ```
 To change how a command works, edit its area file; to change something every area shares, edit core/shared.rs. Then `cargo build --release` in `lib/` (needs Rust from rustup.rs). The released programs are built with `cargo build --profile dist` (link-time optimized and stripped: about 30% smaller, the same speed, slower to build).
 
@@ -26,18 +48,19 @@ To change how a command works, edit its area file; to change something every are
 - **Flags:** `--width 100` or `--width=100`. A flag a command doesn't have is refused with the closest match ("Did you mean --strength?"), so a typo never passes silently. `<area> <command> --help` prints that command's usage; a command in the wrong area says where it lives.
 - **Color:** video is made in BT.709, the HD standard, and tagged as such, so colors stay the same through any number of edits and look right in players and editors. Every H.264 file is 8-bit 4:2:0 (plays everywhere) and starts playing while it downloads. HDR footage (iPhone HLG, HDR10 PQ; `video info` says `hdr: true`) is tone-mapped to normal SDR colors wherever it is read: edits, stills, frames for effects and AI, movies. Display P3 and Adobe RGB photos are converted to sRGB as they open.
 - **Units:** times are in seconds (`1.5`). Positions are in pixels from the top-left corner (movie layers use fractions of the frame, so drafts and finals match).
-- **Engines:** joEdit is one program with its own FFmpeg 8, Skia (pictures, text and drawing), Web Audio (mixing and sound design), a JavaScript engine for your canvas and sound scripts, raylib (GPU effects), ONNX Runtime (AI models), fonts and Three.js. Nothing else to install: no Node, Python or Rust needed for the core.
-- **Adding more:** `packs` lists the optional extras and `install <name>` adds one; it and `update` are the only times joEdit downloads anything. Once installed, everything runs offline. Install an extra when a task needs it:
-  - **AI models** (run inside joEdit): `whisper` (speech to text; `whisper-tiny/small/turbo` for other speeds), `kokoro` (voices), `cutout`, `depth`, `vision` (search pictures by meaning), `objects`, `faces`, `read` (text in pictures), `sounds` (search sounds by meaning), `speakers` (who speaks when).
+- **Engines:** joEdit is one program with Skia (pictures, text and drawing), Web Audio (mixing and sound design), a JavaScript engine for your canvas and sound scripts, fonts and transition shaders built in. Add-ons bring the bigger engines, each downloaded once: FFmpeg 8 (`setup` adds it), raylib (GPU effects), ONNX Runtime (AI models) and Three.js. No Node, Python or Rust needed for the core.
+- **Adding more:** `packs` lists the add-ons and optional extras and `install <name>` adds one; it, `setup` and `update` are the only times joEdit downloads anything. Once installed, everything runs offline. Install an extra when a task needs it:
+  - **Add-ons** (in `libs/`): `raylib` (fx, transitions, LUTs, parallax), `three` (Three.js for HTML pages), `onnxruntime` (comes with the first AI model), `ffmpeg` (added by `setup`). A command that needs a missing one says so in one line, e.g. `GPU effects need the raylib add-on: joedit install raylib`.
+  - **AI models** (run inside joEdit): `whisper` (speech to text; `whisper-tiny/small/turbo` for other speeds), `kokoro` (voices), `cutout`, `depth`, `vision` (search pictures by meaning), `objects`, `faces`, `read` (text in pictures), `sounds` (search sounds by meaning), `speakers` (who speaks when), `stems` (split music into vocals, drums, bass and other), `clone` (voice cloning with consent; brings `watermark`).
   - **Assets**: `instruments` (sounds for music compose), `upscaler` (Real-ESRGAN), `interpolator` (RIFE, AI in-between frames), `browser` (a headless Chrome, only if Chrome is not installed and you render HTML pages).
-  - **Packs** (Python, need `uv`): `image` (picture generate), `song` (AI songs), `clone` (voice cloning), `stems` (split music), `videogen` (video generate, 8 GB+ GPU). `packs` says for each one whether it is `installed` and `supported` (runs on this system); installing one that does not run here says so.
+  - **Packs** (Python, need `uv`): `image` (picture generate), `song` (AI songs), `videogen` (video generate, 8 GB+ GPU). `packs` says for each one whether it is `installed` and `supported` (runs on this system); installing one that does not run here says so.
   - **Programs**: Chrome (HTML pages), Blender (3d). `doctor` gives the install command.
-- **Packs stay loaded:** the first command that uses a pack loads its models, then the pack keeps them for 10 minutes (2 when they hold over 40% of the RAM or of the GPU's memory), so the next song, picture or cloned line starts at once. Only one pack holds the GPU at a time; asking for another pack frees it. Results include `seconds` (the work), `loadSeconds` (when it had to load), `ramGb` and `vramGb` (GPU memory; on Apple Silicon the most seen while it worked). While a pack works, progress and the time left are printed to stderr. `jobs stop` frees the memory now.
+- **Packs stay loaded:** the first command that uses a pack loads its models, then the pack keeps them for 10 minutes (2 when they hold over 40% of the RAM or of the GPU's memory), so the next song or picture starts at once. Only one pack holds the GPU at a time; asking for another pack frees it. Results include `seconds` (the work), `loadSeconds` (when it had to load), `ramGb` and `vramGb` (GPU memory; on Apple Silicon the most seen while it worked). While a pack works, progress and the time left are printed to stderr. `jobs stop` frees the memory now.
 - **Background:** add `--background` to any command to get `{"job": id}` back at once and keep working; `jobs wait <id>` returns the command's normal result when it is done, `jobs list` shows every job with its progress, `jobs cancel <id>` stops one together with every program it started (ffmpeg, Blender …) and deletes its temporary files (the loaded packs keep running for other work; Ctrl+C on a command cleans up the same way). Long work (songs, video generate, movie render) can run while you write the next part.
 - **Brand:** commands with `--brand brand.json` (titles, captions, templates, canvas, compose) take their colors and fonts from that file. Any part can be left out and gets a default:
   `{"colors": {"background": "#0B0B0F", "text": "#FFFFFF", "primary": "#7C5CFF", "accent": "#FFD166"}, "fonts": {"heading": "Montserrat", "body": "Inter"}}`
   A font can also be the brand's own font file, relative to brand.json (`"heading": "fonts/Brand-Bold.ttf"`; .ttf, .otf, .woff, .woff2, .ttc).
-- **Fonts** usable by name everywhere: Inter, Montserrat, Bebas Neue, Playfair Display, JetBrains Mono.
+- **Fonts** usable by name everywhere (built into the program): Inter, Montserrat, Bebas Neue, Playfair Display, JetBrains Mono.
 
 ## Seeing and hearing your work
 You can't watch video or hear sound directly, so `look` and `listen` turn them into pictures and text you can read:
@@ -244,11 +267,11 @@ layout = [--align left|center|right] [--position top|center|bottom] [--size N] [
   ```
   `ctx` is a full Canvas 2D context (paths, gradients, `ctx.filter = "blur(8px)"`, `letterSpacing`, transforms, blend modes). `info` = `{width, height, fps, duration, frame, data, brand, audio, level, text(ctx, text, x, y, style), measure(ctx, text, style), ease(x), clamp(x), image(path)}` (in `text` and `measure` styles, brand names work as in the templates: `font: "heading"`, `color: "primary"`); `await info.image("logo.png")` loads a picture (cached; SVG too). With `--audio`, `audio` is `{bpm, beats, levels}` and `level` is this frame's loudness 0..1, for visuals that pulse with music; the sound goes into the video. A sound too short or too free to have a beat (an effect, a short voice line) gives `bpm: null` and no beats, and still has its levels. A frame that takes longer than `--timeout` seconds (default 30: an endless loop) stops the drawing with an error naming the line. Errors point at your file and line. The module runs in joEdit's own JavaScript engine (no Node needed). It can import its own files (relative, absolute or `file:` URLs, with `import.meta.url`), `node:fs`, `node:path` and `node:url`, and `@napi-rs/canvas` (joEdit's Skia canvas: `createCanvas` for offscreen canvases you can `drawImage`, `loadImage` for files, bytes and SVG, `Path2D`, `GlobalFonts.registerFromPath`); other npm packages are not there.
 - `render` and `still` turn an HTML page into video in headless Chrome (install Chrome, or `install browser`): CSS animations, SVG, WebGL, GSAP if the page includes it. The page runs on a **virtual clock**, so renders are smooth and identical every time. `window.joedit` = `{time, fps, duration, width, height, data, audio}`, and `window.joedit.render = (time) => {...}` is called every frame. The joEdit fonts are available by name, and are loaded before the first frame (also when only a `<canvas>` uses them). Script errors, `console.error` and files the page could not load come back in `warnings`; a page whose script never finishes a frame is stopped after `--timeout` seconds (default 30).
-  Real-time 3D in a page: copy Three.js next to it (`cp -r joEdit/libs/three .`), then `<script type="importmap">{"imports": {"three": "./three/three.module.js", "three/addons/": "./three/addons/"}}</script>` and `import * as THREE from "three"` in a `<script type="module">`. Create the renderer with `preserveDrawingBuffer: true` and draw in `window.joedit.render`.
+  Real-time 3D in a page: add Three.js once (`joedit install three`), copy it next to the page (`cp -r joEdit/libs/three .`), then `<script type="importmap">{"imports": {"three": "./three/three.module.js", "three/addons/": "./three/addons/"}}</script>` and `import * as THREE from "three"` in a `<script type="module">`. Create the renderer with `preserveDrawingBuffer: true` and draw in `window.joedit.render`.
 - `--transparent` with a `.mov` (ProRes 4444), `.webm` or `.png` output keeps a see-through background, ready to lay over video (titles then get a soft shadow so they read on footage). A `.jpg` cannot be see-through, so it is refused. Pictures keep the exact size asked for; videos are rounded to even sizes.
 - A `.png` output (or `still`, or `canvas --time`) is a fast way to check a design before rendering the whole thing.
 
-**fx**: GPU effects, particles and transitions (raylib)
+**fx**: GPU effects, particles and transitions (the raylib add-on: `install raylib`)
 ```
 list                                        every effect, particle and transition, with its settings
 apply <picture|video> <out> --effect bloom,grain|my.glsl [--set "bloom.radius=20,bloom.strength=1.5"] [--amount 1] [--lut look.cube] [--duration 5]
@@ -329,8 +352,8 @@ clone <out.wav> --sample voice.wav (--text "..." | --file script.txt) --consent 
 stems <music> <folder> [--only vocals|drums|bass|other]   → vocals.wav drums.wav bass.wav other.wav
 ```
 - `speak` uses Kokoro (`install kokoro`): natural voices in American and British English, plus Spanish, French, Italian and Portuguese. Good picks: `af_heart` (warm), `am_michael` (warm male), `bm_george` (classic narrator), `af_bella` (lively). `--words` saves the time of every word, ready for `video captions --transcript` (or a `.srt`/`.vtt` file); every word keeps the script's own spelling (names like "joEdit", numbers like "3.0.0"). `--engine say` uses the built-in macOS voices (any language they have). `--speed` is 0.5-2. Emoji are left out (a voice would read their names). Kokoro voices read the Latin alphabet: a few words in another script are left out with a warning, and text mostly in another script (Japanese, Arabic …) is refused with what to use instead. Long sentences are spoken whole: a sentence too long to say at once is split at a comma or a space.
-- `clone` (`install clone`, Chatterbox) speaks new words in the voice of a 5–20 second sample. It needs `--consent` with a sentence about whose voice it is and that they agreed; that statement is saved in `<out>.consent.txt` (with a fingerprint of the sample) and in the file's metadata, and the speech carries Chatterbox's inaudible watermark. `--emotion` 0.25 (calm) … 1 (very expressive); `--emotion` and `--pace` are 0..1. A sample under 2 seconds, or with no sound, is refused.
-- `stems` (`install stems`, Demucs) splits any song or video sound. `--only vocals` gives `vocals.wav` and `without-vocals.wav`: voice isolation from noisy footage, karaoke backing tracks, remixes, or ducking a song's music under new speech.
+- `clone` (`install clone`, Chatterbox, runs inside joEdit on the CPU) speaks new words in the voice of a 5–20 second sample, in English. It needs `--consent` with a sentence about whose voice it is and that they agreed; that statement is saved in `<out>.consent.txt` (with a fingerprint of the sample) and in the file's metadata, and the speech carries Chatterbox's inaudible Perth watermark. `--emotion` 0.25 (calm) … 1 (very expressive); `--pace` lower is slower and more deliberate (0 = plain, no guidance); both are 0..1. One clone says up to 40 s: clone a long script in parts. A sample under 2 seconds, or with no sound, is refused. The first clone in a run loads the models (`loadSeconds`); clones after it in the same run (a movie's lines) start at once.
+- `stems` (`install stems`, Demucs v4) splits any song or video sound; about 1.5 s of work per 10 s of music on an Apple Silicon processor. `--only vocals` gives `vocals.wav` and `without-vocals.wav`: voice isolation from noisy footage, karaoke backing tracks, remixes, or ducking a song's music under new speech.
 
 **music**: write music as a score, or generate whole songs
 ```
@@ -437,7 +460,7 @@ install <name>                              add one (the only command that downl
 bench [--only image,song] [--save bench.json]   time, RAM and GPU memory of each installed pack, cold and warm
 jobs list | wait <id> [--timeout 3600] | cancel <id> | stop   background jobs (--background) and loaded packs; cancel also stops what the job started
 ```
-- `bench` runs one fixed job per pack twice: cold (loading the models) and warm. Use it to see what this computer can do before planning heavy work, and to compare computers. On a 24 GB Apple Silicon laptop: a 768×768 picture 28 s, a 30 s song 98 s cold and 47 s warm, a cloned sentence 30 s cold and 5 s warm.
+- `bench` runs one fixed job per pack (and for `clone`) twice: cold (loading the models) and warm. Use it to see what this computer can do before planning heavy work, and to compare computers. On a 24 GB Apple Silicon laptop: a 768×768 picture 28 s, a 30 s song 98 s cold and 47 s warm, a cloned sentence 8 s cold and 4 s warm (on the CPU; a `voice clone` command takes about 10 s, loading included).
 
 ## Examples
 Ideas for combining commands, not fixed recipes.
@@ -560,4 +583,4 @@ Every command prints one line of JSON and exits with code 1 on failure, so any s
 for f in clips/*.mp4; do ./joedit video trim "$f" "short/$(basename "$f")" --start 0 --end 4; done
 ./joedit look sheet short/a.mp4 sheet.png
 ```
-joEdit is also a Rust library (from the source on GitHub: `joedit = { path = "joEdit/lib" }` in your Cargo.toml). Your program finds joEdit's files (fonts, FFmpeg, packs, models) through the `JOEDIT_HOME` environment variable: set it to the folder holding `packs/` and `libs/` (e.g. `joEdit/lib`) before the first call. Every command is a function in its area (`extract-audio` → `joedit::areas::video::extract_audio`) that returns a `Result`. Lower-level building blocks live in `core/shared.rs` (`read_frames`/`write_video` for raw RGBA frames, with `.ahead(n)`/`.behind(n)` to decode and encode on their own threads while you work on a frame; `draw_on_frame`, `draw_text` and the other Skia helpers; `spawn_safely`/`output_safely` for starting programs with pipes from many threads without hangs) and `areas/fx.rs` (prepared effects and transitions, frame by frame), for frame-by-frame work of your own.
+joEdit is also a Rust library (from the source on GitHub: `joedit = { path = "joEdit/lib" }` in your Cargo.toml). Your program finds joEdit's files (the add-ons in `libs/`, packs, models) through the `JOEDIT_HOME` environment variable: set it to the folder holding `packs/` and `libs/` (e.g. `joEdit/lib`) before the first call. Every command is a function in its area (`extract-audio` → `joedit::areas::video::extract_audio`) that returns a `Result`. Lower-level building blocks live in `core/shared.rs` (`read_frames`/`write_video` for raw RGBA frames, with `.ahead(n)`/`.behind(n)` to decode and encode on their own threads while you work on a frame; `draw_on_frame`, `draw_text` and the other Skia helpers; `spawn_safely`/`output_safely` for starting programs with pipes from many threads without hangs) and `areas/fx.rs` (prepared effects and transitions, frame by frame), for frame-by-frame work of your own.
