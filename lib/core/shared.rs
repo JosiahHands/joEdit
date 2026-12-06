@@ -3566,12 +3566,31 @@ pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Sess
 static ONNX: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
 
 /// ONNX Runtime, started once per run (sessions are made with `Session::builder(&onnx_environment()?)`).
+/// It is not part of the program: its library is loaded from libs/onnxruntime (`joedit install onnxruntime`;
+/// in a source checkout build.rs puts it there).
 pub fn onnx_environment() -> Result<ort::environment::Environment> {
     if let Some(environment) = ONNX.get() {
         return Ok(environment.clone());
     }
-    let environment = ort::init().with_name("joedit").build().map_err(|e| anyhow!("Could not start ONNX Runtime: {e}"))?;
+    let library = LIBS.join("onnxruntime").join(format!("{}onnxruntime{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX));
+    if !library.exists() {
+        bail!("AI models need the onnxruntime add-on: joedit install onnxruntime");
+    }
+    // By its full path: Windows has an older onnxruntime.dll of its own in System32.
+    let environment = ort::init_from(dunce::simplified(&library))
+        .map_err(|e| anyhow!("Could not load ONNX Runtime ({e}). Install it again: joedit install onnxruntime"))?
+        .with_name("joedit")
+        .build()
+        .map_err(|e| anyhow!("Could not start ONNX Runtime: {e}"))?;
     Ok(ONNX.get_or_init(|| environment).clone())
+}
+
+// ONNXRUNTIME_VERSION, onnxruntime_build and fetch_onnxruntime (shared with build.rs).
+include!("pins.rs");
+
+/// Install ONNX Runtime, the engine every ONNX AI model runs on, into a folder (libs/onnxruntime).
+pub fn install_onnxruntime(folder: &Path) -> Result<()> {
+    fetch_onnxruntime(folder, std::env::consts::OS, std::env::consts::ARCH).map_err(|e| anyhow!(e))
 }
 
 // ---------- Assets ----------

@@ -3,6 +3,9 @@
 // drawtext, VideoToolbox/NVENC ...). It is fetched once, at build time; joEdit itself never goes online for it.
 // JOEDIT_SKIP_FFMPEG=1 skips the fetch (joEdit then uses an ffmpeg on the PATH).
 //
+// It also puts ONNX Runtime (Microsoft's build, pinned in core/pins.rs) in libs/onnxruntime/, where the program
+// loads it from, so AI models and their tests run in a source checkout (a release gets it with `joedit install onnxruntime`).
+//
 // It also hands the versions of the engine crates (from Cargo.lock) to `joedit doctor`.
 
 use sha2::{Digest, Sha256};
@@ -10,6 +13,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+include!("core/pins.rs");
 
 const RELEASE: &str = "8.1.3-2";
 
@@ -28,10 +33,18 @@ fn build_for(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=libs/ffmpeg");
+    println!("cargo:rerun-if-changed=libs/onnxruntime");
+    println!("cargo:rerun-if-changed=core/pins.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-env-changed=JOEDIT_SKIP_FFMPEG");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     crate_versions(&manifest);
+    // Without it the program still builds; AI models then ask for `joedit install onnxruntime`.
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if let Err(error) = fetch_onnxruntime(&manifest.join("libs").join("onnxruntime"), &os, &arch) {
+        println!("cargo:warning={error}");
+    }
     if std::env::var("JOEDIT_SKIP_FFMPEG").is_ok_and(|v| !v.is_empty()) {
         return;
     }
