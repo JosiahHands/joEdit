@@ -61,7 +61,7 @@ joEdit 3.0 was rewritten in Rust, audited end to end and rebuilt where it fell s
 - **Films from one JSON file:** scenes, 100+ transitions, layers with keyframes, titles, captions, voice-over, music that ducks under speech, GPU effects and looks. Cached, so a music change re-renders in seconds.
 - **Edit:** trims, joins, jump cuts, filler removal, phone reframes that follow the subject, face blurring, stabilizing, grades, mixing, denoising.
 - **Create:** titles and motion graphics, your own canvas animations and GLSL, designed pictures, sound design, composed music and AI songs, 3D scenes in Blender.
-- **AI, run locally (optional):** speech-to-text, voices, speakers, object and face tracking, on-screen text, search by meaning, background removal, depth, upscaling, plus packs for picture, song, voice-clone and video generation.
+- **AI, run locally (optional):** speech-to-text, voices, speakers, object and face tracking, on-screen text, search by meaning, background removal, depth, upscaling, voice cloning, plus packs for picture, song and video generation.
 - **See & hear:** contact sheets, footage index, loudness, beats, transcripts, subtitles and a one-command quality `check` with fixes.
 
 Every command is `joedit <area> <command>` and prints one line of JSON. The full guide, written for agents, is [lib/AGENTS.md](lib/AGENTS.md). To build from source: install Rust, then `cargo build --release` in `lib/`.

@@ -3495,11 +3495,13 @@ pub fn stop_workers() -> Vec<String> {
 #[derive(Debug, Clone, Serialize)]
 pub struct AiModel {
     pub repo: &'static str,
-    /// The repo's commit the files come from ("main" = its newest).
-    pub revision: &'static str,
     pub files: Vec<String>,
     pub does: &'static str,
     pub license: &'static str,
+    /// The repo's commit the files come from: "main" (the newest), or a pinned commit.
+    pub revision: &'static str,
+    /// Another model that is installed with this one (clone: the watermark it puts on every voice).
+    pub with: Option<&'static str>,
 }
 
 // The files of a Whisper model (the encoder hears, the decoder writes the words).
@@ -3511,7 +3513,7 @@ fn whisper_files(encoder: &str) -> Vec<String> {
 
 /// Every AI model joEdit can add, by name.
 pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(|| {
-    let model = |repo, files: Vec<String>, does, license| AiModel { repo, revision: "main", files, does, license };
+    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license, revision: "main", with: None };
     IndexMap::from([
         ("whisper", model("onnx-community/whisper-base_timestamped", whisper_files("encoder_model"), "listen transcribe, captions: speech to text with the time of every word (~100 languages). 210 MB", "MIT")),
         ("whisper-tiny", model("onnx-community/whisper-tiny_timestamped", whisper_files("encoder_model"), "transcribe --model tiny: fastest, rougher. 120 MB", "MIT")),
@@ -3585,6 +3587,37 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
                 ..model("StemSplitio/htdemucs-onnx", strings!["htdemucs_fp16weights.onnx"], "voice stems: split music into vocals, drums, bass and other (Demucs v4). 170 MB", "MIT")
             },
         ),
+        (
+            "clone",
+            AiModel {
+                // Resemble AI's Chatterbox, exported to ONNX by onnx-community (pinned: voice.rs reads one table of
+                // embed_tokens.onnx_data at a fixed place).
+                revision: "3cab09af388d3f02bba43443fce88c1f4525ac43",
+                with: Some("watermark"),
+                ..model(
+                    "onnx-community/chatterbox-ONNX",
+                    ["tokenizer.json", "onnx/speech_encoder.onnx", "onnx/embed_tokens.onnx", "onnx/language_model.onnx", "onnx/conditional_decoder.onnx"]
+                        .into_iter()
+                        .flat_map(|file| if file.ends_with(".onnx") { vec![file.to_string(), format!("{file}_data")] } else { vec![file.to_string()] })
+                        .collect(),
+                    "voice clone: say new words in the voice of a short sample, with consent (Chatterbox). 3.3 GB",
+                    "MIT",
+                )
+            },
+        ),
+        (
+            "watermark",
+            AiModel {
+                // Resemble AI's Perth watermarker (the one Chatterbox uses), exported to ONNX with its weights unchanged.
+                revision: "1c22fd5ff7c3a5a5d9091a02175bf7e7a1d7970d",
+                ..model(
+                    "codebucketsolutions/perth-onnx",
+                    strings!["perth_embed.onnx", "perth_detect.onnx", "LICENSE"],
+                    "voice clone: the inaudible Perth watermark on every cloned voice, and its detector (installed with clone). 56 MB",
+                    "MIT",
+                )
+            },
+        ),
     ])
 });
 
@@ -3598,7 +3631,7 @@ pub fn model_folder(name: &str) -> Result<PathBuf> {
 
 pub fn is_model_installed(name: &str) -> bool {
     let (Some(model), Ok(folder)) = (AI_MODELS.get(name), model_folder(name)) else { return false };
-    model.files.iter().all(|file| folder.join(file).exists())
+    model.files.iter().all(|file| folder.join(file).exists()) && model.with.is_none_or(is_model_installed)
 }
 
 /// The model's folder, or a clear message saying how to add it.
@@ -3659,6 +3692,9 @@ pub fn install_model(name: &str) -> Result<Answer> {
         install_add_on("onnxruntime")?;
     }
     let model = &AI_MODELS[name];
+    if let Some(with) = model.with {
+        install_model(with)?;
+    }
     for file in &model.files {
         let target = folder.join(file);
         if target.exists() {

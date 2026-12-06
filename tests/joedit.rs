@@ -472,7 +472,7 @@ fn an_asset_counts_as_installed_only_when_its_install_finished() {
 
 // Any installed pack's Python (the GPU lock test only needs joedit_pack.py).
 fn any_python() -> Option<String> {
-    ["song", "image", "clone", "videogen"].into_iter().find_map(pack_python)
+    ["song", "image", "videogen"].into_iter().find_map(pack_python)
 }
 
 #[test]
