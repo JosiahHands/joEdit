@@ -165,7 +165,7 @@ pub fn doctor() -> Result<Answer> {
         },
     ];
     // Outside programs that unlock extra areas. Install one only when a task needs it.
-    let optional = vec![chrome(), blender(), Tool { optional: Some(true), ..tool("uv", &["--version"], "Python AI packs: song, image, clone, stems, videogen", UV_INSTALL.to_string()) }];
+    let optional = vec![chrome(), blender(), Tool { optional: Some(true), ..tool("uv", &["--version"], "Python AI packs: song, image, stems, videogen", UV_INSTALL.to_string()) }];
 
     // The libraries are built in; the transitions collection is a data file in libs/.
     let versions: Vec<&str> = CRATE_VERSIONS.split(',').collect();
@@ -339,8 +339,10 @@ pub fn check(file: &str, moments: Option<PictureMoments>) -> Result<Report> {
 
 /// One fixed job per installed pack, run twice: "cold" (the models load first) and "warm" (the worker has them).
 /// Reports time, peak RAM and (on NVIDIA) peak GPU memory, so changes and computers can be compared.
+/// clone (an AI model that runs inside joEdit, no longer a pack) is timed too, last: its models stay loaded here.
 pub fn bench(only: &[String], output: &str) -> Result<Answer> {
-    let all = list_packs();
+    let mut all = list_packs();
+    all.push(PackInfo { name: "clone".into(), description: String::new(), installed: is_model_installed("clone"), supported: true });
     let unknown: Vec<&str> = only.iter().filter(|name| !all.iter().any(|p| &p.name == *name)).map(String::as_str).collect();
     if !unknown.is_empty() {
         bail!("Unknown pack {}. Packs: {}", unknown.join(", "), all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));

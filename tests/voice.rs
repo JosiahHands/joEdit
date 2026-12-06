@@ -1,10 +1,10 @@
 //! The voice area: Kokoro speech (ONNX Runtime, espeak-ng sounds), macOS say, voice cloning with consent
-//! (clone pack) and stems (stems pack). Run with: cargo test --test voice
+//! (the clone model) and stems (stems pack). Run with: cargo test --test voice
 
 mod common;
 
 use common::*;
-use joedit::areas::sound;
+use joedit::areas::{sound, voice};
 use joedit::core::shared::has_program;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -119,8 +119,8 @@ fn clone_refuses_to_run_without_consent() {
 
 #[test]
 fn clone_with_consent_writes_the_voice_and_a_consent_record() {
-    if !has_pack("clone") {
-        return skip("clone pack not installed");
+    if !has_model("clone") {
+        return skip("clone model not installed");
     }
     if !has_program("say") {
         return skip("the voice sample is made with macOS say");
@@ -128,6 +128,8 @@ fn clone_with_consent_writes_the_voice_and_a_consent_record() {
     let consent = "Test voice made with macOS say by the developer";
     let result = ok_json(&["voice", "clone", &file("cloned.wav"), "--sample", &SAMPLE, "--text", "A brand new sentence.", "--consent", consent]);
     assert!(duration(&file("cloned.wav")) > 0.5);
+    assert_eq!(result["device"], "cpu");
+    assert!(result["seconds"].as_f64().unwrap() > 0.0);
     assert_eq!(result["consentFile"], format!("{}.consent.txt", file("cloned.wav")));
     let record = std::fs::read_to_string(file("cloned.wav.consent.txt")).unwrap();
     assert!(record.contains(consent));
@@ -135,6 +137,32 @@ fn clone_with_consent_writes_the_voice_and_a_consent_record() {
     // The record names the file that was made, not the temporary name it had while it was written.
     assert!(record.contains("output: cloned.wav (watermarked"), "{record}");
     assert!(!record.contains(".joedit-"), "{record}");
+    // The speech carries Perth's watermark (the sample does not), and the consent is in its metadata.
+    assert!(voice::watermark_score(&file("cloned.wav")).unwrap() > 0.9);
+    assert!(voice::watermark_score(&SAMPLE).unwrap() < 0.5);
+    assert!(String::from_utf8_lossy(&std::fs::read(file("cloned.wav")).unwrap()).contains(consent));
+    // It says the words.
+    if has_whisper() {
+        let heard = ok_json(&["listen", "transcribe", &file("cloned.wav"), &file("cloned.json"), "--model", "base"]);
+        assert!(heard["text"].as_str().unwrap().to_lowercase().contains("brand new sentence"), "{heard}");
+    }
+}
+
+#[test]
+fn clone_speaks_with_any_emotion_and_pace() {
+    if !has_model("clone") {
+        return skip("clone model not installed");
+    }
+    if !has_program("say") {
+        return skip("the voice sample is made with macOS say");
+    }
+    let consent = "Test voice made by the developer for a test";
+    // --pace 0 runs without guidance (one pass instead of two); --emotion 1 is the most expressive.
+    for (name, emotion, pace) in [("plain", "0.25", "0"), ("excited", "1", "1")] {
+        let output = file(&format!("cloned-{name}.wav"));
+        ok_json(&["voice", "clone", &output, "--sample", &SAMPLE, "--text", "Hello there.", "--consent", consent, "--emotion", emotion, "--pace", pace]);
+        assert!(duration(&output) > 0.3, "{name}");
+    }
 }
 
 #[test]
