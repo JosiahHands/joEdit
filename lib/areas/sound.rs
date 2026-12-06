@@ -1,5 +1,5 @@
 //! Sound editing: trim, volume, fades, speed, pitch, normalize, mix, effects, sound design and sound effects.
-//! Most edits run the bundled FFmpeg 8; mixing, rooms, voice styles and sound design run on Web Audio
+//! Most edits run joEdit's FFmpeg 8 (the ffmpeg add-on); mixing, rooms, voice styles and sound design run on Web Audio
 //! (the `web-audio-api` crate, OfflineAudioContext). Sound design scripts are agent-written JavaScript run in QuickJS.
 
 use crate::core::shared::*;

@@ -565,7 +565,7 @@ fn tools() -> Commands {
         ("doctor", Command::new("doctor", |_| doctor())),
         (
             "setup",
-            Command::new("setup  → installs what every install needs (the ffmpeg add-on) and brings add-ons and packs up to this version (offline when all match)", |_| setup()),
+            Command::new("setup  → installs what every install needs (the ffmpeg add-on) and brings add-ons and packs up to this version (offline when all match)", |_| setup_folder()),
         ),
         ("check", Command::new("check <file>", |a| answer(check(&require_file(a.arg(0))?, None)?))),
         (

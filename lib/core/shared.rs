@@ -1,6 +1,6 @@
 //! Shared helpers used by every joEdit area: running programs, reading arguments, the CLI,
-//! FFmpeg (probe, frames in and out), pictures and Skia text, packs (local AI tools), AI models,
-//! assets (downloaded fonts and tools), background jobs, updates and the brand kit.
+//! FFmpeg (probe, frames in and out), pictures and Skia text with the built-in fonts, packs (local AI tools), AI
+//! models, assets (downloaded tools), add-ons and setup, background jobs, updates and the brand kit.
 //!
 //! Areas use it with `use crate::core::shared::*;`, which also brings in anyhow's `Result`, `bail!`,
 //! `anyhow!` and `Context`, serde's `Serialize`/`Deserialize`, serde_json's `json!`/`Value`/`Map`,
@@ -3760,7 +3760,7 @@ fn helper_system() -> &'static str {
     }
 }
 
-/// Optional downloads, added only by `joedit install <name>`. (Fonts and Three.js come with joEdit in libs/.)
+/// Optional downloads, added only by `joedit install <name>` into .assets/. (The fonts are built in; Three.js is the three add-on.)
 pub static ASSET_LIST: LazyLock<Vec<Asset>> = LazyLock::new(|| {
     let file = |url: String, path: &str, unzip| AssetFile { url, path: path.to_string(), unzip };
     vec![
@@ -4271,7 +4271,7 @@ pub fn remove_old_add_on_files() {
 /// installed add-ons up to this program's pins, write installed packs' recipes from the program, and name the packs
 /// whose Python needs changed (install them again) and old pack folders nothing uses. Offline and quick when
 /// everything already matches. install.sh, install.ps1 and `joedit update` run it.
-pub fn setup() -> Result<Answer> {
+pub fn setup_folder() -> Result<Answer> {
     fs::create_dir_all(&*LIBS)?;
     let mut add_ons = Vec::new();
     let mut failed = Vec::new();

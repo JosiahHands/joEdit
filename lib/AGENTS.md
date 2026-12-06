@@ -5,18 +5,38 @@ joEdit is a studio for editing pictures, video and sound, making motion graphics
 ```
 joedit <area> <command> ...      areas: picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d
 joedit                           prints every command
+joedit setup                     once after installing: adds FFmpeg and brings add-ons and packs up to this version
 joedit doctor                    shows what this computer has and how to add what is missing
 ```
 `joedit` is the program in this folder: run it as `./joedit` on macOS and Linux, `.\joedit` on Windows, or `joEdit/joedit` from the folder above. Paths here are written as if you are in this folder.
-`joedit update` updates joEdit to the newest release and keeps your installed models, assets and packs (`joedit update --check` only says whether there is one).
+`joedit update` updates joEdit to the newest release, keeps your add-ons, models, assets and packs, and runs `setup` (`joedit update --check` only says whether there is one).
+
+## First run
+1. Run `joedit setup`. The installers and `update` already did; after unzipping a release by hand, run it once. It adds the ffmpeg add-on (video and sound need it) and is quick and offline when everything is in place.
+2. Ask the user what they make, then install only what that needs (`joedit install <name>`, one each; say how big a download is and ask before large ones):
+
+| They make | Add |
+|---|---|
+| edited video, sound, podcasts, pictures, titles, motion graphics, composed music | nothing more (music compose: `instruments`) |
+| captions, transcripts, cutting by what is said, filler removal | `whisper` |
+| voice-overs | `kokoro` |
+| GPU effects, transitions, looks (LUTs), particles, parallax | `raylib` |
+| cut-outs, depth, photo parallax | `cutout`, `depth` (+ `raylib`) |
+| footage search, tracking, reframing, face blurring, text in pictures | `vision`, `objects`, `faces`, `read` |
+| AI songs, pictures, video, cloned voices, stems | the packs `song`, `image`, `videogen`, `clone`, `stems` (need `uv`) |
+| 3D | Blender (`doctor` says how); `three` for 3D in HTML pages |
+
+AI models bring the `onnxruntime` add-on with them. Add more later when a task needs it: every missing piece says in one line what to install.
 
 joEdit is written in Rust. Its source (on GitHub, in `lib/`) follows who calls whom, top to bottom:
 ```
 joedit.rs        every command starts here, and passes it to its area
 areas/           one file per area (picture.rs, video.rs, music.rs …); movie.rs combines the others into films
 core/shared.rs   what every area uses: ffmpeg, frames, text, installs, hardware, pack workers, jobs
-packs/           the Python side of the AI packs (run by shared.rs as workers; joedit_pack.py is their plumbing)
-libs/            the bundled files (FFmpeg, raylib, fonts, gl-transitions, Three.js)
+packs/           the Python side of the AI packs (run by shared.rs as workers; joedit_pack.py is their plumbing).
+                 Their recipes are built into the program and written to packs/<name>/ when a pack is installed.
+libs/            add-ons, downloaded on request (`install <name>`): ffmpeg, onnxruntime, raylib, three. In the source
+                 also the fonts and gl-transitions, which are built into the program
 ```
 To change how a command works, edit its area file; to change something every area shares, edit core/shared.rs. Then `cargo build --release` in `lib/` (needs Rust from rustup.rs). The released programs are built with `cargo build --profile dist` (link-time optimized and stripped: about 30% smaller, the same speed, slower to build).
 
@@ -26,8 +46,9 @@ To change how a command works, edit its area file; to change something every are
 - **Flags:** `--width 100` or `--width=100`. A flag a command doesn't have is refused with the closest match ("Did you mean --strength?"), so a typo never passes silently. `<area> <command> --help` prints that command's usage; a command in the wrong area says where it lives.
 - **Color:** video is made in BT.709, the HD standard, and tagged as such, so colors stay the same through any number of edits and look right in players and editors. Every H.264 file is 8-bit 4:2:0 (plays everywhere) and starts playing while it downloads. HDR footage (iPhone HLG, HDR10 PQ; `video info` says `hdr: true`) is tone-mapped to normal SDR colors wherever it is read: edits, stills, frames for effects and AI, movies. Display P3 and Adobe RGB photos are converted to sRGB as they open.
 - **Units:** times are in seconds (`1.5`). Positions are in pixels from the top-left corner (movie layers use fractions of the frame, so drafts and finals match).
-- **Engines:** joEdit is one program with its own FFmpeg 8, Skia (pictures, text and drawing), Web Audio (mixing and sound design), a JavaScript engine for your canvas and sound scripts, raylib (GPU effects), ONNX Runtime (AI models), fonts and Three.js. Nothing else to install: no Node, Python or Rust needed for the core.
-- **Adding more:** `packs` lists the optional extras and `install <name>` adds one; it and `update` are the only times joEdit downloads anything. Once installed, everything runs offline. Install an extra when a task needs it:
+- **Engines:** joEdit is one program with Skia (pictures, text and drawing), Web Audio (mixing and sound design), a JavaScript engine for your canvas and sound scripts, fonts and transition shaders built in. Add-ons bring the bigger engines, each downloaded once: FFmpeg 8 (`setup` adds it), raylib (GPU effects), ONNX Runtime (AI models) and Three.js. No Node, Python or Rust needed for the core.
+- **Adding more:** `packs` lists the add-ons and optional extras and `install <name>` adds one; it, `setup` and `update` are the only times joEdit downloads anything. Once installed, everything runs offline. Install an extra when a task needs it:
+  - **Add-ons** (in `libs/`): `raylib` (fx, transitions, LUTs, parallax), `three` (Three.js for HTML pages), `onnxruntime` (comes with the first AI model), `ffmpeg` (added by `setup`). A command that needs a missing one says so in one line, e.g. `GPU effects need the raylib add-on: joedit install raylib`.
   - **AI models** (run inside joEdit): `whisper` (speech to text; `whisper-tiny/small/turbo` for other speeds), `kokoro` (voices), `cutout`, `depth`, `vision` (search pictures by meaning), `objects`, `faces`, `read` (text in pictures), `sounds` (search sounds by meaning), `speakers` (who speaks when).
   - **Assets**: `instruments` (sounds for music compose), `upscaler` (Real-ESRGAN), `interpolator` (RIFE, AI in-between frames), `browser` (a headless Chrome, only if Chrome is not installed and you render HTML pages).
   - **Packs** (Python, need `uv`): `image` (picture generate), `song` (AI songs), `clone` (voice cloning), `stems` (split music), `videogen` (video generate, 8 GB+ GPU). `packs` says for each one whether it is `installed` and `supported` (runs on this system); installing one that does not run here says so.
@@ -37,7 +58,7 @@ To change how a command works, edit its area file; to change something every are
 - **Brand:** commands with `--brand brand.json` (titles, captions, templates, canvas, compose) take their colors and fonts from that file. Any part can be left out and gets a default:
   `{"colors": {"background": "#0B0B0F", "text": "#FFFFFF", "primary": "#7C5CFF", "accent": "#FFD166"}, "fonts": {"heading": "Montserrat", "body": "Inter"}}`
   A font can also be the brand's own font file, relative to brand.json (`"heading": "fonts/Brand-Bold.ttf"`; .ttf, .otf, .woff, .woff2, .ttc).
-- **Fonts** usable by name everywhere: Inter, Montserrat, Bebas Neue, Playfair Display, JetBrains Mono.
+- **Fonts** usable by name everywhere (built into the program): Inter, Montserrat, Bebas Neue, Playfair Display, JetBrains Mono.
 
 ## Seeing and hearing your work
 You can't watch video or hear sound directly, so `look` and `listen` turn them into pictures and text you can read:
@@ -244,11 +265,11 @@ layout = [--align left|center|right] [--position top|center|bottom] [--size N] [
   ```
   `ctx` is a full Canvas 2D context (paths, gradients, `ctx.filter = "blur(8px)"`, `letterSpacing`, transforms, blend modes). `info` = `{width, height, fps, duration, frame, data, brand, audio, level, text(ctx, text, x, y, style), measure(ctx, text, style), ease(x), clamp(x), image(path)}` (in `text` and `measure` styles, brand names work as in the templates: `font: "heading"`, `color: "primary"`); `await info.image("logo.png")` loads a picture (cached; SVG too). With `--audio`, `audio` is `{bpm, beats, levels}` and `level` is this frame's loudness 0..1, for visuals that pulse with music; the sound goes into the video. A sound too short or too free to have a beat (an effect, a short voice line) gives `bpm: null` and no beats, and still has its levels. A frame that takes longer than `--timeout` seconds (default 30: an endless loop) stops the drawing with an error naming the line. Errors point at your file and line. The module runs in joEdit's own JavaScript engine (no Node needed). It can import its own files (relative, absolute or `file:` URLs, with `import.meta.url`), `node:fs`, `node:path` and `node:url`, and `@napi-rs/canvas` (joEdit's Skia canvas: `createCanvas` for offscreen canvases you can `drawImage`, `loadImage` for files, bytes and SVG, `Path2D`, `GlobalFonts.registerFromPath`); other npm packages are not there.
 - `render` and `still` turn an HTML page into video in headless Chrome (install Chrome, or `install browser`): CSS animations, SVG, WebGL, GSAP if the page includes it. The page runs on a **virtual clock**, so renders are smooth and identical every time. `window.joedit` = `{time, fps, duration, width, height, data, audio}`, and `window.joedit.render = (time) => {...}` is called every frame. The joEdit fonts are available by name, and are loaded before the first frame (also when only a `<canvas>` uses them). Script errors, `console.error` and files the page could not load come back in `warnings`; a page whose script never finishes a frame is stopped after `--timeout` seconds (default 30).
-  Real-time 3D in a page: copy Three.js next to it (`cp -r joEdit/libs/three .`), then `<script type="importmap">{"imports": {"three": "./three/three.module.js", "three/addons/": "./three/addons/"}}</script>` and `import * as THREE from "three"` in a `<script type="module">`. Create the renderer with `preserveDrawingBuffer: true` and draw in `window.joedit.render`.
+  Real-time 3D in a page: add Three.js once (`joedit install three`), copy it next to the page (`cp -r joEdit/libs/three .`), then `<script type="importmap">{"imports": {"three": "./three/three.module.js", "three/addons/": "./three/addons/"}}</script>` and `import * as THREE from "three"` in a `<script type="module">`. Create the renderer with `preserveDrawingBuffer: true` and draw in `window.joedit.render`.
 - `--transparent` with a `.mov` (ProRes 4444), `.webm` or `.png` output keeps a see-through background, ready to lay over video (titles then get a soft shadow so they read on footage). A `.jpg` cannot be see-through, so it is refused. Pictures keep the exact size asked for; videos are rounded to even sizes.
 - A `.png` output (or `still`, or `canvas --time`) is a fast way to check a design before rendering the whole thing.
 
-**fx**: GPU effects, particles and transitions (raylib)
+**fx**: GPU effects, particles and transitions (the raylib add-on: `install raylib`)
 ```
 list                                        every effect, particle and transition, with its settings
 apply <picture|video> <out> --effect bloom,grain|my.glsl [--set "bloom.radius=20,bloom.strength=1.5"] [--amount 1] [--lut look.cube] [--duration 5]
@@ -560,4 +581,4 @@ Every command prints one line of JSON and exits with code 1 on failure, so any s
 for f in clips/*.mp4; do ./joedit video trim "$f" "short/$(basename "$f")" --start 0 --end 4; done
 ./joedit look sheet short/a.mp4 sheet.png
 ```
-joEdit is also a Rust library (from the source on GitHub: `joedit = { path = "joEdit/lib" }` in your Cargo.toml). Your program finds joEdit's files (fonts, FFmpeg, packs, models) through the `JOEDIT_HOME` environment variable: set it to the folder holding `packs/` and `libs/` (e.g. `joEdit/lib`) before the first call. Every command is a function in its area (`extract-audio` → `joedit::areas::video::extract_audio`) that returns a `Result`. Lower-level building blocks live in `core/shared.rs` (`read_frames`/`write_video` for raw RGBA frames, with `.ahead(n)`/`.behind(n)` to decode and encode on their own threads while you work on a frame; `draw_on_frame`, `draw_text` and the other Skia helpers; `spawn_safely`/`output_safely` for starting programs with pipes from many threads without hangs) and `areas/fx.rs` (prepared effects and transitions, frame by frame), for frame-by-frame work of your own.
+joEdit is also a Rust library (from the source on GitHub: `joedit = { path = "joEdit/lib" }` in your Cargo.toml). Your program finds joEdit's files (the add-ons in `libs/`, packs, models) through the `JOEDIT_HOME` environment variable: set it to the folder holding `packs/` and `libs/` (e.g. `joEdit/lib`) before the first call. Every command is a function in its area (`extract-audio` → `joedit::areas::video::extract_audio`) that returns a `Result`. Lower-level building blocks live in `core/shared.rs` (`read_frames`/`write_video` for raw RGBA frames, with `.ahead(n)`/`.behind(n)` to decode and encode on their own threads while you work on a frame; `draw_on_frame`, `draw_text` and the other Skia helpers; `spawn_safely`/`output_safely` for starting programs with pipes from many threads without hangs) and `areas/fx.rs` (prepared effects and transitions, frame by frame), for frame-by-frame work of your own.

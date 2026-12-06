@@ -1,5 +1,5 @@
 //! fx: GPU effects for AI agents: looks, particles, transitions and LUTs, drawn by the graphics chip.
-//! raylib (kept in libs/raylib, loaded with libloading) runs GLSL shaders off-screen in a hidden window;
+//! raylib (the raylib add-on in libs/raylib, loaded with libloading) runs GLSL shaders off-screen in a hidden window;
 //! frames go in and out as RGBA pixels. 41 effects, particles, the agent's own .glsl, .cube LUTs,
 //! gl-transitions (libs/gl-transitions) plus joEdit's own transitions, a gallery and a live preview.
 //! The agent can also write its own effect: a .glsl file with `vec4 effect(vec2 uv)`.
