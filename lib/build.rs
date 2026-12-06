@@ -2,6 +2,8 @@
 // - joEdit's own FFmpeg 8 (ffmpeg and ffprobe) in libs/ffmpeg/, for the system being built for, so a source checkout
 //   works like a release with the ffmpeg add-on (core/pins.rs pins the build, the same one `joedit setup` installs).
 //   It is fetched once, at build time. JOEDIT_SKIP_FFMPEG=1 skips the fetch (joEdit then uses an ffmpeg on the PATH).
+// - ONNX Runtime (Microsoft's build, pinned in core/pins.rs) in libs/onnxruntime/, where the program loads it from,
+//   so AI models and their tests run in a source checkout (a release gets the onnxruntime add-on).
 // - The pack recipes (packs/, see pack_files.rs) built into the program, so a release needs no packs/ folders.
 // - The SHA-256 of every file of the raylib and three add-ons (libs/raylib, libs/three; see add_on_files.rs), which
 //   `joedit install` checks the downloaded add-on against.
@@ -18,17 +20,25 @@ include!("core/pins.rs");
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=libs/ffmpeg");
+    println!("cargo:rerun-if-changed=libs/onnxruntime");
     println!("cargo:rerun-if-changed=core/pins.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=packs");
     println!("cargo:rerun-if-changed=libs/raylib");
     println!("cargo:rerun-if-changed=libs/three");
+    println!("cargo:rerun-if-changed=libs/fonts");
     println!("cargo:rerun-if-env-changed=JOEDIT_SKIP_FFMPEG");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     crate_versions(&manifest);
     pack_files(&manifest, &out);
     add_on_files(&manifest, &out);
+    // Without it the program still builds; AI models then ask for `joedit install onnxruntime`.
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if let Err(error) = fetch_onnxruntime(&manifest.join("libs").join("onnxruntime"), &os, &arch) {
+        println!("cargo:warning={error}");
+    }
     if std::env::var("JOEDIT_SKIP_FFMPEG").is_ok_and(|v| !v.is_empty()) {
         return;
     }

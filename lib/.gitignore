@@ -10,3 +10,4 @@ libs/ffmpeg/
 libs/.*
 .joedit-setup
 packs/*/.joedit-recipe
+libs/onnxruntime/

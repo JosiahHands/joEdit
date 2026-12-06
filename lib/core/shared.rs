@@ -3642,9 +3642,12 @@ fn download_once(url: &str, part: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Add a model to .models/ (the only step that goes online).
+/// Add a model to .models/ (the only step that goes online), and the onnxruntime add-on it runs on.
 pub fn install_model(name: &str) -> Result<Answer> {
     let folder = model_folder(name)?;
+    if !(find_add_on("onnxruntime")?.current)() && !is_source_checkout() {
+        install_add_on("onnxruntime")?;
+    }
     let model = &AI_MODELS[name];
     for file in &model.files {
         let target = folder.join(file);
@@ -3691,12 +3694,38 @@ pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Sess
 static ONNX: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
 
 /// ONNX Runtime, started once per run (sessions are made with `Session::builder(&onnx_environment()?)`).
+/// It is not part of the program: its library is loaded from libs/onnxruntime (`joedit install onnxruntime`;
+/// in a source checkout build.rs puts it there).
 pub fn onnx_environment() -> Result<ort::environment::Environment> {
     if let Some(environment) = ONNX.get() {
         return Ok(environment.clone());
     }
-    let environment = ort::init().with_name("joedit").build().map_err(|e| anyhow!("Could not start ONNX Runtime: {e}"))?;
+    require_add_on("onnxruntime")?;
+    let library = onnxruntime_file();
+    // By its full path: Windows has an older onnxruntime.dll of its own in System32.
+    let environment = ort::init_from(dunce::simplified(&library))
+        .map_err(|e| anyhow!("Could not load ONNX Runtime ({e}). Install it again: joedit install onnxruntime"))?
+        .with_name("joedit")
+        .build()
+        .map_err(|e| anyhow!("Could not start ONNX Runtime: {e}"))?;
     Ok(ONNX.get_or_init(|| environment).clone())
+}
+
+/// Install ONNX Runtime, the engine every ONNX AI model runs on, into a folder (libs/onnxruntime).
+pub fn install_onnxruntime(folder: &Path) -> Result<()> {
+    eprintln!("Adding the onnxruntime add-on (ONNX Runtime {ONNXRUNTIME_VERSION})");
+    fetch_onnxruntime(folder, std::env::consts::OS, std::env::consts::ARCH).map_err(|e| anyhow!(e))
+}
+
+/// ONNX Runtime's library in the onnxruntime add-on (libonnxruntime.dylib, onnxruntime.dll ...).
+pub fn onnxruntime_file() -> PathBuf {
+    LIBS.join("onnxruntime").join(format!("{}onnxruntime{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX))
+}
+
+fn onnxruntime_current() -> bool {
+    let Some((entry, ..)) = onnxruntime_build(std::env::consts::OS, std::env::consts::ARCH) else { return false };
+    let stamp = fs::read_to_string(LIBS.join("onnxruntime").join("VERSION")).unwrap_or_default();
+    stamp.lines().next() == Some(onnxruntime_stamp(entry).as_str()) && onnxruntime_file().exists()
 }
 
 // ---------- Assets ----------
@@ -3958,6 +3987,7 @@ pub fn install(name: &str, extra: &str) -> Result<Answer> {
 // build.rs) and they are never downloaded or changed there.
 
 include!(concat!(env!("OUT_DIR"), "/add_on_files.rs"));
+// The pinned FFmpeg and ONNX Runtime builds (core/pins.rs, shared with build.rs).
 include!("pins.rs");
 
 /// An add-on: a part of joEdit downloaded on request into libs/<name>/.
@@ -3978,8 +4008,7 @@ pub struct AddOn {
     pub install: fn(&Path) -> Result<()>,
 }
 
-/// Every add-on. (The onnxruntime add-on, for the AI models, is added here with ort's dynamic loading:
-/// `wanted` = any model in .models/, so setup installs it then.)
+/// Every add-on.
 pub static ADD_ONS: &[AddOn] = &[
     AddOn {
         name: "ffmpeg",
@@ -3990,6 +4019,17 @@ pub static ADD_ONS: &[AddOn] = &[
         current: ffmpeg_current,
         wanted: || true,
         install: install_ffmpeg,
+    },
+    AddOn {
+        name: "onnxruntime",
+        does: "ONNX Runtime 1.31 (Microsoft): runs the AI models (speech to text, voices, cutout, depth, search by meaning ...); added with any model",
+        needed_by: "AI models",
+        license: "MIT",
+        found: || onnxruntime_file().exists(),
+        current: onnxruntime_current,
+        // setup installs it whenever .models/ holds a model (an update from joEdit 3.0, where it was built in).
+        wanted: || AI_MODELS.keys().any(|name| is_model_installed(name)),
+        install: install_onnxruntime,
     },
     AddOn {
         name: "raylib",

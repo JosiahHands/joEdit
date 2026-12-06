@@ -118,7 +118,7 @@ const LIBRARIES: &[(&str, &str)] = &[
     ("skia-safe", "Skia drawing: text, titles, captions, motion graphics, pictures"),
     ("image", "picture files: reading, writing, resizing"),
     ("web-audio-api", "sound mixing, effects and synthesis (Web Audio)"),
-    ("ort", "runs AI models (ONNX Runtime): speech to text, voices, cutout, depth, search by meaning"),
+    ("ort", "runs AI models on the onnxruntime add-on (libs/onnxruntime): speech to text, voices, cutout, depth, search by meaning"),
     ("tokenizers", "turns text into tokens for the AI models"),
     ("rustysynth", "plays MIDI scores with the instruments SoundFont (music compose)"),
     ("libloading", "loads the raylib add-on (libs/raylib) for GPU effects, transitions and shaders"),
