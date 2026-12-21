@@ -468,7 +468,7 @@ const BLENDS: &[(&str, BlendMode)] = &[
 const DEFAULT_DURATION: f64 = 3.0;
 const CACHE_VERSION: u32 = 8; // bump to throw away old cached scenes after changing how scenes render
 
-// A blend mode by name (TypeScript's BLENDS[name]).
+// A blend mode by name.
 fn blend(name: &str) -> Option<BlendMode> {
     BLENDS.iter().find(|(n, _)| *n == name).map(|(_, mode)| *mode)
 }
@@ -486,14 +486,14 @@ fn path_from(base: &str, path: &str) -> String {
     if Path::new(path).is_absolute() { path.to_string() } else { path_string(Path::new(base).join(path)) }
 }
 
-// A number as JavaScript's String(n) writes it (for filter graphs and file names): 3 → "3", 0.5 → "0.5".
+// A number for filter graphs and file names: 3 → "3", 0.5 → "0.5".
 fn num(n: f64) -> String {
     json_text(&n)
 }
 
-// The first 16 hex digits of the SHA-256 of some text: a short fingerprint for cache file names.
-fn fingerprint(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))[..16].to_string()
+// The first 16 hex digits of the SHA-256 of some text or bytes: a short fingerprint for cache file names.
+fn fingerprint(data: impl AsRef<[u8]>) -> String {
+    hex::encode(Sha256::digest(data))[..16].to_string()
 }
 
 // "path:size:modified" of a file, so a changed file changes the fingerprint.
@@ -501,6 +501,19 @@ fn file_stamp(base: &str, path: &str) -> Result<String> {
     let stats = fs::metadata(path_from(base, path)).with_context(|| format!("File not found: {path}"))?;
     let modified = stats.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
     Ok(format!("{path}:{}:{modified}", stats.len()))
+}
+
+// What a clip holds (video::info), read once: a movie asks about the same files many times, and each ffprobe run
+// takes a moment. Keyed by the file's stamp, so a changed file is read again.
+fn clip_info(path: &str) -> Result<video::VideoInfo> {
+    static SEEN: LazyLock<Mutex<HashMap<String, video::VideoInfo>>> = LazyLock::new(Default::default);
+    let key = file_stamp("", path)?;
+    if let Some(info) = SEEN.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        return Ok(info.clone());
+    }
+    let info = video::info(path)?;
+    SEEN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, info.clone());
+    Ok(info)
 }
 
 // Move a finished file into place. A rename, or a copy when the temporary folder is on another drive.
@@ -565,20 +578,17 @@ fn fx_files(spec: &Fx) -> Vec<String> {
     files
 }
 
-// Settings as fx's --set text: "bloom.amount=0.5,grade.tint=#ff8800". An object works too.
-fn fx_set(set: &Option<FxSet>) -> String {
+// The fx settings as fx takes them: from the text "bloom.amount=0.5,grade.tint=#ff8800", or the same as an object.
+fn fx_set(set: &Option<FxSet>) -> Result<IndexMap<String, String>> {
+    let text = |value: &SetValue| match value {
+        SetValue::Number(n) => num(*n),
+        SetValue::Text(text) => text.clone(),
+        SetValue::Numbers(list) => list.iter().map(|n| num(*n)).collect::<Vec<_>>().join(" "),
+    };
     match set {
-        None => String::new(),
-        Some(FxSet::Text(text)) => text.clone(),
-        Some(FxSet::Values(values)) => values
-            .iter()
-            .map(|(key, value)| match value {
-                SetValue::Number(n) => format!("{key}={}", num(*n)),
-                SetValue::Text(text) => format!("{key}={text}"),
-                SetValue::Numbers(list) => format!("{key}={}", list.iter().map(|n| num(*n)).collect::<Vec<_>>().join(" ")),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
+        None => Ok(IndexMap::new()),
+        Some(FxSet::Text(set)) => fx::parse_set(set),
+        Some(FxSet::Values(values)) => Ok(values.iter().map(|(key, value)| (key.clone(), text(value))).collect()),
     }
 }
 
@@ -599,7 +609,7 @@ const PIXEL_SETTINGS: &[(&str, &str, f64)] = &[
 // The fx settings, scaled for a draft. Grain is also fainter there: a full-size film's grain, seen at a third of
 // the size, averages out.
 fn fx_settings(effects: &Fx, ctx: &Ctx) -> Result<IndexMap<String, String>> {
-    let mut set = fx::parse_set(&fx_set(&effects.set))?;
+    let mut set = fx_set(&effects.set)?;
     if ctx.unit >= 1.0 {
         return Ok(set);
     }
@@ -664,7 +674,7 @@ fn scene_length(scene: &Scene, base: &str) -> Result<f64> {
     if let Some(clip) = &scene.video {
         let end = match scene.to {
             Some(to) => to,
-            None => video::info(&path_from(base, clip))?.duration,
+            None => clip_info(&path_from(base, clip))?.duration,
         };
         return Ok((end - scene.from.unwrap_or(0.0)) / scene.speed.unwrap_or(1.0));
     }
@@ -708,36 +718,21 @@ fn shown(value: Option<&Value>) -> String {
     }
 }
 
-// A raw scene's transition as (type, duration): a type name (0.5 s), or { type (default fade), duration (default 0.5) }.
-fn raw_transition(scene: &Value) -> Option<(String, f64)> {
-    let transition = scene.get("transition");
-    if !truthy(transition) {
-        return None;
+// A raw scene's timing (video, duration, from, to, speed, transition) as a Scene, for scene_length and
+// transition_of. A field with a mistake is left out (it is reported on its own).
+fn timing_of(scene: &Value) -> Scene {
+    fn field<T: serde::de::DeserializeOwned>(scene: &Value, key: &str) -> Option<T> {
+        serde_json::from_value(scene.get(key)?.clone()).ok()
     }
-    let transition = transition?;
-    Some(match transition.as_str() {
-        Some(name) => (name.to_string(), 0.5),
-        None => (
-            transition.get("type").and_then(Value::as_str).unwrap_or("fade").to_string(),
-            transition.get("duration").and_then(Value::as_f64).unwrap_or(0.5),
-        ),
-    })
-}
-
-// How long a raw scene lasts (scene_length for a scene that may have mistakes; None when its clip cannot be read).
-fn raw_scene_length(scene: &Value, base: &str) -> Option<f64> {
-    let number = |key: &str| scene.get(key).and_then(Value::as_f64);
-    if let Some(duration) = number("duration").filter(|d| *d != 0.0) {
-        return Some(duration);
+    Scene {
+        video: field(scene, "video"),
+        duration: field(scene, "duration"),
+        from: field(scene, "from"),
+        to: field(scene, "to"),
+        speed: field(scene, "speed"),
+        transition: field(scene, "transition"),
+        ..Scene::default()
     }
-    if truthy(scene.get("video")) {
-        let end = match number("to") {
-            Some(to) => to,
-            None => video::info(&path_from(base, scene["video"].as_str()?)).ok()?.duration,
-        };
-        return Some((end - number("from").unwrap_or(0.0)) / number("speed").unwrap_or(1.0));
-    }
-    Some(DEFAULT_DURATION)
 }
 
 // Collects the problems found in a movie.
@@ -901,9 +896,9 @@ impl Checker<'_> {
         self.keys(place, layer.get("keys"), &allowed);
     }
 
-    // The items of an optional list (TypeScript's `(x ?? []).forEach`).
-    fn items(value: Option<&Value>) -> Vec<Value> {
-        value.and_then(Value::as_array).cloned().unwrap_or_default()
+    // The items of an optional list.
+    fn items(value: Option<&Value>) -> &[Value] {
+        value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
     }
 
     fn scene(&mut self, scenes: &[Value], n: usize) {
@@ -917,7 +912,7 @@ impl Checker<'_> {
         self.unknown_keys(&place, scene, SCENE_KEYS);
         let number = |key: &str| scene.get(key).and_then(Value::as_f64);
         if truthy(scene.get("video")) && self.file(&place, scene.get("video")) {
-            match video::info(&path_from(self.base, scene["video"].as_str().unwrap_or(""))) {
+            match clip_info(&path_from(self.base, scene["video"].as_str().unwrap_or(""))) {
                 Err(error) => self.error(format!("{place}: {error}")),
                 Ok(details) => {
                     let length = details.duration;
@@ -986,7 +981,7 @@ impl Checker<'_> {
         if truthy(scene.get("look")) && scene["look"].as_str().and_then(video::look).is_none() {
             self.error(format!("{place}: unknown look \"{}\". Looks: {}.", shown(scene.get("look")), video::look_names().join(", ")));
         }
-        if let Some((kind, duration)) = raw_transition(scene) {
+        if let Some(Cut { kind, duration, .. }) = transition_of(&timing_of(scene)) {
             if n == 0 {
                 self.error(format!("{place}: the first scene has nothing to transition from. Remove its transition."));
             }
@@ -998,7 +993,8 @@ impl Checker<'_> {
             }
             if n > 0 {
                 // A clip that is missing or unreadable is already reported above.
-                if let (Some(this), Some(before)) = (raw_scene_length(scene, self.base), raw_scene_length(&scenes[n - 1], self.base)) {
+                let length = |scene: &Value| scene_length(&timing_of(scene), self.base).ok();
+                if let (Some(this), Some(before)) = (length(scene), length(&scenes[n - 1])) {
                     let shortest = this.min(before);
                     if duration >= shortest {
                         self.error(format!(
@@ -1036,8 +1032,9 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
     let mut check = Checker { base, errors: Vec::new() };
     let get = |key: &str| movie.get(key);
     check.unknown_keys("movie", movie, MOVIE_KEYS);
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     if let Some(size) = get("size")
-        && !size.as_str().is_some_and(|s| regex::Regex::new(r"^\d+x\d+$").expect("size pattern").is_match(s))
+        && !size.as_str().and_then(|s| s.split_once('x')).is_some_and(|(w, h)| digits(w) && digits(h))
     {
         check.error(format!("size: \"{}\" should look like \"1920x1080\" (wide), \"1080x1920\" (phone) or \"1080x1080\" (square).", shown(Some(size))));
     } else if let Some(size) = get("size").and_then(Value::as_str) {
@@ -1210,16 +1207,19 @@ struct Ctx {
     effects: Option<Effects>,    // the film's effects but letterbox (footage scenes take them; grain sized for this render)
 }
 
-// Footage (video and picture scenes) takes the film's look; titles, canvas, html and color scenes keep their exact
-// (brand) colors, and so does text drawn over footage.
+// Footage (video and picture scenes) takes the film's look and effects (vignette, grain, glow, chromatic, sharpen),
+// under the text; titles, canvas, html and color scenes keep their exact (brand) colors. A letterbox frames the
+// whole film (finish_picture).
 fn film_look<'a>(scene: &Scene, ctx: &'a Ctx) -> Option<&'a (String, f64)> {
-    ctx.look.as_ref().filter(|_| scene.video.is_some() || scene.image.is_some())
+    ctx.look.as_ref().filter(|_| is_footage(scene))
 }
 
-// The same for the film's effects (vignette, grain, glow, chromatic, sharpen): footage only, under the text, so a
-// brand-colored title, chart or page keeps its exact colors. A letterbox frames the whole film (film_frame).
 fn film_effects<'a>(scene: &Scene, ctx: &'a Ctx) -> Option<&'a Effects> {
-    ctx.effects.as_ref().filter(|_| scene.video.is_some() || scene.image.is_some())
+    ctx.effects.as_ref().filter(|_| is_footage(scene))
+}
+
+fn is_footage(scene: &Scene) -> bool {
+    scene.video.is_some() || scene.image.is_some()
 }
 
 // The film's effects split in two: the ones footage takes (all but letterbox), and the letterbox that frames the
@@ -1243,7 +1243,10 @@ impl Ctx {
 }
 
 const AUDIO_FORMAT: &str = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo";
-const SILENCE: [&str; 4] = ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"];
+// ffmpeg's arguments for an input of endless stereo silence.
+fn silence() -> Vec<String> {
+    strings!["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+}
 
 // Encoder settings. Drafts are fast and rough. Scenes and other working files (.mkv) are near-lossless and fast to
 // write and read (their sound is kept apart, uncompressed). The finished picture is the one encode at final quality:
@@ -1287,8 +1290,8 @@ fn ffmpeg_color(color: &str) -> Result<String> {
 // A filter graph with its inner labels made unique (so the same graph can be used for several scenes in one
 // ffmpeg run). The labels `from` and `to` stay as they are.
 fn unique_labels(graph: &str, from: &str, to: &str, tag: &str) -> String {
-    let label = regex::Regex::new(r"\[([A-Za-z0-9_]+)\]").expect("label pattern");
-    label
+    static LABEL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9_]+)\]").expect("label pattern"));
+    LABEL
         .replace_all(graph, |found: &regex::Captures| {
             let name = &found[1];
             if name == from || name == to || name.contains(':') { found[0].to_string() } else { format!("[{name}_{tag}]") }
@@ -1302,8 +1305,9 @@ fn unique_labels(graph: &str, from: &str, to: &str, tag: &str) -> String {
 fn used_files(file: &Path, found: &mut Vec<String>) {
     let Ok(text) = fs::read_to_string(file) else { return };
     let folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
-    let names = regex::Regex::new(r#""([^"\r\n]{1,260})"|'([^'\r\n]{1,260})'|`([^`\r\n]{1,260})`|url\(\s*([^)"'\s]{1,260})\s*\)"#).expect("name pattern");
-    for found_name in names.captures_iter(&text) {
+    static NAMES: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""([^"\r\n]{1,260})"|'([^'\r\n]{1,260})'|`([^`\r\n]{1,260})`|url\(\s*([^)"'\s]{1,260})\s*\)"#).expect("name pattern"));
+    for found_name in NAMES.captures_iter(&text) {
         let Some(name) = (1..=4).find_map(|n| found_name.get(n)).map(|m| m.as_str()) else { continue };
         let name = name.split(['?', '#']).next().unwrap_or("");
         if name.is_empty() || name.contains("://") || name.starts_with("data:") || name.starts_with("node:") {
@@ -1355,7 +1359,7 @@ fn scene_key(scene: &Scene, start: f64, duration: f64, ctx: &Ctx) -> Result<Stri
         "scene": look, "duration": duration, "files": files, "music": music, "width": ctx.width, "height": ctx.height, "fps": ctx.fps,
         "draft": ctx.draft, "brand": ctx.brand, "filmLook": film_look(scene, ctx), "filmEffects": film_effects(scene, ctx), "CACHE_VERSION": CACHE_VERSION,
     });
-    Ok(fingerprint(&json_text(&recipe)))
+    Ok(fingerprint(json_text(&recipe)))
 }
 
 // Scenes whose picture is made on the GPU (parallax) render on the thread that owns it (OpenGL lives on one thread).
@@ -1412,20 +1416,19 @@ fn animate_source(args: &[String]) -> Option<(String, String)> {
 fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -> Result<SceneSource> {
     let (width, height, fps) = (ctx.width, ctx.height, ctx.fps);
     let fit = fit_filter(ctx, "cover");
-    let silence = strings![SILENCE[0], SILENCE[1], SILENCE[2], SILENCE[3]];
     let made_source = |made: String| SceneSource {
-        source: Source { inputs: [strings!["-i", made.clone()], silence.clone()].concat(), graphs: vec![format!("[0:v]{fit}[v]")], cwd: None },
+        source: Source { inputs: [strings!["-i", made.clone()], silence()].concat(), graphs: vec![format!("[0:v]{fit}[v]")], cwd: None },
         sound: format!("[1:a]{AUDIO_FORMAT}[a]"),
         made: Some(made),
     };
     if let Some(clip) = &scene.video {
         let clip = path_from(&ctx.base, clip);
-        let has_audio = video::info(&clip)?.has_audio && scene.volume != Some(0.0);
+        let has_audio = clip_info(&clip)?.has_audio && scene.volume != Some(0.0);
         let from = scene.from.unwrap_or(0.0);
         let speed = scene.speed.unwrap_or(1.0);
         let mut inputs = strings!["-ss", num(from), "-t", num(round_to(duration * speed, 4)), "-i", clip];
         if !has_audio {
-            inputs.extend(silence.clone());
+            inputs.extend(silence());
         }
         // Follow the subject: crop to the movie's shape along its (cached) path, before the speed change.
         let mut follow = String::new();
@@ -1476,7 +1479,7 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
         // The camera move runs inside the scene's own graph: no working copy to encode and read back.
         if let Some((input, filter)) = animate_source(&args) {
             return Ok(SceneSource {
-                source: Source { inputs: [strings!["-i", input], silence.clone()].concat(), graphs: vec![format!("[0:v]{filter},{fit}[v]")], cwd: None },
+                source: Source { inputs: [strings!["-i", input], silence()].concat(), graphs: vec![format!("[0:v]{filter},{fit}[v]")], cwd: None },
                 sound: format!("[1:a]{AUDIO_FORMAT}[a]"),
                 made: None,
             });
@@ -1520,7 +1523,7 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
         return Ok(made_source(made));
     }
     let color = ffmpeg_color(scene.color.as_deref().unwrap_or("black"))?;
-    let inputs = [strings!["-f", "lavfi", "-i", format!("color=c={color}:s={width}x{height}:r={}:d={}", num(fps), num(duration))], silence.clone()].concat();
+    let inputs = [strings!["-f", "lavfi", "-i", format!("color=c={color}:s={width}x{height}:r={}:d={}", num(fps), num(duration))], silence()].concat();
     // ffmpeg's color source draws BT.601 YUV. Left to the automatic conversion to BT.709, a brand color came out
     // up to 5/255 darker on Linux and Windows (x86) and 2/255 on macOS; this explicit one is exact on all of them.
     let exact = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int";
@@ -1608,8 +1611,8 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
         match made.filter(|made| plain && ready_as_made(made, ctx)) {
             // A generator's picture is already final: add the silence, copying the picture as it is.
             Some(made) => {
-                let mut args = strings!["-i", made, SILENCE[0], SILENCE[1], SILENCE[2], SILENCE[3], "-map", "0:v", "-map", "1:a", "-c:v", "copy"];
-                args.extend(strings!["-c:a", "pcm_s16le", "-t", num(duration), partial]);
+                let mut args = [strings!["-i", made], silence()].concat();
+                args.extend(strings!["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", "-t", num(duration), partial]);
                 ffmpeg(&args)?;
             }
             None => {
@@ -1906,7 +1909,7 @@ fn prepare_layer(layer: &Layer, scene_length: f64, ctx: &Ctx) -> Result<Drawer> 
         (Content::Picture(picture), natural)
     } else if let Some(clip) = &layer.video {
         let file = path_from(&ctx.base, clip);
-        let details = video::info(&file)?;
+        let details = clip_info(&file)?;
         let frame_width = (js_round(layer.width.unwrap_or(0.3) * w / 2.0) * 2.0).max(2.0);
         let frame_height = (js_round(frame_width * f64::from(details.height) / f64::from(details.width) / 2.0) * 2.0).max(2.0);
         let options = FrameOptions {
@@ -2099,14 +2102,14 @@ fn scene_starts(movie: &Movie, lengths: &[f64]) -> Vec<f64> {
 
 // A GPU transition's overlap clip: the end of one scene blending into the start of the next, cached like scenes. Both scenes are read on threads of their own while the GPU blends.
 fn overlap_clip(n: usize, files: &[String], lengths: &[f64], cut: &Cut, ctx: &Ctx) -> Result<String> {
-    let duration = js_round(cut.duration * ctx.fps).max(1.0) / ctx.fps;
+    let duration = cut.duration; // whole frames (transitions_on_frames)
     let head = lengths[n - 1] - duration;
     let name = |file: &String| Path::new(file).file_name().map(path_string).unwrap_or_default();
     let recipe = json!({
         "from": name(&files[n - 1]), "to": name(&files[n]), "head": head, "duration": duration, "cut": cut,
         "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "draft": ctx.draft, "CACHE_VERSION": CACHE_VERSION,
     });
-    let output = ctx.cache_file(&format!("overlap-{}.mkv", fingerprint(&json_text(&recipe))));
+    let output = ctx.cache_file(&format!("overlap-{}.mkv", fingerprint(json_text(&recipe))));
     if Path::new(&output).exists() {
         return Ok(output);
     }
@@ -2119,7 +2122,7 @@ fn overlap_clip(n: usize, files: &[String], lengths: &[f64], cut: &Cut, ctx: &Ct
     let shader = fx::prepare_transition(&cut.kind, &fx::parse_set(cut.set.as_deref().unwrap_or(""))?)?;
     let partial = ctx.temp_file(&format!("overlap-{n}.mkv"));
     let writer = writer_args(&partial, ctx, None, duration, false);
-    let count = js_round(duration * ctx.fps).max(1.0) as usize;
+    let count = frame_count(duration, ctx.fps);
     let size = (ctx.width, ctx.height);
     // The second scene's frames come in on their own thread; the first scene's frames drive the pipe.
     let (later_in, later) = mpsc::sync_channel::<Result<Vec<u8>>>(3);
@@ -2152,14 +2155,13 @@ fn overlap_clip(n: usize, files: &[String], lengths: &[f64], cut: &Cut, ctx: &Ct
 // one scene blending into the start of the next), put between the trimmed scenes.
 fn join_graph(movie: &Movie, files: &[String], lengths: &[f64], ctx: &Ctx) -> Result<Joined> {
     let transitions: Vec<Option<Cut>> = movie.scenes.iter().map(transition_of).collect();
-    // The GPU overlap clips, added as extra inputs after the scenes. Their length is whole frames.
+    // The GPU overlap clips, added as extra inputs after the scenes.
     let mut inputs = files.to_vec();
     let mut overlaps: HashMap<usize, (usize, f64)> = HashMap::new(); // scene → (input, duration)
     for (n, transition) in transitions.iter().enumerate().skip(1) {
         let Some(t) = transition.as_ref().filter(|t| is_gpu_transition(&t.kind)) else { continue };
-        let duration = js_round(t.duration * ctx.fps).max(1.0) / ctx.fps;
         let clip = overlap_clip(n, files, lengths, t, ctx)?;
-        overlaps.insert(n, (inputs.len(), duration));
+        overlaps.insert(n, (inputs.len(), t.duration));
         inputs.push(clip);
     }
     // Give every clip the same time base and pixel shape, which xfade and concat need to work together. (In one
@@ -2251,17 +2253,24 @@ fn picture_key(movie: &Movie, segments: &[String], lengths: &[f64], ctx: &Ctx) -
         "layers": movie.layers, "layerFiles": layer_files,
         "captions": captions, "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "draft": ctx.draft, "brand": ctx.brand, "CACHE_VERSION": CACHE_VERSION,
     });
-    Ok(fingerprint(&json_text(&recipe)))
+    Ok(fingerprint(json_text(&recipe)))
 }
 
-// A movie's sound track as a mixer clip. A track that starts before the film (negative `at`) starts that far into
-// its file instead.
+// When a track (played once) ends in the film.
+fn track_end(track: &Track, base: &str) -> Result<f64> {
+    let to = match track.to {
+        Some(to) => to,
+        None => clip_info(&path_from(base, &track.file))?.duration,
+    };
+    Ok(track.at.unwrap_or(0.0) + to - track.from.unwrap_or(0.0))
+}
+
+// A movie's sound track as a mixer clip.
 fn track_clip(track: &Track, file: String, role: &str) -> Clip {
-    let early = track.at.filter(|at| *at < 0.0).map_or(0.0, |at| -at);
     Clip {
         file,
-        at: track.at.map(|at| at.max(0.0)),
-        from: if early > 0.0 { Some(track.from.unwrap_or(0.0) + early) } else { track.from },
+        at: track.at,
+        from: track.from,
         to: track.to,
         volume: track.volume,
         fade_in: track.fade_in,
@@ -2271,11 +2280,6 @@ fn track_clip(track: &Track, file: String, role: &str) -> Clip {
         reverb: track.reverb.clone(),
         role: Some(role.into()),
     }
-}
-
-// The first 16 hex digits of a file's SHA-256 (what it holds, not its name or time).
-fn content_key(file: &str) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(fs::read(file)?))[..16].to_string())
 }
 
 // Caption words as they should be shown: in time order, inside the film, and none held on screen for more than
@@ -2308,8 +2312,8 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
     }
     let tracks = speech_tracks(movie);
     let stamps = tracks.iter().map(|t| Ok(json!({ "track": t, "file": file_stamp(&ctx.base, &t.file)? }))).collect::<Result<Vec<Value>>>()?;
-    let recipe = json!({ "sound": content_key(scene_sound)?, "tracks": stamps, "length": length, "model": options.model, "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
-    let transcript = ctx.cache_file(&format!("words-{}.json", fingerprint(&json_text(&recipe))));
+    let recipe = json!({ "sound": fingerprint(fs::read(scene_sound)?), "tracks": stamps, "length": length, "model": options.model, "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
+    let transcript = ctx.cache_file(&format!("words-{}.json", fingerprint(json_text(&recipe))));
     if !Path::new(&transcript).exists() {
         let speech = ctx.temp_file("speech.wav");
         let mut clips = vec![Clip { file: scene_sound.to_string(), role: Some("voice".into()), ..Clip::default() }];
@@ -2327,13 +2331,14 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
     words_of(&transcript)
 }
 
-// Keep the `keep` most recently used cache files whose names match `pattern` (with their companion files), delete
-// older ones: finished pictures and caption overlays are big.
-fn prune_cache(cache: &str, pattern: &str, keep: usize, companions: &[&str]) -> Result<()> {
-    let pattern = regex::Regex::new(pattern)?;
+// Keep the `keep` most recently used cache files named <prefix>-<key>.<extension> (with their companion files),
+// delete older ones: finished pictures and caption overlays are big.
+fn prune_cache(cache: &str, prefix: &str, extension: &str, keep: usize, companions: &[&str]) -> Result<()> {
+    let (start, end) = (format!("{prefix}-"), format!(".{extension}"));
+    let ours = |name: &str| name.starts_with(&start) && name.ends_with(&end);
     let mut found: Vec<(SystemTime, String)> = fs::read_dir(cache)?
         .flatten()
-        .filter(|entry| pattern.is_match(&entry.file_name().to_string_lossy()))
+        .filter(|entry| ours(&entry.file_name().to_string_lossy()))
         .map(|entry| (entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), path_string(entry.path())))
         .collect();
     found.sort_by_key(|file| std::cmp::Reverse(file.0));
@@ -2430,7 +2435,7 @@ fn caption_overlay(movie: &Movie, words: &[CaptionWord], position: &str, length:
         "words": words, "style": options.style, "position": options.position, "speakers": options.speakers, "layout": layout,
         "length": length, "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "brand": ctx.brand, "CACHE_VERSION": CACHE_VERSION,
     });
-    let file = ctx.cache_file(&format!("captions-{}.mov", fingerprint(&json_text(&recipe))));
+    let file = ctx.cache_file(&format!("captions-{}.mov", fingerprint(json_text(&recipe))));
     if Path::new(&file).exists() {
         touch(&file)?;
         return Ok(file);
@@ -2448,7 +2453,7 @@ fn caption_overlay(movie: &Movie, words: &[CaptionWord], position: &str, length:
     let partial = ctx.temp_file("captions.mov");
     graphics::captions_overlay_with(words, &partial, &overlay, &layout)?;
     move_file(&partial, &file)?;
-    prune_cache(&ctx.cache, r"^captions-\w+\.mov$", 4, &[])?;
+    prune_cache(&ctx.cache, "captions", "mov", 4, &[])?;
     Ok(file)
 }
 
@@ -2626,8 +2631,7 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
     }
     if let Some(score_name) = &spec.score {
         let score_file = path_from(&ctx.base, score_name);
-        let key = hex::encode(Sha256::digest(fs::read(&score_file)?))[..16].to_string();
-        let file = ctx.cache_file(&format!("score-{key}.wav"));
+        let file = ctx.cache_file(&format!("score-{}.wav", fingerprint(fs::read(&score_file)?)));
         let score: music::Score = read_json_as(&score_file)?;
         let beat_count = if Path::new(&file).exists() {
             music::score_to_midi(&score, &music::MidiOptions::default())?.beats
@@ -2639,7 +2643,7 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
         return Ok(Backing { file, beats: Some(beats) });
     }
     let Some(song) = &spec.song else { bail!("music: give exactly one of \"score\", \"song\" or \"file\".") };
-    let file = ctx.cache_file(&format!("song-{}.wav", fingerprint(&json_text(song))));
+    let file = ctx.cache_file(&format!("song-{}.wav", fingerprint(json_text(song))));
     if !Path::new(&file).exists() {
         let options = music::SongOptions { lyrics: song.lyrics.clone(), duration: song.duration, seed: song.seed, bpm: song.bpm, ..Default::default() };
         music::song(&file, &song.prompt, &options)?;
@@ -2655,7 +2659,7 @@ struct Spoken {
 
 // Speak the voice-over (cached like scenes).
 fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
-    let key = fingerprint(&json_text(&json!({ "text": spec.text, "voice": spec.voice, "speed": spec.speed })));
+    let key = fingerprint(json_text(&json!({ "text": spec.text, "voice": spec.voice, "speed": spec.speed })));
     let file = ctx.cache_file(&format!("voice-{key}.wav"));
     let words_file = ctx.cache_file(&format!("voice-{key}.json"));
     if !Path::new(&file).exists() || !Path::new(&words_file).exists() {
@@ -2728,10 +2732,10 @@ fn render_scenes(movie: &Movie, lengths: &[f64], ctx: &Ctx) -> Result<Vec<(Strin
         }
         Ok(())
     })?;
-    let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-    // The first error, if any scene failed.
-    if let Some(error) = results.iter().position(|r| matches!(r, Some(Err(_)))) {
-        return Err(results.into_iter().nth(error).flatten().and_then(Result::err).unwrap_or_else(|| anyhow!("A scene failed.")));
+    let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // The first error, if any scene failed (later scenes may not have been rendered).
+    if let Some(Some(Err(error))) = results.iter_mut().find(|r| matches!(r, Some(Err(_)))).map(Option::take) {
+        return Err(error);
     }
     results.into_iter().map(|r| r.unwrap_or_else(|| Err(anyhow!("A scene was not rendered.")))).collect()
 }
@@ -2876,7 +2880,7 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         mixing?;
         let moments = moments?;
         // Finished pictures are big: keep the 3 used most recently (e.g. a draft and a final), delete older ones.
-        prune_cache(&cache, r"^picture-\w+\.mp4$", 3, &["json", "wav"])?;
+        prune_cache(&cache, "picture", "mp4", 3, &["json", "wav"])?;
 
         // Sound that would be cut off by the end of the film. Not for looped or faded-out tracks (music): those are
         // meant to be cut, and their fade-out happens at the end of the film.
@@ -2884,11 +2888,7 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             if track.repeat == Some(true) || track.fade_out.is_some_and(|f| f != 0.0) {
                 continue;
             }
-            let to = match track.to {
-                Some(to) => to,
-                None => sound::info(&path_from(&base, &track.file))?.duration,
-            };
-            let end = track.at.unwrap_or(0.0) + to - track.from.unwrap_or(0.0);
+            let end = track_end(track, &base)?;
             if end > length + 0.1 {
                 let voice = spoken.as_ref().is_some_and(|s| s.file == track.file);
                 let name = if voice { "the voice-over".to_string() } else { track.file.clone() };
@@ -3043,7 +3043,7 @@ fn quiet_by_design(movie: &Movie, lengths: &[f64], tracks: &[Track], length: f64
     let mut quiet: Vec<[f64; 2]> = Vec::new();
     for ((scene, start), scene_length) in movie.scenes.iter().zip(scene_starts(movie, lengths)).zip(lengths) {
         let sounds = match &scene.video {
-            Some(clip) => scene.volume != Some(0.0) && video::info(&path_from(base, clip))?.has_audio,
+            Some(clip) => scene.volume != Some(0.0) && clip_info(&path_from(base, clip))?.has_audio,
             None => false,
         };
         if sounds {
@@ -3058,19 +3058,10 @@ fn quiet_by_design(movie: &Movie, lengths: &[f64], tracks: &[Track], length: f64
     let mut playing: Vec<[f64; 2]> = Vec::new();
     for track in tracks {
         let at = track.at.unwrap_or(0.0);
-        let end = if track.repeat == Some(true) {
-            length
-        } else {
-            let to = match track.to {
-                Some(to) => to,
-                None => sound::info(&path_from(base, &track.file))?.duration,
-            };
-            at + to - track.from.unwrap_or(0.0)
-        };
-        playing.push([at, end]);
+        playing.push([at, if track.repeat == Some(true) { length } else { track_end(track, base)? }]);
     }
     for effect in movie.sfx.iter().flatten() {
-        playing.push([effect.at, effect.at + sound::info(&sfx_file(effect, ctx)?)?.duration]);
+        playing.push([effect.at, effect.at + clip_info(&sfx_file(effect, ctx)?)?.duration]);
     }
     // Take away the playing parts.
     for [from, to] in playing {
@@ -3088,16 +3079,9 @@ fn quiet_by_design(movie: &Movie, lengths: &[f64], tracks: &[Track], length: f64
     Ok(quiet)
 }
 
-/// A starting movie.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Template {
-    pub description: String,
-    pub movie: Movie,
-}
-
-// Starting points: (name, description, movie file). Each one renders after its placeholder files are replaced
-// (validate lists them). The movie is kept as JSON too, so `template` writes it with its keys in this order.
-fn template_list() -> [(&'static str, &'static str, Value); 6] {
+/// Starting points: (name, description, movie file). Each one renders after its placeholder files are replaced
+/// (validate lists them).
+pub fn templates() -> [(&'static str, &'static str, Value); 6] {
     [
         (
             "short",
@@ -3207,23 +3191,6 @@ fn template_list() -> [(&'static str, &'static str, Value); 6] {
     ]
 }
 
-/// The templates by name: short, ad, explainer, slideshow, lyric, podcast.
-pub fn templates() -> &'static IndexMap<&'static str, Template> {
-    static TEMPLATES: LazyLock<IndexMap<&'static str, Template>> = LazyLock::new(|| {
-        template_list()
-            .into_iter()
-            .map(|(name, description, movie)| {
-                let movie = serde_json::from_value(movie).unwrap_or_else(|error| panic!("template {name}: {error}"));
-                (name, Template { description: description.to_string(), movie })
-            })
-            .collect()
-    });
-    &TEMPLATES
-}
-
-/// The template names, in order (the usage line lists them).
-pub const TEMPLATE_NAMES: &[&str] = &["short", "ad", "explainer", "slideshow", "lyric", "podcast"];
-
 // ---------- Commands ----------
 
 pub fn commands() -> Commands {
@@ -3247,26 +3214,24 @@ pub fn commands() -> Commands {
         (
             "templates",
             Command::new("templates  → the starting points you can copy", |_| {
-                let list: Vec<Value> = templates().iter().map(|(name, t)| json!({ "name": name, "description": t.description })).collect();
+                let list: Vec<Value> = templates().iter().map(|(name, description, _)| json!({ "name": name, "description": description })).collect();
                 answer(json!({ "templates": list }))
             }),
         ),
         (
             "template",
-            Command::new(format!("template <{}> <movie.json>  (writes a starting movie file)", TEMPLATE_NAMES.join("|")), |a| {
+            Command::new(format!("template <{}> <movie.json>  (writes a starting movie file)", templates().map(|(name, _, _)| name).join("|")), |a| {
                 let (name, output) = (a.arg(0), a.arg(1));
-                let Some(template) = templates().get(name) else {
-                    bail!("Unknown template \"{name}\". Templates: {}", templates().keys().copied().collect::<Vec<_>>().join(", "));
+                let Some((_, _, movie)) = templates().into_iter().find(|(n, _, _)| *n == name) else {
+                    bail!("Unknown template \"{name}\". Templates: {}", templates().map(|(name, _, _)| name).join(", "));
                 };
                 if output.is_empty() {
                     bail!("Give the movie file to write, e.g. movie.json.");
                 }
-                // The template as written above (the same keys in the same order as the typed movie holds).
-                let file = template_list().into_iter().find(|(n, _, _)| *n == name).map_or_else(|| json!(template.movie), |(_, _, movie)| movie);
-                std::fs::write(output, json_pretty(&file) + "\n")?;
+                std::fs::write(output, json_pretty(&movie) + "\n")?;
                 let mut made = answer(json!({ "output": output }))?;
-                if let Some(notes) = &template.movie.notes {
-                    made.insert("notes".into(), json!(notes));
+                if let Some(notes) = movie.get("notes") {
+                    made.insert("notes".into(), notes.clone());
                 }
                 Ok(made)
             }),
