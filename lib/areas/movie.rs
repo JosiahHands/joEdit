@@ -1606,21 +1606,19 @@ fn frame_count(length: f64, fps: f64) -> usize {
     js_round(length * fps).max(1.0) as usize
 }
 
-static LOGS: AtomicUsize = AtomicUsize::new(0);
-
-// A running ffmpeg with a pipe for frames, and the file its messages go to (a file, not a pipe, so nothing ever
-// waits for it to be closed). Both ends know how many frames there are, so neither waits for a pipe to close either.
+// A running ffmpeg with a pipe for frames, and its messages (in a file, not a pipe, so nothing ever waits for it
+// to be closed). Both ends know how many frames there are, so neither waits for a pipe to close either.
 struct Running {
     child: Child,
-    log: String,
+    messages: Messages,
 }
 
 impl Running {
     // Start ffmpeg; feed: frames go into it (else they come out of it).
-    fn start(args: &[String], cwd: Option<&str>, feed: bool, temp: &str) -> Result<Running> {
-        let log = file_in(temp, &format!("ffmpeg-{}.log", LOGS.fetch_add(1, Ordering::Relaxed)));
+    fn start(args: &[String], cwd: Option<&str>, feed: bool) -> Result<Running> {
+        let (messages, stderr) = Messages::new()?;
         let mut command = std::process::Command::new(FFMPEG.as_str());
-        command.args(args).stderr(Stdio::from(fs::File::create(&log)?));
+        command.args(args).stderr(stderr);
         if feed {
             command.stdin(Stdio::piped()).stdout(Stdio::null());
         } else {
@@ -1631,13 +1629,13 @@ impl Running {
         }
         // Started with shared's spawn_safely (one at a time), so no other program inherits this pipe and keeps it open.
         let child = spawn_safely(&mut command).with_context(|| format!("Could not start ffmpeg. Run: {CLI} doctor"))?;
-        Ok(Running { child, log })
+        Ok(Running { child, messages })
     }
 
     // Wait for ffmpeg to end; its messages say what went wrong.
     fn finish(mut self) -> Result<()> {
         if !self.child.wait()?.success() {
-            bail!("ffmpeg failed: {}", fs::read_to_string(&self.log).unwrap_or_default().trim());
+            bail!("ffmpeg failed: {}", self.messages.read().trim());
         }
         Ok(())
     }
@@ -1651,14 +1649,14 @@ impl Running {
 
 // Read `count` frames of a source as RGBA and send them on. Buffers that come back through `spare` are filled
 // again (no new memory per frame). A source that ends early holds its last frame. A failure is sent as the last item.
-fn read_source(source: &Source, size: (u32, u32), count: usize, temp: &str, frames: mpsc::SyncSender<Result<Vec<u8>>>, spare: mpsc::Receiver<Vec<u8>>) {
+fn read_source(source: &Source, size: (u32, u32), count: usize, frames: mpsc::SyncSender<Result<Vec<u8>>>, spare: mpsc::Receiver<Vec<u8>>) {
     let bytes = size.0 as usize * size.1 as usize * 4;
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
     args.extend(source.inputs.iter().cloned());
     args.extend(graph_args(&ending_with(&source.graphs, &format!("{HOLD},format=rgba"), "px")));
     args.extend(strings!["-map", "[px]", "-frames:v", count, "-f", "rawvideo", "-"]);
     let result = (|| -> Result<()> {
-        let mut running = Running::start(&args, source.cwd.as_deref(), false, temp)?;
+        let mut running = Running::start(&args, source.cwd.as_deref(), false)?;
         let mut stdout = running.child.stdout.take().context("ffmpeg gave no frames")?;
         for _ in 0..count {
             let mut buffer = spare.try_recv().unwrap_or_else(|_| vec![0u8; bytes]);
@@ -1685,8 +1683,8 @@ fn read_source(source: &Source, size: (u32, u32), count: usize, temp: &str, fram
 
 // Encode `count` RGBA frames as they arrive; each buffer goes back through `spare` once written.
 // failed: the frames stopped coming because drawing them failed (the half-made file is not wanted).
-fn write_frames(args: &[String], count: usize, temp: &str, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>, failed: &AtomicBool) -> Result<()> {
-    let mut running = Running::start(args, None, true, temp)?;
+fn write_frames(args: &[String], count: usize, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>, failed: &AtomicBool) -> Result<()> {
+    let mut running = Running::start(args, None, true)?;
     let mut stdin = running.child.stdin.take().context("ffmpeg takes no frames")?;
     let mut written = 0;
     let mut stopped = false;
@@ -1731,9 +1729,9 @@ fn pipe_frames(source: &Source, writer: &[String], length: f64, ctx: &Ctx, mut w
     let (spare_out, spare) = mpsc::channel::<Vec<u8>>();
     let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let reader = scope.spawn(move || read_source(source, size, count, &ctx.temp, frames_in, spare));
+        let reader = scope.spawn(move || read_source(source, size, count, frames_in, spare));
         let failed = &failed;
-        let encoder = scope.spawn(move || write_frames(writer, count, &ctx.temp, to_encode, spare_out, failed));
+        let encoder = scope.spawn(move || write_frames(writer, count, to_encode, spare_out, failed));
         let drawn = (|| -> Result<()> {
             for (index, frame) in frames.iter().enumerate() {
                 let pixels = work(frame?, index as f64 / ctx.fps)?;
@@ -2059,7 +2057,7 @@ fn overlap_clip(n: usize, files: &[String], lengths: &[f64], cut: &Cut, ctx: &Ct
     let (later_in, later) = mpsc::sync_channel::<Result<Vec<u8>>>(3);
     let (_, spare) = mpsc::channel::<Vec<u8>>();
     std::thread::scope(|scope| {
-        let reader = scope.spawn(move || read_source(&second, size, count, &ctx.temp, later_in, spare));
+        let reader = scope.spawn(move || read_source(&second, size, count, later_in, spare));
         let mut held: (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
         let mut index = 0;
         let result = pipe_frames(&first, &writer, duration, ctx, |from, _| {
