@@ -2603,7 +2603,8 @@ fn run_command(command: &Command, args: &Args) -> Result<Answer> {
 // ---------- Background jobs ----------
 // A command run with --background starts again as its own program (with JOEDIT_JOB set) and answers at once.
 // Each job is a file in .jobs/<id>.json: { id, command, state: running | done | failed | cancelled, started,
-// finished, progress, result (the command's JSON answer), error, pid }. `jobs list | wait | cancel` read it.
+// finished, result (the command's JSON answer), error, pid }, and what it prints to stderr goes to .jobs/<id>.log.
+// `jobs list | wait | cancel` read them: a running job's progress is the last line of its log.
 
 /// The jobs folder: .jobs in joEdit's folder, or $JOEDIT_JOBS (the tests keep their jobs apart this way).
 pub static JOBS: LazyLock<PathBuf> = LazyLock::new(|| match std::env::var_os("JOEDIT_JOBS").filter(|jobs| !jobs.is_empty()) {
@@ -2726,22 +2727,52 @@ fn remember_temporary(path: &Path) {
 
 fn finish_job(mut change: Answer) {
     change.insert("finished".into(), json!(iso_now()));
-    update_job(change, &["progress", "temporary"]);
+    update_job(change, &["temporary"]);
 }
 
-static PROGRESS_SAVED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static PROGRESS_SAID: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
-/// What a background job is doing now, e.g. "song: making 40/100, about 20 s left". Saved at most once a second.
+/// What a background job is doing now, e.g. "song: making 40/100, about 20 s left": a line in its log (stderr),
+/// which `jobs list` shows. A new line at most once a second; nothing outside a job.
 pub fn job_progress(text: &str) {
     if std::env::var_os("JOEDIT_JOB").is_none() {
         return;
     }
-    let mut saved = PROGRESS_SAVED_AT.lock().unwrap_or_else(|e| e.into_inner());
-    if saved.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+    let mut said = PROGRESS_SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.as_ref().is_some_and(|(at, before)| before == text || at.elapsed() < Duration::from_secs(1)) {
         return;
     }
-    *saved = Some(Instant::now());
-    update_job(Answer::from_iter([("progress".to_string(), json!(text))]), &[]);
+    eprintln!("{text}");
+    *said = Some((Instant::now(), text.to_string()));
+}
+
+/// A progress line as JSON: { line, fraction (from "3/8" or "40 of 100"), secondsLeft (from "about 20 s left" or
+/// "about 2 min left") }, the last two when the line says.
+pub fn progress_of(line: &str) -> Value {
+    static FRACTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(\d+(?:\.\d+)?)\s*(?:/|of)\s*(\d+(?:\.\d+)?)").expect("pattern"));
+    static LEFT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"about (\d+(?:\.\d+)?) (s|min) left").expect("pattern"));
+    let mut progress = json!({ "line": line });
+    let fraction = FRACTION.captures(line).map(|m| js_number(&m[1]) / js_number(&m[2])).filter(|f| (0.0..=1.0).contains(f));
+    if let Some(fraction) = fraction {
+        progress["fraction"] = json!(round_to(fraction, 3));
+    }
+    if let Some(left) = LEFT.captures(line) {
+        progress["secondsLeft"] = json!(js_number(&left[1]) * if &left[2] == "min" { 60.0 } else { 1.0 });
+    }
+    progress
+}
+
+// A running job's progress: the last line its program printed to stderr (warnings aside).
+fn job_log_progress(id: &str) -> Option<Value> {
+    use std::io::{Seek, SeekFrom};
+    let mut log = fs::File::open(JOBS.join(format!("{id}.log"))).ok()?;
+    let length = log.metadata().ok()?.len();
+    log.seek(SeekFrom::Start(length.saturating_sub(4096))).ok()?;
+    let mut tail = Vec::new();
+    log.read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    let line = tail.split(['\n', '\r']).map(str::trim).rfind(|line| !line.is_empty() && !line.starts_with("Warning:"))?;
+    Some(progress_of(line))
 }
 
 /// Every job, newest first. A job whose program is gone without finishing is reported as failed.
@@ -2764,6 +2795,11 @@ pub fn list_jobs() -> Vec<Value> {
                         job["error"] = json!("it stopped without finishing (see its .log)");
                     }
                 }
+            }
+            if job["state"] == "running"
+                && let Some(progress) = job_log_progress(job["id"].as_str().unwrap_or_default())
+            {
+                job["progress"] = progress;
             }
             job
         })
@@ -2843,7 +2879,6 @@ pub fn cancel_job(id: &str) -> Result<Value> {
         if running {
             record.insert("state".into(), json!("cancelled"));
             record.insert("finished".into(), json!(iso_now()));
-            record.shift_remove("progress");
             record.shift_remove("temporary");
         }
         cancelled = Value::Object(record.clone());
@@ -3359,7 +3394,7 @@ fn stop_now() {
         let request = with_suffix(&base, ".json");
         if request.exists() {
             let _ = fs::remove_file(request); // not taken yet: never start it
-        } else {
+        } else if with_suffix(&base, ".running").exists() {
             let _ = fs::write(with_suffix(&base, ".cancel"), ""); // taken: the worker stops at its next progress report
         }
     }
@@ -3385,7 +3420,7 @@ fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Run a job in a pack (its run.py arguments) and return its JSON result. Packs run offline: their models are in .packs/.
-/// While it works, progress is printed to stderr every few seconds (and saved for `jobs` when this is a background job).
+/// While it works, progress is printed to stderr every few seconds (every step in a background job, for `jobs`).
 pub fn run_pack<S: AsRef<str>>(name: &str, args: &[S]) -> Result<Value> {
     pack_recipe(name)?;
     if !is_pack_installed(name) {
@@ -3461,10 +3496,11 @@ fn wait_for_pack(name: &str, base: &Path) -> Result<Value> {
                 starts += 1;
             }
         }
-        let now = describe_progress(worker.as_ref(), read_json_quietly(with_suffix(base, ".progress.json")).as_ref());
-        job_progress(&format!("{name}: {now}"));
-        if now != said && said_at.is_none_or(|at| at.elapsed() > Duration::from_secs(5)) {
-            eprintln!("{name}: {now}");
+        let now = format!("{name}: {}", describe_progress(worker.as_ref(), read_json_quietly(with_suffix(base, ".progress.json")).as_ref()));
+        if std::env::var_os("JOEDIT_JOB").is_some() {
+            job_progress(&now); // a job's log follows every step
+        } else if now != said && said_at.is_none_or(|at| at.elapsed() > Duration::from_secs(5)) {
+            eprintln!("{now}");
             said = now;
             said_at = Some(Instant::now());
         }

@@ -5,8 +5,8 @@ mod common;
 
 use common::*;
 use joedit::core::shared::{
-    ASSETS, VERSION, add_on_matches, arch, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, raylib_library, sha256_of,
-    unpack_archive, unpack_asset_zip,
+    ASSETS, VERSION, add_on_matches, arch, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
+    sha256_of, unpack_archive, unpack_asset_zip,
 };
 use std::fs;
 use std::io::Write;
@@ -346,6 +346,32 @@ fn doctor_reports_the_tools_and_machine() {
     // Memory decides which AI settings fit: RAM, GPU memory (0 without a GPU) and free disk are reported.
     assert!(machine["memoryGB"].as_f64().unwrap() > 0.0 && machine["gpuMemoryGB"].as_f64().unwrap() >= 0.0 && machine["diskFreeGB"].as_f64().unwrap() > 0.0, "{machine}");
     assert!(result["packs"].is_array());
+}
+
+#[test]
+fn jobs_list_shows_a_running_jobs_progress_from_what_it_printed() {
+    // A progress line as JSON: the fraction and the time left when the line says them.
+    let pack = progress_of("song: making 3/8, about 20 s left");
+    assert_eq!((pack["line"].as_str(), pack["fraction"].as_f64(), pack["secondsLeft"].as_f64()), (Some("song: making 3/8, about 20 s left"), Some(0.375), Some(20.0)));
+    let frames = progress_of("upscale: 40 of 100 frames, about 2 min left");
+    assert_eq!((frames["fraction"].as_f64(), frames["secondsLeft"].as_f64()), (Some(0.4), Some(120.0)));
+    assert_eq!(progress_of("song: loading the models"), serde_json::json!({ "line": "song: loading the models" }));
+    // A running job's progress is the last line it printed to stderr (its .log).
+    setup();
+    let folder = DIR.join("progress");
+    fs::create_dir_all(&folder).unwrap();
+    let source = path(&folder.join("long.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=20", "-c:v", "libx264", "-preset", "ultrafast", &source]);
+    let id = ok_json(&["video", "resize", &source, &path(&folder.join("big.mp4")), "--width", "3840", "--background"])["job"].as_str().unwrap().to_string();
+    let job = || ok_json(&["jobs", "list"])["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id.as_str()).cloned().unwrap();
+    assert!(wait_until(30.0, || job()["pid"] != 0), "the job never started");
+    let mut log = fs::OpenOptions::new().append(true).open(jobs_folder().join(format!("{id}.log"))).unwrap();
+    writeln!(log, "Warning: a warning is not progress\rresize: 120 of 600 frames, about 30 s left\nWarning: nor is this one").unwrap();
+    let running = job();
+    assert_eq!(running["state"], "running", "{running}");
+    assert_eq!(running["progress"], serde_json::json!({ "line": "resize: 120 of 600 frames, about 30 s left", "fraction": 0.2, "secondsLeft": 30 }), "{running}");
+    let cancelled = ok_json(&["jobs", "cancel", &id])["job"].clone();
+    assert!(cancelled.get("progress").is_none(), "{cancelled}");
 }
 
 #[test]
@@ -689,6 +715,14 @@ fn a_cancelled_pack_job_leaves_no_temporary_files_or_answers() {
     assert!(wait_until(60.0, || asked.exists()), "the worker never started the job");
     let temporary = Path::new(fs::read_to_string(&asked).unwrap().trim()).parent().unwrap().to_path_buf();
     assert!(temporary.exists());
+    // While it works, `jobs list` shows how far it is, from what the job prints.
+    let progress = || {
+        let listed = cli_in(&home, &home, &["jobs", "list"], &[]);
+        let jobs: serde_json::Value = serde_json::from_str(listed.stdout.trim()).unwrap();
+        jobs["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id.as_str()).map(|j| j["progress"].clone()).unwrap_or_default()
+    };
+    assert!(wait_until(30.0, || progress()["fraction"].as_f64().is_some_and(|f| f > 0.0)), "no progress: {}", progress());
+    assert!(progress()["line"].as_str().unwrap().starts_with("image: working "), "{}", progress());
     let cancelled = cli_in(&home, &home, &["jobs", "cancel", &id], &[]);
     assert!(cancelled.stdout.contains("\"cancelled\""), "{}", cancelled.stdout);
     assert!(!temporary.exists(), "the job's temporary folder was left behind");
