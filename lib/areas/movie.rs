@@ -247,6 +247,8 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<f64>, // end time in the file
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>, // or how much of the file plays (from + duration = to)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_in: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>,
@@ -412,6 +414,8 @@ pub struct Movie {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beat_sync: Option<BeatSync>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master: Option<String>, // "none": the mix as given (no loudness change, limiter or automatic ducking)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>, // free text, ignored when rendering
 }
 
@@ -450,13 +454,13 @@ const SCENE_KEYS: &[&str] = &[
     "subtitle", "layout", "data", "look", "transition", "text", "layers", "fx",
 ];
 const MOVIE_KEYS: &[&str] = &[
-    "size", "fps", "brand", "look", "lookStrength", "effects", "fx", "layers", "scenes", "audio", "sfx", "captions", "voiceover", "music", "beatSync", "notes",
+    "size", "fps", "brand", "look", "lookStrength", "effects", "fx", "layers", "scenes", "audio", "sfx", "captions", "voiceover", "music", "beatSync", "master", "notes",
 ];
 const TEXT_KEYS: &[&str] = &["text", "subtitle", "at", "duration", "style", "layout"];
 const CAPTION_KEYS: &[&str] = &[
     "style", "position", "transcript", "model", "speakers", "font", "size", "color", "highlight", "background", "uppercase", "maxChars", "maxLines", "margin", "animation",
 ];
-const TRACK_KEYS: &[&str] = &["file", "at", "volume", "from", "to", "fadeIn", "fadeOut", "loop", "duck", "pan", "reverb"];
+const TRACK_KEYS: &[&str] = &["file", "at", "volume", "from", "to", "duration", "fadeIn", "fadeOut", "loop", "duck", "pan", "reverb"];
 const LAYER_KEYS: &[&str] = &[
     "image", "video", "text", "style", "from", "at", "duration", "x", "y", "width", "scale", "rotate", "opacity", "blend", "fadeIn", "fadeOut", "keys", "track", "anchor", "crop",
 ];
@@ -610,7 +614,8 @@ fn fx_set(set: &Option<FxSet>) -> Result<IndexMap<String, String>> {
 }
 
 // fx settings measured in pixels (and their defaults): a draft is a third of the size, so they are made a third
-// as big, and the draft looks like a small copy of the film (grain as fine, blurs as soft).
+// as big, and the draft looks like a small copy of the film (grain as fine, blurs as soft). The same for a render
+// at another --size.
 const PIXEL_SETTINGS: &[(&str, &str, f64)] = &[
     ("grain", "size", 1.5),
     ("bloom", "radius", 16.0),
@@ -623,11 +628,11 @@ const PIXEL_SETTINGS: &[(&str, &str, f64)] = &[
     ("tilt-shift", "radius", 10.0),
 ];
 
-// The fx settings, scaled for a draft. Grain is also fainter there: a full-size film's grain, seen at a third of
-// the size, averages out.
+// The fx settings, scaled to this render's size. Grain is also fainter in a draft: a full-size film's grain, seen
+// at a third of the size, averages out.
 fn fx_settings(effects: &Fx, ctx: &Ctx) -> Result<IndexMap<String, String>> {
     let mut set = fx_set(&effects.set)?;
-    if ctx.unit >= 1.0 {
+    if ctx.unit == 1.0 {
         return Ok(set);
     }
     let names = effect_list(&effects.effect);
@@ -1105,6 +1110,9 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
         }
         check.sound_settings("music", music);
     }
+    if get("master").is_some_and(|master| master != "none") {
+        check.error("master: \"none\" keeps the mix as given (no loudness change, limiter or automatic ducking); leave it out for -14 LUFS.");
+    }
     if truthy(get("effects")) {
         let graph = serde_json::from_value::<Effects>(movie["effects"].clone())
             .map_err(Error::from)
@@ -1141,6 +1149,10 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
             check.error(format!("{place}: unknown reverb \"{}\". Rooms: {}.", shown(track.get("reverb")), sound::room_names().join(", ")));
         }
         check.sound_settings(&place, track);
+        check.number(&place, track, "duration", |d| d > 0.0, "is seconds of the file to play (from \"from\"), more than 0");
+        if track.get("duration").is_some() && track.get("to").is_some() {
+            check.error(format!("{place}: give \"to\" (where to stop in the file) or \"duration\" (how long it plays), not both."));
+        }
     }
     for (n, effect) in Checker::items(get("sfx")).iter().enumerate() {
         let place = format!("sfx {}", n + 1);
@@ -1230,6 +1242,10 @@ struct Ctx {
     music: Option<String>, // the movie's music file, for canvas scenes that react to it
     look: Option<(String, f64)>, // the film's look and its strength (footage scenes take it)
     effects: Option<Effects>,    // the film's effects but letterbox (footage scenes take them; grain sized for this render)
+    hevc: bool,                  // the finished picture is HEVC (else H.264)
+    quality: Option<f64>,        // the finished picture's CRF (default: FINAL_CRF, or 22 for HEVC)
+    as_given: bool,              // "master": "none": the mix is not made -14 LUFS or limited
+    kbps: f64,                   // the finished sound's bitrate (AAC, MP3)
 }
 
 // Footage (video and picture scenes) takes the film's look and effects (vignette, grain, glow, chromatic, sharpen),
@@ -1273,13 +1289,23 @@ fn silence() -> Vec<String> {
     strings!["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
 }
 
-// Encoder settings. Drafts are fast and rough. Scenes and other working files (.mkv) are near-lossless and fast to
-// write and read (their sound is kept apart, uncompressed). The finished picture is the one encode at final quality:
-// x264 "faster" at CRF 17 measured as sharp as "medium" at CRF 18 (SSIM 0.9905 vs 0.9895 on 1080p footage) in 57%
-// of the time, with files about 10% bigger.
+// Encoder settings. Drafts are fast and rough. Scenes and other working files (.mkv) are near-lossless H.264 and fast
+// to write and read (their sound is kept apart, uncompressed). The finished picture (`last`) is the one encode at
+// final quality, in the codec asked for: x264 "faster" at CRF 17 measured as sharp as "medium" at CRF 18 (SSIM
+// 0.9905 vs 0.9895 on 1080p footage) in 57% of the time, with files about 10% bigger. HEVC is x265 "fast" at CRF 22,
+// tagged hvc1 so Apple's players open it.
 fn encoder(ctx: &Ctx, last: bool) -> Vec<String> {
-    let (preset, crf) = if ctx.draft { ("ultrafast", "28") } else if last { (FINAL_PRESET, FINAL_CRF) } else { ("ultrafast", "8") };
-    strings!["-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"]
+    let hevc = ctx.hevc && last;
+    let (preset, crf) = match (ctx.draft, last) {
+        (true, _) => ("ultrafast", if hevc { "30" } else { "28" }.to_string()),
+        (false, false) => ("ultrafast", "8".to_string()),
+        (false, true) => (if hevc { "fast" } else { FINAL_PRESET }, ctx.quality.map_or_else(|| if hevc { "22" } else { FINAL_CRF }.to_string(), num)),
+    };
+    let mut args = strings!["-c:v", if hevc { "libx265" } else { "libx264" }, "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"];
+    if hevc {
+        args.extend(strings!["-tag:v", "hvc1", "-x265-params", "log-level=error"]);
+    }
+    args
 }
 
 // Sound at another speed (video's tempo_filter: atempo, kept in sync), ending in ","; "" for normal speed.
@@ -2282,6 +2308,7 @@ fn picture_key(movie: &Movie, segments: &[String], lengths: &[f64], ctx: &Ctx) -
         "look": movie.look, "lookStrength": movie.look_strength, "effects": movie.effects, "fx": movie.fx, "fxFiles": fx_stamps,
         "layers": movie.layers, "layerFiles": layer_files,
         "captions": captions, "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "draft": ctx.draft, "brand": ctx.brand, "CACHE_VERSION": CACHE_VERSION,
+        "hevc": ctx.hevc, "quality": ctx.quality,
     });
     Ok(fingerprint(json_text(&recipe)))
 }
@@ -2606,16 +2633,25 @@ fn scene_sound_clips(movie: &Movie, lengths: &[f64], scene_sound: &str, length: 
         .collect())
 }
 
-// Mix the scene sound with music, voice-over and sound effects (Web Audio), then make it -14 LUFS.
-// Music (duck: true) dips a moment before anyone speaks, in the scenes or the voice-over, and comes back after.
+// Mix the scene sound with music, voice-over and sound effects (Web Audio), then make it -14 LUFS (unless the
+// movie keeps its mix as given). Music (duck: true) dips a moment before anyone speaks, in the scenes or the
+// voice-over, and comes back after; with nothing to duck, the scenes' speech is not looked for.
 fn mix_sound(movie: &Movie, tracks: &[Track], lengths: &[f64], scene_sound: &str, length: f64, output: &str, ctx: &Ctx) -> Result<()> {
-    let mut clips = scene_sound_clips(movie, lengths, scene_sound, length)?;
+    let mut clips = if tracks.iter().any(|track| track.duck == Some(true)) {
+        scene_sound_clips(movie, lengths, scene_sound, length)?
+    } else {
+        vec![Clip { file: scene_sound.to_string(), ..Clip::default() }]
+    };
     for track in tracks {
         let role = if track.duck == Some(true) { "music" } else { "voice" };
         clips.push(track_clip(track, path_from(&ctx.base, &track.file), role));
     }
     for effect in movie.sfx.iter().flatten() {
         clips.push(Clip { file: sfx_file(effect, ctx)?, at: Some(effect.at.max(0.0)), volume: Some(effect.volume.unwrap_or(0.8)), role: Some("effect".into()), ..Clip::default() });
+    }
+    if ctx.as_given {
+        sound::mix_clips(&clips, output, &MixOptions { length: Some(length), duck: None })?;
+        return Ok(());
     }
     let raw = ctx.temp_file("mix.wav");
     sound::mix_clips(&clips, &raw, &MixOptions { length: Some(length), duck: None })?;
@@ -2636,15 +2672,31 @@ fn sfx_file(effect: &SfxSpec, ctx: &Ctx) -> Result<String> {
     Ok(file)
 }
 
-// Picture and sound together. The picture is copied as it is (no re-encoding); the sound is compressed once (AAC),
-// held under `ceiling` dB when given (a limiter at 4x the sample rate, so peaks between samples count too).
-fn mux(picture: &str, sound: &str, output: &str, length: f64, ceiling: Option<f64>) -> Result<()> {
-    let mut args = strings!["-i", picture, "-i", sound, "-map", "0:v", "-map", "1:a:0"];
+// The finished file: the picture copied as it is (no re-encoding) with the sound, compressed once (AAC; MP3 or
+// uncompressed in a sound-only .mp3 or .wav), held under `ceiling` dB when given (a limiter at 4x the sample rate,
+// so peaks between samples count too).
+fn mux(picture: Option<&str>, sound: &str, output: &str, length: f64, ceiling: Option<f64>, ctx: &Ctx) -> Result<()> {
+    let mut args = match picture {
+        Some(picture) => strings!["-i", picture, "-i", sound, "-map", "0:v", "-map", "1:a:0", "-c:v", "copy"],
+        None => strings!["-i", sound],
+    };
     if let Some(ceiling) = ceiling {
         let limit = 10f64.powf(ceiling / 20.0).clamp(0.0625, 1.0);
         args.extend(strings!["-af", format!("aresample=192000,alimiter=limit={}:attack=1:release=50:level=false,aresample=48000", round_to(limit, 4))]);
     }
-    args.extend(strings!["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-t", num(round_to(length, 3)), output]);
+    let bitrate = format!("{}k", num(ctx.kbps));
+    args.extend(match extension(output).as_str() {
+        "wav" => strings!["-c:a", "pcm_s16le"],
+        "mp3" => strings!["-c:a", "libmp3lame", "-b:a", bitrate],
+        _ => strings!["-c:a", "aac", "-b:a", bitrate],
+    });
+    if picture.is_some() && ctx.hevc && has_extension(output, &["mp4", "m4v", "mov"]) {
+        args.extend(strings!["-tag:v", "hvc1"]);
+    }
+    if has_extension(output, &["mp4", "m4v", "mov", "m4a"]) {
+        args.extend(strings!["-movflags", "+faststart"]);
+    }
+    args.extend(strings!["-t", num(round_to(length, 3)), output]);
     ffmpeg(&args)
 }
 
@@ -2770,8 +2822,24 @@ fn render_scenes(movie: &Movie, lengths: &[f64], ctx: &Ctx) -> Result<Vec<(Strin
     results.into_iter().map(|r| r.unwrap_or_else(|| Err(anyhow!("A scene was not rendered.")))).collect()
 }
 
+/// How `render` writes the film (its flags). By default: the movie's own size and fps, H.264 at joEdit's final
+/// quality, AAC at 192 kbit/s.
+#[derive(Debug, Clone, Default)]
+pub struct RenderOptions {
+    pub draft: bool,                // a third of the size, fast and rough
+    pub sheet: Option<String>,      // a contact sheet of the result
+    pub codec: Option<String>,      // "h264" | "hevc"
+    pub size: Option<String>,       // "WxH" in the movie's shape: the film is laid out again at this size
+    pub fps: Option<f64>,           // instead of the movie's fps
+    pub quality: Option<f64>,       // the encoder's CRF: 0 (lossless) to 51, lower is sharper
+    pub audio_bitrate: Option<f64>, // kbit/s
+}
+
+// Sound-only outputs: the film's sound, no picture.
+const SOUND_ONLY: &[&str] = &["m4a", "wav", "mp3"];
+
 /// Render a movie file. Answers { duration, size, draft, scenes, rendered, cached, picture, seconds, check, warnings?, sheet? }.
-pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) -> Result<Answer> {
+pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
     let loaded = load_movie(file)?;
     let Validation { valid, errors } = validate(&loaded.movie, &loaded.base);
     if !valid {
@@ -2779,12 +2847,60 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
     }
     let base = loaded.base;
     let mut movie: Movie = serde_json::from_value(loaded.movie).map_err(|error| anyhow!("{file}: {error}"))?;
-    let fps = movie.fps.unwrap_or(30.0);
+    let sound_only = has_extension(output, SOUND_ONLY);
+    let hevc = match options.codec.as_deref() {
+        None | Some("h264") => false,
+        Some("hevc") => true,
+        Some(other) => bail!("--codec is h264 or hevc (not \"{other}\")."),
+    };
+    if options.quality.is_some_and(|q| !(0.0..=51.0).contains(&q)) {
+        bail!("--quality is the encoder's CRF, 0 (lossless) to 51 (lower is sharper; joEdit's default is {FINAL_CRF} for h264, 22 for hevc).");
+    }
+    if options.audio_bitrate.is_some_and(|k| !(32.0..=512.0).contains(&k)) {
+        bail!("--audio-bitrate is kbit/s, 32 to 512 (default 192).");
+    }
+    if options.fps.is_some_and(|fps| !(fps > 0.0 && fps <= 120.0)) {
+        bail!("--fps is a number like 24, 30 or 60.");
+    }
+    if sound_only && options.sheet.is_some() {
+        bail!("--sheet needs a picture: render to .mp4 or .mov for a contact sheet.");
+    }
+    let fps = options.fps.or(movie.fps).unwrap_or(30.0);
     transitions_on_frames(&mut movie, fps);
+    // Audio tracks: "duration" is where to stop in the file; a video without sound adds nothing.
+    let mut left_out = Vec::new();
+    for track in movie.audio.iter_mut().flatten() {
+        track.to = track.to.or(track.duration.map(|d| track.from.unwrap_or(0.0) + d));
+    }
+    if let Some(tracks) = &mut movie.audio {
+        tracks.retain(|track| {
+            let heard = clip_info(&path_from(&base, &track.file)).is_ok_and(|info| info.has_audio);
+            if !heard {
+                left_out.push(format!("{} has no sound, so it adds nothing to the mix.", track.file));
+            }
+            heard
+        });
+    }
 
     let started = Instant::now();
-    let (full_width, full_height) = size_of(&movie);
-    // Drafts are a third of the size (kept even, as video needs).
+    let (movie_width, movie_height) = size_of(&movie);
+    let (full_width, full_height) = match &options.size {
+        None => (movie_width, movie_height),
+        Some(size) => {
+            let sides: Vec<u32> = size.split('x').map(|side| side.parse().unwrap_or(0)).collect();
+            let [w, h] = sides[..] else { bail!("--size is like 1280x720.") };
+            if w % 2 != 0 || h % 2 != 0 || !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
+                bail!("--size: width and height must be even numbers from 16 to 8192, e.g. 1280x720.");
+            }
+            if (f64::from(w) / f64::from(h) / (f64::from(movie_width) / f64::from(movie_height)) - 1.0).abs() > 0.01 {
+                bail!("--size {size} is not the movie's shape ({movie_width}x{movie_height}). Change the movie's \"size\" for another shape.");
+            }
+            (w, h)
+        }
+    };
+    // Drafts are a third of the size (kept even, as video needs). A film that is only heard renders its scenes as
+    // drafts: only their sound is used.
+    let draft = options.draft || sound_only;
     let width = if draft { even(f64::from(full_width) / 3.0) } else { full_width };
     let height = if draft { even(f64::from(full_height) / 3.0) } else { full_height };
     let cache = path_string(Path::new(&base).join(".joedit-cache"));
@@ -2795,10 +2911,12 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
     }
     with_temp_dir(|temp| {
         let brand = load_brand(movie.brand.as_ref().map(|b| path_from(&base, b)).as_deref())?;
-        let unit = f64::from(width) / f64::from(full_width);
+        let unit = f64::from(width) / f64::from(movie_width);
         let look = movie.look.clone().map(|look| (look, movie.look_strength.unwrap_or(1.0)));
         let effects = split_effects(movie.effects.as_ref(), unit).0;
-        let mut ctx = Ctx { base: base.clone(), width, height, fps, draft, unit, brand, cache: cache.clone(), temp: path_string(temp), music: None, look, effects };
+        let (cache, temp) = (cache.clone(), path_string(temp));
+        let (quality, as_given, kbps) = (options.quality, movie.master.as_deref() == Some("none"), options.audio_bitrate.unwrap_or(192.0));
+        let mut ctx = Ctx { base: base.clone(), width, height, fps, draft, unit, brand, cache, temp, music: None, look, effects, hevc, quality, as_given, kbps };
         // Music first when beatSync cuts to its beats or a canvas scene reacts to it; else it is made (and the
         // voice-over spoken) on a helper thread while the scenes render.
         let listening = movie.scenes.iter().any(|scene| scene.canvas.as_ref().is_some_and(|script| listens(&path_from(&base, script))));
@@ -2837,11 +2955,12 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         // 2. The picture: the joined scenes with the film-wide look, effects, captions, GPU fx and layers.
         // It is cached on its own, with the scenes' joined sound next to it, so a change to only the music,
         // voice-over level or sound effects re-mixes the sound and keeps the picture.
+        // A film that is only heard has no picture to finish: its scenes' sound is joined for the mix alone.
         let length = film_length(&movie, &lengths);
         let picture_file = ctx.cache_file(&format!("picture-{}.mp4", picture_key(&movie, &segments, &lengths, &ctx)?));
-        let scene_sound = path_string(Path::new(&picture_file).with_extension("wav"));
+        let scene_sound = if sound_only { ctx.temp_file("scenes.wav") } else { path_string(Path::new(&picture_file).with_extension("wav")) };
         let moments_file = path_string(Path::new(&picture_file).with_extension("json"));
-        let picture_cached = Path::new(&picture_file).exists() && Path::new(&scene_sound).exists();
+        let picture_cached = !sound_only && Path::new(&picture_file).exists() && Path::new(&scene_sound).exists();
         let joined = if picture_cached {
             // Used now: kept by the clean-up below.
             touch(&picture_file)?;
@@ -2864,7 +2983,7 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             tracks.push(Track {
                 file: backing.file.clone(),
                 volume: Some(m.volume.unwrap_or(0.8)),
-                duck: Some(m.duck.unwrap_or(true)),
+                duck: Some(m.duck.unwrap_or(!ctx.as_given)),
                 repeat: m.repeat,
                 fade_in: m.fade_in,
                 fade_out: Some(m.fade_out.unwrap_or(2.0)),
@@ -2875,11 +2994,14 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             tracks.push(Track { file: spoken.file.clone(), at: Some(v.at.unwrap_or(0.0)), volume: Some(v.volume.unwrap_or(1.0)), reverb: v.reverb.clone(), ..Track::default() });
         }
         let mixed = ctx.temp_file("mix-final.wav");
-        let mut warnings = Vec::new();
-        let (mixing, moments) = std::thread::scope(|scope| -> Result<(Result<()>, Result<PictureMoments>)> {
+        let mut warnings = left_out;
+        let (mixing, moments) = std::thread::scope(|scope| -> Result<(Result<()>, Result<Option<PictureMoments>>)> {
             let mixer = std::thread::Builder::new().stack_size(16 << 20);
             let mixing = mixer.spawn_scoped(scope, || mix_sound(&movie, &tracks, &lengths, &scene_sound, length, &mixed, &ctx))?;
-            let moments = (|| -> Result<PictureMoments> {
+            let moments = (|| -> Result<Option<PictureMoments>> {
+                if sound_only {
+                    return Ok(None);
+                }
                 if let Some(joined) = &joined {
                     let words = if captions_on(&movie) { caption_words(&movie, &scene_sound, length, spoken.as_ref(), &ctx)? } else { Vec::new() };
                     let given = caption_settings(&movie).transcript.is_some();
@@ -2896,11 +3018,11 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
                 }
                 // The picture's part of the check (every frame read) is saved with the cached picture.
                 match read_json_as(&moments_file) {
-                    Ok(moments) => Ok(moments),
+                    Ok(moments) => Ok(Some(moments)),
                     Err(_) => {
                         let moments = picture_moments(&picture_file)?;
                         fs::write(&moments_file, json_text(&moments))?;
-                        Ok(moments)
+                        Ok(Some(moments))
                     }
                 }
             })();
@@ -2910,7 +3032,7 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         mixing?;
         let moments = moments?;
         // Finished pictures are big: keep the 3 used most recently (e.g. a draft and a final), delete older ones.
-        prune_cache(&cache, "picture", "mp4", 3, &["json", "wav"])?;
+        prune_cache(&ctx.cache, "picture", "mp4", 3, &["json", "wav"])?;
 
         // Sound that would be cut off by the end of the film. Not for looped or faded-out tracks (music): those are
         // meant to be cut, and their fade-out happens at the end of the film.
@@ -2933,23 +3055,30 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         }
 
         // 4. Picture and sound together. The mix was limited with room for AAC; if the finished sound still peaks
-        // above -1.2 dB, it is limited lower and put in again (sound only, quick).
-        mux(&picture_file, &mixed, output, length, None)?;
-        let peak = listen::loudness(output)?.peak;
-        if peak > -1.2 {
-            mux(&picture_file, &mixed, output, length, Some(-2.0 - (peak + 1.5)))?;
+        // above -1.2 dB, it is limited lower and put in again (sound only, quick). A mix kept as given is left alone.
+        let picture = (!sound_only).then_some(picture_file.as_str());
+        mux(picture, &mixed, output, length, None, &ctx)?;
+        if !ctx.as_given {
+            let peak = listen::loudness(output)?.peak;
+            if peak > -1.2 {
+                mux(picture, &mixed, output, length, Some(-2.0 - (peak + 1.5)), &ctx)?;
+            }
         }
 
         // 5. Quality check. A picture that holds still inside a title, canvas, page, color or unmoving picture scene,
         // or is black inside a color scene, is how it was designed; so is silence where nothing was meant to sound.
-        let report = check(output, Some(moments))?;
+        let report = check(output, moments)?;
         let designed = designed_scenes(&movie, &lengths);
         let quiet = quiet_by_design(&movie, &lengths, &tracks, length, &ctx)?;
         // A film with nothing to hear (no video scenes, audio, sfx, music or voice-over) is silent on purpose.
         let silent_by_design = !movie.scenes.iter().any(|s| s.video.is_some()) && tracks.is_empty() && movie.sfx.as_ref().is_none_or(Vec::is_empty);
+        let as_given = |problem: &Problem| ctx.as_given && (problem.problem.starts_with("too quiet") || problem.problem.starts_with("too loud"));
         let is_expected = |problem: &Problem| -> bool {
             if problem.problem == "the sound is silent" {
                 return silent_by_design;
+            }
+            if as_given(problem) {
+                return true;
             }
             let Some((start, end)) = problem.at.as_deref().map(|at| {
                 let mut times = at.split('-').map(seconds_of);
@@ -2973,12 +3102,13 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             .iter()
             .filter(|p| is_expected(p))
             .map(|p| match &p.at {
+                None if as_given(p) => format!("{} (\"master\": \"none\" keeps the mix as given)", p.problem),
                 Some(at) if p.problem.ends_with("s of silence") => format!("{} {at} (scenes with no sound of their own, and nothing added there)", p.problem),
                 Some(at) => format!("{} {at} (a scene designed to hold still)", p.problem),
                 None => format!("{} (nothing in the movie makes sound)", p.problem),
             })
             .collect();
-        if let Some(sheet) = sheet {
+        if let Some(sheet) = &options.sheet {
             sheet_of(output, sheet)?;
         }
         // Grain (and fine noise in general) is very costly to encode: say so when the file came out huge.
@@ -2997,18 +3127,21 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         let mut result = json!({
             "duration": round(length),
             "size": format!("{width}x{height}"),
-            "draft": draft,
+            "draft": options.draft,
             "scenes": movie.scenes.len(),
             "rendered": movie.scenes.len() - cached,
             "cached": cached,
-            "picture": if picture_cached { "cached (only the sound was mixed again)" } else { "rendered" },
+            "picture": if sound_only { "none (sound only)" } else if picture_cached { "cached (only the sound was mixed again)" } else { "rendered" },
             "seconds": round_to(started.elapsed().as_secs_f64(), 1),
             "check": quality,
         });
         if !warnings.is_empty() {
             result["warnings"] = json!(warnings);
         }
-        if let Some(sheet) = sheet {
+        if let Some(fields) = result.as_object_mut().filter(|_| sound_only) {
+            fields.shift_remove("size");
+        }
+        if let Some(sheet) = &options.sheet {
             result["sheet"] = json!(sheet);
         }
         answer(result)
@@ -3227,12 +3360,24 @@ pub fn commands() -> Commands {
     Commands::from([
         (
             "render",
-            Command::new("render <movie.json> <output.mp4> [--draft] [--sheet sheet.png]  (draft = a third of the size, fast, for checking; sheet = a contact sheet of the result)", |a| {
-                if a.positional.len() < 2 {
-                    bail!("Give the movie file and the output video.");
-                }
-                render_movie(a.arg(0), a.arg(1), a.is_true("draft"), a.flag("sheet"))
-            }),
+            Command::new(
+                "render <movie.json> <output.mp4> [--draft] [--sheet sheet.png] [--codec h264|hevc] [--size WxH] [--fps N] [--quality CRF] [--audio-bitrate kbps]  (draft = a third of the size, fast, for checking; sheet = a contact sheet of the result; an .m4a, .wav or .mp3 output is the sound alone)",
+                |a| {
+                    if a.positional.len() < 2 {
+                        bail!("Give the movie file and the output video.");
+                    }
+                    let options = RenderOptions {
+                        draft: a.is_true("draft"),
+                        sheet: a.flag_string("sheet"),
+                        codec: a.flag_string("codec"),
+                        size: a.flag_string("size"),
+                        fps: a.number("fps")?,
+                        quality: a.number("quality")?,
+                        audio_bitrate: a.number("audio-bitrate")?,
+                    };
+                    render_movie(a.arg(0), a.arg(1), &options)
+                },
+            ),
         ),
         (
             "validate",
