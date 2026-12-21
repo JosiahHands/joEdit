@@ -57,7 +57,15 @@ fn with(base: &Value, changes: Value) -> Value {
 
 // Read the note-on times (in beats) of one MIDI channel, optionally only one note number.
 fn onsets(midi: &[u8], channel: u8, pitch: Option<u8>) -> Vec<f64> {
-    let mut times = Vec::new();
+    midi_messages(midi).0.into_iter().filter(|n| n.0 == channel && pitch.is_none_or(|p| n.1 == p)).map(|n| n.2).collect()
+}
+
+// A MIDI message: (channel, pitch or controller number, beat, velocity or value).
+type Message = (u8, u8, f64, u8);
+
+// Every note-on of a MIDI file, and every controller change.
+fn midi_messages(midi: &[u8]) -> (Vec<Message>, Vec<Message>) {
+    let (mut notes, mut controls) = (Vec::new(), Vec::new());
     let mut at = 14;
     while at < midi.len() {
         let end = at + 8 + u32::from_be_bytes([midi[at + 4], midi[at + 5], midi[at + 6], midi[at + 7]]) as usize;
@@ -85,17 +93,21 @@ fn onsets(midi: &[u8], channel: u8, pitch: Option<u8>) -> Vec<f64> {
                 i += size;
                 continue;
             }
-            let kind = status & 0xf0;
+            let (kind, channel) = (status & 0xf0, status & 0x0f);
             let size = if kind == 0xc0 || kind == 0xd0 { 1 } else { 2 };
-            if kind == 0x90 && (status & 0x0f) == channel && midi[i + 1] > 0 && pitch.is_none_or(|p| midi[i] == p) {
-                times.push(ticks as f64 / 480.0);
+            let beat = ticks as f64 / 480.0;
+            if kind == 0x90 && midi[i + 1] > 0 {
+                notes.push((channel, midi[i], beat, midi[i + 1]));
+            }
+            if kind == 0xb0 {
+                controls.push((channel, midi[i], beat, midi[i + 1]));
             }
             i += size;
         }
         at = end;
     }
-    times.sort_by(f64::total_cmp);
-    times
+    notes.sort_by(|a, b| a.2.total_cmp(&b.2));
+    (notes, controls)
 }
 
 #[test]
@@ -635,56 +647,6 @@ fn song_makes_music_from_a_description() {
 }
 
 // ---------- Harmony, voicing, patterns and motifs ----------
-
-// A MIDI message: (channel, pitch or controller number, beat, velocity or value).
-type Message = (u8, u8, f64, u8);
-
-// Every note-on of a MIDI file, and every controller change.
-fn midi_messages(midi: &[u8]) -> (Vec<Message>, Vec<Message>) {
-    let (mut notes, mut controls) = (Vec::new(), Vec::new());
-    let mut at = 14;
-    while at < midi.len() {
-        let end = at + 8 + u32::from_be_bytes([midi[at + 4], midi[at + 5], midi[at + 6], midi[at + 7]]) as usize;
-        let (mut i, mut ticks, mut status) = (at + 8, 0u64, 0u8);
-        let var_length = |i: &mut usize| {
-            let mut v = 0u64;
-            loop {
-                let b = midi[*i];
-                *i += 1;
-                v = (v << 7) | u64::from(b & 0x7f);
-                if b & 0x80 == 0 {
-                    return v;
-                }
-            }
-        };
-        while i < end {
-            ticks += var_length(&mut i);
-            if midi[i] & 0x80 != 0 {
-                status = midi[i];
-                i += 1;
-            }
-            if status == 0xff {
-                i += 1;
-                let size = var_length(&mut i) as usize;
-                i += size;
-                continue;
-            }
-            let (kind, channel) = (status & 0xf0, status & 0x0f);
-            let size = if kind == 0xc0 || kind == 0xd0 { 1 } else { 2 };
-            let beat = ticks as f64 / 480.0;
-            if kind == 0x90 && midi[i + 1] > 0 {
-                notes.push((channel, midi[i], beat, midi[i + 1]));
-            }
-            if kind == 0xb0 {
-                controls.push((channel, midi[i], beat, midi[i + 1]));
-            }
-            i += size;
-        }
-        at = end;
-    }
-    notes.sort_by(|a, b| a.2.total_cmp(&b.2));
-    (notes, controls)
-}
 
 #[test]
 fn trailing_rests_keep_their_time_and_exact_notes_repeat() {
