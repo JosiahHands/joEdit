@@ -9,7 +9,7 @@ joedit setup                     once after installing: adds FFmpeg and brings a
 joedit doctor                    shows what this computer has and how to add what is missing
 ```
 `joedit` is the program in this folder: run it as `./joedit` on macOS and Linux, `.\joedit` on Windows, or `joEdit/joedit` from the folder above. Paths here are written as if you are in this folder.
-`joedit update` updates joEdit to the newest release, keeps your add-ons, models, assets and packs, and runs `setup` (`joedit update --check` only says whether there is one).
+`joedit update` updates joEdit to the newest release, keeps your add-ons, models, assets and packs, and runs `setup` (`joedit update --check` only says whether there is one; `joedit --version` prints `joEdit X.Y.Z`). A joEdit installed by another program that keeps it at one version has a `managed-by.json` next to it: there `update` names that program's update command instead.
 
 ## First run
 1. Run `joedit setup`. The installers and `update` already did; after unzipping a release by hand, run it once. It adds the ffmpeg add-on (video and sound need it) and is quick and offline when everything is in place.

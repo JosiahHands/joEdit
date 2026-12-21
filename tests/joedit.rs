@@ -5,8 +5,8 @@ mod common;
 
 use common::*;
 use joedit::core::shared::{
-    ASSETS, add_on_matches, arch, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, raylib_library, sha256_of, unpack_archive,
-    unpack_asset_zip,
+    ASSETS, VERSION, add_on_matches, arch, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, raylib_library, sha256_of,
+    unpack_archive, unpack_asset_zip,
 };
 use std::fs;
 use std::io::Write;
@@ -431,6 +431,33 @@ fn update_compares_versions() {
     assert!(!is_newer_version("2.2.1", "2.2.1"));
     assert!(!is_newer_version("v2.2.0", "2.2.1"));
     assert!(!is_newer_version("2.2.1-beta", "2.2.1"));
+}
+
+#[test]
+fn version_is_printed_offline() {
+    assert_eq!(ok(&["--version"]).trim(), format!("joEdit {VERSION}"));
+}
+
+#[test]
+fn a_joedit_managed_by_another_program_leaves_updates_to_it() {
+    // A release folder with this program in it, installed and kept at its version by a host program.
+    let home = fake_home("managed");
+    let program = home.join(exe_name("joedit"));
+    if fs::hard_link(env!("CARGO_BIN_EXE_joedit"), &program).is_err() {
+        fs::copy(env!("CARGO_BIN_EXE_joedit"), &program).unwrap();
+    }
+    fs::write(home.join("managed-by.json"), "\u{feff}{\"name\": \"Core Editor\", \"update\": \"core-editor update\"}").unwrap();
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(&program).args(args).env("JOEDIT_HOME", &home).output().unwrap();
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let (code, said) = run(&["update"]);
+    assert_eq!(code, Some(1));
+    let first = said.lines().next().unwrap_or("");
+    assert_eq!(first, "Error: This joEdit is managed by Core Editor, which keeps it at the version it needs: to update, run `core-editor update`.", "{said}");
+    // Looking is still fine (it goes online: without a network it only fails to reach GitHub).
+    let (_, said) = run(&["update", "--check"]);
+    assert!(!said.contains("managed by"), "{said}");
 }
 
 #[test]
