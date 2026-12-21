@@ -1,7 +1,9 @@
-//! Movie: renders a movie.json (scenes incl. canvas, ffmpeg and GPU transitions, text, layers with keyframes, blend
-//! and tracking, fx, an audio mix with ducking, sfx, voiceover, music, captions with speaker colors, looks, beat
-//! sync). Scenes and the finished picture are cached in .joedit-cache/ next to the movie file; --draft renders at
-//! 1/3 size; --sheet writes a contact sheet; the result's check (joedit::cli::check) marks designed stills and silence.
+//! Movie: renders a movie.json (scenes incl. canvas, ffmpeg and GPU transitions, text, layers with keyframes, blend,
+//! crop and tracking, fx, an audio mix with ducking (or kept as given: "master": "none"), sfx, voiceover, music,
+//! captions with speaker colors, looks, beat sync). Scenes and the finished picture are cached in .joedit-cache/ next
+//! to the movie file; --draft renders at 1/3 size; --sheet writes a contact sheet; RenderOptions pick the codec, size,
+//! fps and quality, and a sound file as output renders the sound alone; the result's check (joedit::cli::check) marks
+//! designed stills and silence.
 //!
 //! The movie file is checked as raw JSON (`validate` reports unknown keys and wrong types with hints), then read
 //! into the typed `Movie` for rendering. Each scene is rendered once and cached, so changing one scene only
