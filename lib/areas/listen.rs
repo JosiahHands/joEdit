@@ -166,11 +166,10 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
 }
 
-// Decode any sound to mono numbers between -1 and 1.
+// Decode any sound to mono numbers between -1 and 1, at RATE.
 fn samples(input: &str) -> Result<Vec<f32>> {
     sound::info(input)?; // a clear message when the file has no sound
-    let bytes = run_bytes("ffmpeg", &strings!["-hide_banner", "-loglevel", "error", "-i", input, "-ac", "1", "-ar", RATE, "-f", "f32le", "-"])?;
-    Ok(floats(&bytes))
+    mono_samples(input, RATE, 0.0, None)
 }
 
 // The position of the largest number (the first one if several are equal), like indexOf(Math.max(...values)).
@@ -919,8 +918,8 @@ pub fn subtitle_text(words: &[Word], format: &str, max_chars: usize) -> String {
     format!("{}{}", if format == "vtt" { "WEBVTT\n\n" } else { "" }, text.join("\n"))
 }
 
-// The words of a transcript JSON (none when it has no "words").
-fn transcript_words(transcript: &Value, file: &str) -> Result<Vec<Word>> {
+/// The words of a transcript JSON (none when it has no "words"). file: its name, for errors.
+pub fn transcript_words(transcript: &Value, file: &str) -> Result<Vec<Word>> {
     match transcript.get("words") {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(words) => serde_json::from_value(words.clone()).map_err(|error| anyhow!("{file}: {error}")),
@@ -1075,13 +1074,13 @@ fn language_name(code: &str) -> Option<&'static str> {
     WHISPER_LANGUAGES.iter().find(|(c, _)| *c == code).map(|(_, name)| *name)
 }
 
-// Lock a model to run it (a panic elsewhere does not make it unusable).
-fn lock(session: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> {
+/// Lock a model to run it (a panic elsewhere does not make it unusable).
+pub fn lock(session: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> {
     session.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-// A tensor for ONNX Runtime from a shape and numbers.
-fn tensor<T: ort::value::PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(shape: &[usize], data: Vec<T>) -> Result<DynValue> {
+/// A tensor for ONNX Runtime from a shape and numbers.
+pub fn tensor<T: ort::value::PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(shape: &[usize], data: Vec<T>) -> Result<DynValue> {
     let shape: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
     Ok(Tensor::from_array((shape, data)).map_err(|e| anyhow!("{e}"))?.into_dyn())
 }
@@ -2158,8 +2157,8 @@ impl SoundModel {
     }
 }
 
-// A vector of length 1 (pointing the same way).
-fn unit(vector: &[f32]) -> Vec<f32> {
+/// A vector of length 1 (pointing the same way), so comparing two is just multiplying.
+pub fn unit(vector: &[f32]) -> Vec<f32> {
     let length = vector.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
     let length = if length == 0.0 { 1.0 } else { length };
     vector.iter().map(|&v| (f64::from(v) / length) as f32).collect()

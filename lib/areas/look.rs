@@ -8,12 +8,13 @@
 //! CLI:     joedit look <command> ...
 //! Library: joedit::areas::look::sheet(...)
 
-use crate::areas::{listen, video};
+use crate::areas::listen::{lock, unit};
+use crate::areas::{listen, sound, video};
 use crate::core::shared::*;
 use base64::prelude::{BASE64_STANDARD, Engine};
 use image::RgbaImage;
 use image::imageops::FilterType;
-use ort::session::{Session, SessionInputValue};
+use ort::session::SessionInputValue;
 use ort::value::{DynValue, Tensor};
 use sha2::{Digest, Sha256};
 use skia_safe::{Canvas, Paint, PaintStyle, Rect};
@@ -21,12 +22,11 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock};
 use std::time::{Instant, UNIX_EPOCH};
 
 const PICTURE_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic"];
 const VIDEO_FILES: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "avi"];
-const SOUND_FILES: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff"];
 
 fn is_picture(path: &str) -> bool {
     has_extension(path, PICTURE_FILES)
@@ -37,7 +37,7 @@ fn is_video(path: &str) -> bool {
 }
 
 fn is_sound(path: &str) -> bool {
-    has_extension(path, SOUND_FILES)
+    has_extension(path, sound::SOUND_FILES)
 }
 
 // The file name of a path ("clips/a.mp4" → "a.mp4").
@@ -498,11 +498,6 @@ fn planes(rgb: &[u8], mean: [f64; 3], std: [f64; 3]) -> Vec<f32> {
     out
 }
 
-// A model's session, ready to run (only one run at a time).
-fn lock(session: &Mutex<Session>) -> MutexGuard<'_, Session> {
-    session.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 // The values of one output as numbers, with its shape.
 fn output_numbers(outputs: &ort::session::SessionOutputs, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
     let value = outputs.get(name).with_context(|| format!("The model gave no \"{name}\"."))?;
@@ -542,13 +537,6 @@ fn token_ids(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<Vec<i64>> 
 // the same thing point the same way. score = sigmoid(similarity * SCALE + BIAS), SigLIP 2's own trained values.
 const SIGLIP_SCALE: f64 = 112.6689;
 const SIGLIP_BIAS: f64 = -16.7717;
-
-// Make a vector length 1, so comparing two is just multiplying.
-fn unit(vector: &[f32]) -> Vec<f32> {
-    let length = vector.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>().sqrt();
-    let length = if length == 0.0 { 1.0 } else { length };
-    vector.iter().map(|v| (f64::from(*v) / length) as f32).collect()
-}
 
 /// SigLIP vectors of pictures, one each. With cache_file, vectors are saved and reused when the same pictures
 /// are searched again.

@@ -1978,7 +1978,8 @@ pub fn info(input: &str) -> Result<SoundInfo> {
     })
 }
 
-const SOUND_FILES: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff", "wma"];
+/// Sound file extensions.
+pub const SOUND_FILES: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff", "wma"];
 
 // Run a sound edit: `filter` on the first sound track. A video keeps its picture: copied as it is (no slow
 // re-encode, no quality loss) when the output's container takes it, encoded when it does not (.webm needs VP9),

@@ -3,6 +3,7 @@
 //! Runtime). Movies use it for "voiceover".
 //! Kokoro reads sounds (phonemes), which eSpeak NG makes from the text (the pure Rust `espeak-ng` crate).
 
+use crate::areas::listen::{lock, mono_samples, tensor};
 use crate::core::shared::*;
 
 /// Kokoro voices. The first letter is the language (a = American English, b = British English,
@@ -505,7 +506,7 @@ fn kokoro_generate(sounds: &str, voice: &str, speed: f64) -> Result<Vec<f32>> {
     let row = 256 * (ids.len() - 2).min(509);
     let Some(style) = styles.get(row..row + 256) else { bail!("The Kokoro voice {voice} is damaged. Add it again with: {CLI} install kokoro") };
     let session = kokoro_model()?;
-    let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+    let mut session = lock(&session);
     let length = ids.len();
     let inputs = ort::inputs![
         "input_ids" => Tensor::from_array(([1, length], ids))?,
@@ -755,7 +756,7 @@ pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64
     let models = clone_models()?;
     let load_seconds = started.elapsed().as_secs_f64();
     let started = std::time::Instant::now();
-    let (speech, cut_short) = chatterbox(&models, &sound_samples(sample, 24000)?, text, emotion as f32, pace as f32)?;
+    let (speech, cut_short) = chatterbox(&models, &mono_samples(sample, 24000, 0.0, None)?, text, emotion as f32, pace as f32)?;
     with_temp_dir(|folder| {
         let raw = file_in(folder, "speech.wav");
         crate::areas::sound::write_wav(&raw, &[speech], 24000)?;
@@ -867,23 +868,6 @@ fn clone_decoder() -> Result<Model> {
             .map_err(|e| anyhow!("Could not load {}: {e}", file.display()))?;
         Ok(std::sync::Mutex::new(session))
     })
-}
-
-// A sound's samples: mono, at this rate.
-fn sound_samples(input: &str, rate: u32) -> Result<Vec<f32>> {
-    let bytes = run_bytes("ffmpeg", &strings!["-hide_banner", "-loglevel", "error", "-i", input, "-vn", "-ac", "1", "-ar", rate, "-f", "f32le", "-"])?;
-    Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
-}
-
-// Lock a model to run it (a panic elsewhere does not make it unusable).
-fn lock(model: &Model) -> std::sync::MutexGuard<'_, ort::session::Session> {
-    model.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-// A tensor for ONNX Runtime.
-fn tensor<T: ort::value::PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(shape: &[usize], data: Vec<T>) -> Result<ort::value::DynValue> {
-    let shape: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
-    Ok(ort::value::Tensor::from_array((shape, data))?.into_dyn())
 }
 
 // The text the way Chatterbox cleans it (its punc_norm): a capital first letter, single spaces, plain punctuation,
@@ -1063,7 +1047,7 @@ fn chatterbox(models: &CloneModels, sample: &[f32], text: &str, emotion: f32, pa
 
 // Perth's inaudible watermark on a sound file: answers its samples at 32 kHz.
 fn watermark(models: &CloneModels, input: &str) -> Result<Vec<f32>> {
-    let sound = sound_samples(input, WATERMARK_RATE)?;
+    let sound = mono_samples(input, WATERMARK_RATE, 0.0, None)?;
     let mut session = lock(&models.watermark);
     let outputs = session.run(ort::inputs!["audio" => tensor(&[sound.len()], sound)?])?;
     Ok(outputs["audio_marked"].try_extract_tensor::<f32>()?.1.to_vec())
@@ -1072,7 +1056,7 @@ fn watermark(models: &CloneModels, input: &str) -> Result<Vec<f32>> {
 /// How sure Perth is (0..1) that a sound carries its watermark (every voice clone does): about 1 when it does.
 pub fn watermark_score(input: &str) -> Result<f64> {
     let detector = onnx_model("watermark", "perth_detect.onnx")?;
-    let sound = sound_samples(input, WATERMARK_RATE)?;
+    let sound = mono_samples(input, WATERMARK_RATE, 0.0, None)?;
     let mut session = lock(&detector);
     let outputs = session.run(ort::inputs!["audio" => tensor(&[sound.len()], sound)?])?;
     Ok(f64::from(outputs["score"].try_extract_tensor::<f32>()?.1[0]))
@@ -1091,7 +1075,7 @@ const PIECE: usize = 343_980;
 fn separate(music: &[Vec<f32>]) -> Result<Vec<Vec<Vec<f32>>>> {
     let length = music[0].len();
     let model = onnx_model("stems", "htdemucs_fp16weights.onnx")?;
-    let mut session = model.lock().unwrap_or_else(|e| e.into_inner());
+    let mut session = lock(&model);
     // Normalize by the whole song's mono level (Demucs' separate_tensor).
     let mono = |i: usize| (f64::from(music[0][i]) + f64::from(music[1][i])) / 2.0;
     let mean = (0..length).map(mono).sum::<f64>() / length as f64;
