@@ -24,6 +24,8 @@ Then paste this into your AI CLI, from the folder that holds `joEdit/`:
 Read joEdit/AGENTS.md and follow its first run: ask me what I make, then add only what that needs. Ask me before large downloads.
 ```
 
+**From another program** that installs one exact joEdit: download its zip from `releases/download/vX.Y.Z/`, check it against that release's `SHA256SUMS`, unzip it, put a `managed-by.json` next to the program (`{"name": "Core Editor", "update": "core-editor update"}`: `joedit update` then points to your update instead of replacing your version) and run `joedit setup`. `joedit --version` prints `joEdit X.Y.Z` offline, and `joedit jobs list` gives each background job's progress as JSON.
+
 And ask for what you want:
 - "Turn `talk.mp4` into a 9:16 clip with the ums and pauses cut and karaoke captions."
 - "Make a 30 second explainer with a voice-over, music, an animated chart and a 3D title."
