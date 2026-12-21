@@ -4709,10 +4709,6 @@ fn part_fx(fx: &PartFxSetting) -> PartFx {
     }
 }
 
-fn amp_names() -> String {
-    AMPS.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ")
-}
-
 // Add an effect to the end of a chain of Web Audio nodes.
 fn link(chain: &mut Vec<Box<dyn AudioNode>>, node: Box<dyn AudioNode>) {
     if let Some(last) = chain.last() {
@@ -4749,19 +4745,14 @@ fn distort(ctx: &OfflineAudioContext, chain: &mut Vec<Box<dyn AudioNode>>, drive
 fn part_effects(channels: &[Vec<f32>], fx: &PartFxSetting, seconds: f64, seed: f64) -> Result<sound::Channels> {
     let effects = part_fx(fx);
     let amp = match effects.amp.as_deref() {
-        Some(name) => Some(&AMPS.iter().find(|(n, _)| *n == name).ok_or_else(|| anyhow!("Unknown amp \"{name}\". Amps: {}", amp_names()))?.1),
+        Some(name) => Some(&AMPS.iter().find(|(n, _)| *n == name).ok_or_else(|| anyhow!("Unknown amp \"{name}\". Amps: {}", AMPS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")))?.1),
         None => None,
     };
-    if let Some(eq) = &effects.eq {
-        for (band, gain) in [("low", eq.low), ("mid", eq.mid), ("high", eq.high)] {
-            if let Some(gain) = gain.filter(|g| g.abs() > 24.0) {
-                bail!("fx.eq takes \"low\", \"mid\" and \"high\" in dB, from -24 to 24 (got {band}: {}).", js(gain));
-            }
-        }
-    }
-    if let Some(reverb) = effects.reverb.as_deref().filter(|r| sound::room(r).is_none()) {
-        bail!("Unknown reverb \"{reverb}\". Rooms: {}", sound::room_names().join(", "));
-    }
+    // (fx.eq was checked with the score: check_eq.)
+    let room = match effects.reverb.as_deref() {
+        Some(name) => Some(sound::room(name).ok_or_else(|| anyhow!("Unknown reverb \"{name}\". Rooms: {}", sound::room_names().join(", ")))?),
+        None => None,
+    };
     let extra = effects.drive.unwrap_or(0.0).clamp(0.0, 1.0);
     let mut result = sound::render_audio(seconds, |ctx| {
         let mut source = ctx.create_buffer_source();
@@ -4786,13 +4777,13 @@ fn part_effects(channels: &[Vec<f32>], fx: &PartFxSetting, seconds: f64, seed: f
         let destination = ctx.destination();
         let last = chain.last().expect("the sound");
         last.connect(&destination);
-        if let Some(reverb) = effects.reverb.as_deref() {
-            let mut room = ctx.create_convolver();
-            room.set_buffer(sound::audio_buffer(ctx, &space_echo(sound::room(reverb).ok_or_else(|| anyhow!("Unknown reverb \"{reverb}\""))?, seed)));
+        if let Some(room) = room {
+            let mut echo = ctx.create_convolver();
+            echo.set_buffer(sound::audio_buffer(ctx, &space_echo(room, seed)));
             let wet = ctx.create_gain();
             wet.gain().set_value(effects.mix.unwrap_or(0.2) as f32);
-            last.connect(&room);
-            room.connect(&wet);
+            last.connect(&echo);
+            echo.connect(&wet);
             wet.connect(&destination);
         }
         Ok(())
@@ -5153,7 +5144,7 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
     let stems = stems.filter(|folder| !folder.is_empty());
     let mut raw = read_json(score_file)?;
     let lint = lint_keys(&raw);
-    let midi_only = Regex::new(r"(?i)\.midi?$")?.is_match(output);
+    let midi_only = has_extension(output, &["mid", "midi"]);
     if midi_only {
         // A .mid file is just the notes: the master and the part effects are not used, so they are not checked
         // (an amp still says which guitar program a plucked part is).
