@@ -2049,75 +2049,12 @@ pub fn draw_text(canvas: &Canvas, text: &str, x: f64, y: f64, style: &TextStyle)
     Ok(Size { width, height })
 }
 
-/// A CSS color as RGBA bytes: "#RGB", "#RGBA", "#RRGGBB", "#RRGGBBAA", "rgb(…)", "rgba(…)", "hsl(…)", "hsla(…)",
-/// "transparent" or a CSS name ("white", "gold" ...).
+/// A CSS color as RGBA bytes: a name ("white", "gold" ...), "#RGB", "#RGBA", "#RRGGBB", "#RRGGBBAA", "rgb(…)",
+/// "rgba(…)", "hsl(…)", "transparent" and the rest of CSS Color 4.
 pub fn color_rgba(text: &str) -> Result<[u8; 4]> {
     let text = text.trim().to_lowercase();
-    let bad = || anyhow!("Unknown color \"{text}\". Use a name (white), #RRGGBB, #RRGGBBAA or rgba(r, g, b, a).");
-    if let Some(hex) = text.strip_prefix('#') {
-        let digits: Vec<u8> = hex.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>().ok_or_else(bad)?;
-        let byte = |i: usize| digits[i] * 16 + digits[i + 1];
-        return match digits.len() {
-            3 => Ok([digits[0] * 17, digits[1] * 17, digits[2] * 17, 255]),
-            4 => Ok([digits[0] * 17, digits[1] * 17, digits[2] * 17, digits[3] * 17]),
-            6 => Ok([byte(0), byte(2), byte(4), 255]),
-            8 => Ok([byte(0), byte(2), byte(4), byte(6)]),
-            _ => Err(bad()),
-        };
-    }
-    if text == "transparent" {
-        return Ok([0, 0, 0, 0]);
-    }
-    if let Some(open) = text.find('(') {
-        let (name, inside) = (text[..open].trim(), text[open + 1..].trim_end_matches(')'));
-        let parts: Vec<&str> = inside.split([',', ' ', '/']).map(str::trim).filter(|p| !p.is_empty()).collect();
-        if parts.len() < 3 {
-            return Err(bad());
-        }
-        let number = |part: &str, full: f64| -> Result<f64> {
-            let value = js_number(part.trim_end_matches(['%', 'g', 'd', 'e']).trim_end_matches("deg"));
-            if value.is_nan() {
-                return Err(bad());
-            }
-            Ok(if part.ends_with('%') { value / 100.0 * full } else { value })
-        };
-        let alpha = match parts.get(3) {
-            Some(part) => number(part, 1.0)?.clamp(0.0, 1.0),
-            None => 1.0,
-        };
-        let byte = |v: f64| js_round(v.clamp(0.0, 255.0)) as u8;
-        let a = byte(alpha * 255.0);
-        return match name {
-            "rgb" | "rgba" => Ok([byte(number(parts[0], 255.0)?), byte(number(parts[1], 255.0)?), byte(number(parts[2], 255.0)?), a]),
-            "hsl" | "hsla" => {
-                let (h, s, l) = (number(parts[0], 360.0)?.rem_euclid(360.0) / 360.0, number(parts[1], 1.0)?, number(parts[2], 1.0)?);
-                let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
-                let p = 2.0 * l - q;
-                let channel = |mut t: f64| {
-                    t = t.rem_euclid(1.0);
-                    let v = if t < 1.0 / 6.0 {
-                        p + (q - p) * 6.0 * t
-                    } else if t < 0.5 {
-                        q
-                    } else if t < 2.0 / 3.0 {
-                        p + (q - p) * (2.0 / 3.0 - t) * 6.0
-                    } else {
-                        p
-                    };
-                    byte(v * 255.0)
-                };
-                Ok([channel(h + 1.0 / 3.0), channel(h), channel(h - 1.0 / 3.0), a])
-            }
-            _ => Err(bad()),
-        };
-    }
-    let mut words = CSS_COLORS.split_whitespace();
-    while let (Some(name), Some(hex)) = (words.next(), words.next()) {
-        if name == text {
-            return color_rgba(&format!("#{hex}"));
-        }
-    }
-    Err(bad())
+    let color = csscolorparser::parse(&text).map_err(|_| anyhow!("Unknown color \"{text}\". Use a name (white), #RRGGBB, #RRGGBBAA or rgba(r, g, b, a)."))?;
+    Ok(color.to_rgba8())
 }
 
 /// A CSS color as a Skia color (see `color_rgba`).
@@ -2125,28 +2062,6 @@ pub fn parse_color(text: &str) -> Result<Color> {
     let [r, g, b, a] = color_rgba(text)?;
     Ok(Color::from_argb(a, r, g, b))
 }
-
-// The CSS named colors.
-const CSS_COLORS: &str = "aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc bisque ffe4c4 \
-black 000000 blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 \
-chocolate d2691e coral ff7f50 cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b darkcyan 008b8b \
-darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkgrey a9a9a9 darkkhaki bdb76b darkmagenta 8b008b darkolivegreen 556b2f \
-darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f darkslateblue 483d8b darkslategray 2f4f4f \
-darkslategrey 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff dimgray 696969 dimgrey 696969 \
-dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 forestgreen 228b22 fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 \
-goldenrod daa520 gray 808080 green 008000 greenyellow adff2f grey 808080 honeydew f0fff0 hotpink ff69b4 indianred cd5c5c indigo 4b0082 \
-ivory fffff0 khaki f0e68c lavender e6e6fa lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 \
-lightcyan e0ffff lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 lightgrey d3d3d3 lightpink ffb6c1 lightsalmon ffa07a \
-lightseagreen 20b2aa lightskyblue 87cefa lightslategray 778899 lightslategrey 778899 lightsteelblue b0c4de lightyellow ffffe0 lime 00ff00 \
-limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumaquamarine 66cdaa mediumblue 0000cd mediumorchid ba55d3 \
-mediumpurple 9370db mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc \
-mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 moccasin ffe4b5 navajowhite ffdead navy 000080 \
-oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 orangered ff4500 orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 \
-paleturquoise afeeee palevioletred db7093 papayawhip ffefd5 peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd powderblue b0e0e6 \
-purple 800080 rebeccapurple 663399 red ff0000 rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 \
-seagreen 2e8b57 seashell fff5ee sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 slategrey 708090 \
-snow fffafa springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee \
-wheat f5deb3 white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32";
 
 // ---------- Arguments ----------
 
