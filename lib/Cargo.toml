@@ -48,6 +48,8 @@ rustfft = "6.4.1"
 rustysynth = { path = "libs/rustysynth" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+# music: the JSON path of a score value that does not read ("sections[0].energy: invalid type ...").
+serde_path_to_error = "0.1.20"
 sha2 = "0.11.3"
 skia-safe = { version = "0.158.0", features = ["textlayout"] }
 sysinfo = "0.39.6"

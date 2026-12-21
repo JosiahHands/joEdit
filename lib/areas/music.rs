@@ -5474,61 +5474,13 @@ impl Issue {
 }
 
 // The score from its JSON. A value of the wrong type is explained with its path ("sections[0].energy: invalid
-// type: string "high", expected f64"): serde names the type, so the key that fails is found by leaving keys out.
+// type: string "high", expected f64").
 fn score_from(file: &str, raw: Value) -> Result<Score> {
-    match serde_json::from_value::<Score>(raw.clone()) {
-        Ok(score) => Ok(score),
-        Err(error) => {
-            let path = error_path(&raw).map(|p| format!("{p}: ")).unwrap_or_default();
-            bail!("{file}: {path}{error}")
-        }
-    }
-}
-
-// The key whose value a score cannot read: the first one without which it reads (inside tracks, sections and
-// objects, the field).
-fn error_path(raw: &Value) -> Option<String> {
-    let reads = |v: &Value| serde_json::from_value::<Score>(v.clone()).is_ok();
-    let without = |path: &[&str], n: Option<usize>, field: &str| -> Value {
-        let mut copy = raw.clone();
-        let mut at = &mut copy;
-        for key in path {
-            at = &mut at[*key];
-        }
-        if let Some(n) = n {
-            at = &mut at[n];
-        }
-        if let Some(fields) = at.as_object_mut() {
-            fields.shift_remove(field);
-        }
-        copy
-    };
-    for (key, value) in raw.as_object()? {
-        if !reads(&without(&[], None, key)) {
-            continue;
-        }
-        match value {
-            Value::Array(items) => {
-                for (n, item) in items.iter().enumerate() {
-                    for field in item.as_object().into_iter().flatten().map(|(f, _)| f) {
-                        if reads(&without(&[key], Some(n), field)) {
-                            return Some(format!("{key}[{n}].{field}"));
-                        }
-                    }
-                }
-            }
-            Value::Object(fields) => {
-                for field in fields.keys() {
-                    if reads(&without(&[key], None, field)) {
-                        return Some(format!("{key}.{field}"));
-                    }
-                }
-            }
-            _ => {}
-        }
-        return Some(key.clone());
-    }
-    None
+    serde_path_to_error::deserialize(raw).map_err(|error| {
+        let path = error.path().to_string();
+        let path = if path == "." { String::new() } else { format!("{path}: ") };
+        anyhow!("{file}: {path}{}", error.inner())
+    })
 }
 
 // Keys a score does not know (usually a typo: "volum", "melodie"), with their JSON path.
