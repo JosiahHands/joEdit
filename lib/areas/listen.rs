@@ -1,4 +1,5 @@
-//! Listen: lets the agent hear results. Waveform and spectrum pictures, loudness, silences, beats, tonal balance,
+//! Listen: lets the agent hear results. `hear` describes one sound in one answer (words, loudness, silences, beats,
+//! and speech, music, silence or noise stretch by stretch). Waveform and spectrum pictures, loudness, silences, beats, tonal balance,
 //! energy, transcripts (Whisper via ONNX Runtime, also straight to .srt/.vtt), subtitles, sound search (CLAP)
 //! and who speaks when (WavLM).
 //! Works on audio files and on the sound of video files.
@@ -2275,6 +2276,165 @@ pub fn sound_tags(input: &str, window: f64) -> Result<Vec<SoundTag>> {
     Ok(tags.into_iter().map(|(label, moments)| SoundTag { label: label.to_string(), moments }).collect())
 }
 
+// ---------- Hear: everything about one sound ----------
+
+// What hear names each stretch of sound after, and the kind each belongs to.
+const HEAR_LABELS: &[(&str, &str)] = &[
+    ("speech", "speech"), ("a person talking", "speech"), ("music", "music"), ("singing", "music"), ("a song with drums and instruments", "music"),
+    ("noise", "noise"), ("a beep or a tone", "noise"), ("hum", "noise"), ("laughter", "noise"), ("applause", "noise"), ("crowd", "noise"),
+    ("dog barking", "noise"), ("birds", "noise"), ("car engine", "noise"), ("siren", "noise"), ("wind", "noise"), ("rain", "noise"),
+    ("water", "noise"), ("explosion", "noise"), ("footsteps", "noise"), ("door knock", "noise"), ("bell", "noise"), ("phone ringing", "noise"),
+    ("typing", "noise"),
+];
+
+// One stretch hear describes: its kind (speech, music, silence, noise, or "sound" without the sounds model) and what
+// it sounds like most ("" when not known).
+struct Stretch {
+    start: f64,
+    end: f64,
+    kind: &'static str,
+    label: &'static str,
+}
+
+// What can be heard in every `window` seconds: silence where the silences cover most of it, otherwise speech, music
+// or noise from the CLAP sounds model ("sound" without it). The sound is read a minute or so at a time, so a long
+// recording never sits in memory whole.
+fn hear_windows(input: &str, duration: f64, window: f64, quiet: &[Silence], clap: bool) -> Result<Vec<Stretch>> {
+    let model = if clap { Some(sound_model()?) } else { None };
+    let labels = match &model {
+        Some(model) => HEAR_LABELS.iter().map(|(label, _)| model.words_vector(label)).collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    let (mut audio, mut audio_start) = (Vec::new(), 0.0); // the part read, from audio_start seconds
+    let mut heard = Vec::new();
+    let mut start = 0.0;
+    while start < duration - 0.05 {
+        // A last piece under half a window joins the one before.
+        let end = if duration - (start + window) < window / 2.0 { duration } else { start + window };
+        let silent: f64 = quiet.iter().map(|s| (s.end.min(end) - s.start.max(start)).max(0.0)).sum();
+        let mut piece = Stretch { start: round(start), end: round(end), kind: "sound", label: "" };
+        if silent >= (end - start) * 0.8 {
+            piece.kind = "silence";
+        } else if let Some(model) = &model {
+            if start < audio_start || end > audio_start + audio.len() as f64 / 48000.0 + 0.01 {
+                audio_start = start;
+                audio = mono_samples(input, 48000, start, Some(duration.min(start + (window * 30.0).max(60.0) + window)))?;
+            }
+            let from = (((start - audio_start) * 48000.0) as usize).min(audio.len());
+            let to = (((end - audio_start) * 48000.0) as usize).clamp(from, audio.len());
+            if to - from > 4800 {
+                let vector = model.sound_vector(&audio[from..to])?;
+                let scores: Vec<f64> = labels.iter().map(|l| similarity(l, &vector)).collect();
+                (piece.label, piece.kind) = HEAR_LABELS[index_of_max(&scores)];
+            }
+        }
+        heard.push(piece);
+        if end >= duration {
+            break;
+        }
+        start += window;
+    }
+    Ok(heard)
+}
+
+/// Everything joEdit can hear in one sound (or a video's sound), in one answer, so an agent knows what is said and
+/// played when without listening: the words with their times (when the whisper model is installed and there is
+/// speech), loudness, silences, beats and tempo, and which stretches are speech, music, silence or noise (the sounds
+/// model). A waveform picture and the words file go into one folder (look::run_folder). window: seconds per stretch
+/// named (None = 2 s, longer for sounds over 20 minutes). Answers { file, folder, duration, wave, loudness, silences,
+/// beats, every, sounds, shares, transcript?, notUsed? }.
+pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<Answer> {
+    let Ok(info) = sound::info(&require_file(input)?) else {
+        bail!("{input} has no sound. For its picture, use: {CLI} look watch");
+    };
+    let duration = info.duration;
+    let folder = crate::areas::look::run_folder("listen", input, output)?;
+    let wave_file = file_in(&folder, "wave.png");
+    wave(input, &wave_file, 1200, 240)?;
+    let level = loudness(input)?;
+    let quiet = silences(input, -35.0, 0.5)?.silences;
+    let mut out = json!({ "file": input, "folder": folder, "duration": round(duration), "wave": wave_file, "loudness": level, "silences": quiet });
+    // The beat: every beat time only while the list stays short. The beat tracker carries the pulse on through
+    // silence: beats there are left out.
+    out["beats"] = match beats(input, 4) {
+        Err(error) => json!({ "note": error.to_string() }),
+        Ok(mut beat) => {
+            let heard = |time: &f64| !quiet.iter().any(|s| *time >= s.start && *time < s.end);
+            beat.beats.retain(heard);
+            beat.downbeats.retain(heard);
+            (beat.count, beat.bars) = (beat.beats.len(), beat.downbeats.len());
+            let mut found = json!(beat);
+            if beat.count > 120 {
+                let fields = found.as_object_mut().expect("beats are an object");
+                fields.shift_remove("beats");
+                fields.shift_remove("downbeats");
+                fields.insert("first".into(), json!(beat.beats[..8]));
+                fields.insert("more".into(), json!(format!("{} beats: {CLI} listen beats gives every time", beat.count)));
+            }
+            found
+        }
+    };
+    // Speech, music, silence and noise, stretch by stretch.
+    let mut missing = Vec::new();
+    let clap = is_model_installed("sounds");
+    if !clap {
+        missing.push("sounds");
+    }
+    let window = window.filter(|w| *w > 0.0).unwrap_or((duration / 600.0).max(2.0));
+    let heard = hear_windows(input, duration, window, &quiet, clap)?;
+    // Neighbours of the same kind join; the label is what most of it sounds like. Seconds of each kind are counted
+    // (without the sounds model only silence and sound).
+    let kinds: &[&str] = if clap { &["speech", "music", "silence", "noise"] } else { &["silence", "sound"] };
+    let mut seconds = vec![0.0; kinds.len()];
+    let mut runs = Vec::new();
+    for run in heard.chunk_by(|a, b| a.kind == b.kind) {
+        let (first, last) = (&run[0], &run[run.len() - 1]);
+        let mut counts: IndexMap<&str, f64> = IndexMap::new();
+        for piece in run.iter().filter(|p| !p.label.is_empty()) {
+            *counts.entry(piece.label).or_default() += piece.end - piece.start;
+        }
+        let mut entry = json!({ "start": first.start, "end": last.end, "kind": first.kind });
+        if let Some((label, _)) = counts.iter().fold(None, |best: Option<(&&str, &f64)>, c| if best.is_none_or(|b| c.1 > b.1) { Some(c) } else { best }) {
+            entry["sounds"] = json!(label);
+        }
+        runs.push(entry);
+        if let Some(k) = kinds.iter().position(|kind| *kind == first.kind) {
+            seconds[k] += last.end - first.start;
+        }
+    }
+    out["every"] = json!(round(window));
+    out["sounds"] = json!(runs);
+    let shares: Map<String, Value> = kinds.iter().zip(&seconds).map(|(kind, s)| (kind.to_string(), json!(if duration > 0.0 { round_to(s / duration, 2) } else { 0.0 }))).collect();
+    out["shares"] = json!(shares);
+    // The words, only where there can be speech (speech-to-text "hears" words in hum and music).
+    if !is_model_installed("whisper") {
+        missing.push("whisper");
+    } else {
+        let speech: f64 = if clap { heard.iter().filter(|p| p.kind == "speech" || p.label == "singing").map(|p| p.end - p.start).sum() } else { duration };
+        out["transcript"] = if level.lufs < -40.0 {
+            json!({ "skipped": format!("too quiet for speech ({} LUFS)", level.lufs) })
+        } else if speech == 0.0 {
+            json!({ "skipped": "no speech or singing heard (sounds model)" })
+        } else {
+            let words_file = file_in(&folder, "words.json");
+            let said = transcribe(input, &words_file, "base", "")?;
+            let segments: Vec<Value> = read_json(&words_file)?["segments"].as_array().into_iter().flatten().take(400).cloned().collect();
+            let mut transcript = json!({ "language": said.language, "words": said.words, "segments": segments, "file": words_file });
+            if let Some(note) = said.note {
+                transcript["note"] = json!(note);
+            }
+            if said.words == 1 {
+                transcript["note"] = json!("Only one word: over music or noise it may be the speech model hearing things.");
+            }
+            transcript
+        };
+    }
+    if !missing.is_empty() {
+        out["notUsed"] = json!(format!("AI models not installed (their parts are left out): {}. Add with: {CLI} install <name>", missing.join(", ")));
+    }
+    answer(out)
+}
+
 // ---------- Who speaks when ----------
 
 // One voice fingerprint (WavLM x-vector, length 1) for a stretch of 16 kHz speech.
@@ -2444,6 +2604,19 @@ pub fn speakers(input: &str, output: &str, options: &SpeakersOptions) -> Result<
 
 pub fn commands() -> Commands {
     Commands::from([
+        (
+            "hear",
+            Command::new(
+                "hear <sound|video> [--output folder] [--window 2]  (everything about one sound: words with times, loudness, silences, beats and bpm, and which stretches are speech, music, silence or noise)",
+                |a| {
+                    let window = a.number("window")?;
+                    if window.is_some_and(|w| w < 0.0) {
+                        bail!("--window is seconds, more than 0.");
+                    }
+                    hear(a.arg(0), a.flag("output"), window)
+                },
+            ),
+        ),
         (
             "wave",
             Command::new("wave <sound> <output.png> [--width 1200] [--height 240]", |a| {

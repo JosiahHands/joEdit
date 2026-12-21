@@ -1,8 +1,10 @@
 //! Look: lets the agent see results. Contact sheets and strips, scene cuts, picture comparison, colors,
 //! search by meaning (SigLIP 2), objects and tracking (D-FINE), faces (YuNet), reading text (Florence-2)
-//! and a one-file index of a folder of footage. AI models run with ONNX Runtime from .models/.
+//! a one-file index of a folder of footage, and watch: everything about one video in one answer. AI models run with
+//! ONNX Runtime from .models/.
 //!
-//! An agent cannot watch a video, but it can read a contact sheet.
+//! An agent cannot watch a video, but it can read `look watch`: the shots, how much moves each second, text, things
+//! and faces with their times, and a contact sheet and close-up strips to read.
 //! CLI:     joedit look <command> ...
 //! Library: joedit::areas::look::sheet(...)
 
@@ -1575,6 +1577,18 @@ pub fn same_picture(a: &[u8], b: &[u8], width: u32, height: u32) -> bool {
 /// The parts of a footage index.
 pub const INDEX_PARTS: &[&str] = &["cuts", "colors", "things", "faces", "text", "speech", "sounds"];
 
+// The AI model a part needs (None: it needs none).
+fn part_model(part: &str) -> Option<&'static str> {
+    match part {
+        "things" => Some("objects"),
+        "faces" => Some("faces"),
+        "text" => Some("read"),
+        "speech" => Some("whisper"),
+        "sounds" => Some("sounds"),
+        _ => None,
+    }
+}
+
 static LETTER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\p{L}").expect("regex"));
 
 // Text worth keeping: at least 3 letters (the text model also "reads" patterns in gravel or leaves).
@@ -1590,8 +1604,9 @@ fn moments_of(value: &Value) -> Vec<[f64; 2]> {
 // Everything joEdit can tell about one file, using the AI models that are installed.
 // Guesses the models make on weak evidence are left out: text seen in only one check of a video, things seen
 // in only one check, and speech in sound that is too quiet (or, with the sounds model, does not sound like speech).
-fn index_file(file: &str, every: f64, cache: &Path, parts: &[String]) -> Result<Map<String, Value>> {
-    let want = |part: &str, model: Option<&str>| parts.iter().any(|p| p == part) && model.is_none_or(is_model_installed);
+// with_sound: false leaves out loudness and speech (watch asks only what a video looks like; loudness decodes all of it).
+fn index_file(file: &str, every: f64, cache: &Path, parts: &[String], with_sound: bool) -> Result<Map<String, Value>> {
+    let want = |part: &str| parts.iter().any(|p| p == part) && part_model(part).is_none_or(is_model_installed);
     let kind = if is_picture(file) { "picture" } else if is_video(file) { "video" } else { "sound" };
     let mut entry = Map::new();
     entry.insert("kind".into(), json!(kind));
@@ -1602,7 +1617,7 @@ fn index_file(file: &str, every: f64, cache: &Path, parts: &[String]) -> Result<
             entry.insert("width".into(), json!(details.width));
             entry.insert("height".into(), json!(details.height));
             entry.insert("fps".into(), json!(details.fps));
-            if want("cuts", None) {
+            if want("cuts") {
                 entry.insert("cuts".into(), json!(scenes(file, 0.3)?.cuts));
             }
         }
@@ -1620,10 +1635,10 @@ fn index_file(file: &str, every: f64, cache: &Path, parts: &[String]) -> Result<
     let checks = ObjectsOptions { every: Some(every), ..Default::default() };
     // What it looks like.
     if kind != "sound" {
-        if want("colors", None) {
+        if want("colors") {
             entry.insert("colors".into(), json!(palette(file, 5)?.into_iter().map(|c| c.hex).collect::<Vec<_>>()));
         }
-        if want("things", Some("objects")) {
+        if want("things") {
             let found = objects(file, &checks)?;
             // The same shape for pictures and videos: [{label, most, moments?}] (most: how many at once).
             let things = if kind == "picture" {
@@ -1644,7 +1659,7 @@ fn index_file(file: &str, every: f64, cache: &Path, parts: &[String]) -> Result<
             };
             entry.insert("things".into(), things);
         }
-        if want("faces", Some("faces")) {
+        if want("faces") {
             let found = faces(file, &checks)?;
             let faces = if kind == "picture" {
                 json!({ "most": found["count"].as_u64().unwrap_or(0) })
@@ -1654,7 +1669,7 @@ fn index_file(file: &str, every: f64, cache: &Path, parts: &[String]) -> Result<
             };
             entry.insert("faces".into(), faces);
         }
-        if want("text", Some("read")) {
+        if want("text") {
             let found = read(file, every, None)?;
             let text = if kind == "picture" {
                 let lines: Vec<&str> = found["lines"].as_array().into_iter().flatten().filter_map(|l| l["text"].as_str()).filter(|t| looks_like_text(t)).collect();
@@ -1676,14 +1691,14 @@ fn index_file(file: &str, every: f64, cache: &Path, parts: &[String]) -> Result<
         }
     }
     // What it sounds like.
-    if kind == "sound" || details.as_ref().is_some_and(|d| d.has_audio) {
+    if with_sound && (kind == "sound" || details.as_ref().is_some_and(|d| d.has_audio)) {
         let lufs = listen::loudness(file)?.lufs;
         entry.insert("lufs".into(), json!(lufs));
-        let sounds = if want("sounds", Some("sounds")) { Some(listen::sound_tags(file, 4.0)?) } else { None };
+        let sounds = if want("sounds") { Some(listen::sound_tags(file, 4.0)?) } else { None };
         if let Some(sounds) = &sounds {
             entry.insert("sounds".into(), json!(sounds));
         }
-        if want("speech", Some("whisper")) {
+        if want("speech") {
             // Speech-to-text "hears" words in wind and hum, so it only runs when there can be speech.
             let heard_speech = sounds.as_ref().is_none_or(|sounds| sounds.iter().any(|s| s.label == "speech" || s.label == "singing"));
             let speech = if lufs < -40.0 {
@@ -1768,7 +1783,7 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         record.insert("modified".into(), json!(modified));
         record.insert("every".into(), json!(every));
         record.insert("parts".into(), json!(parts_key));
-        match index_file(&path, every, &cache, &parts) {
+        match index_file(&path, every, &cache, &parts, true) {
             Ok(entry) => record.extend(entry),
             Err(error) => {
                 record.insert("error".into(), json!(error.to_string()));
@@ -1779,20 +1794,166 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         fs::write(&target, json_indent1(&json!({ "folder": resolved, "files": files })))?; // saved after each file, so a stop loses little
     }
     fs::write(&target, json_indent1(&json!({ "folder": resolved, "files": files })))?;
-    let model_of = |part: &str| match part {
-        "things" => Some("objects"),
-        "faces" => Some("faces"),
-        "text" => Some("read"),
-        "speech" => Some("whisper"),
-        "sounds" => Some("sounds"),
-        _ => None,
-    };
-    let missing: Vec<&str> = parts.iter().filter_map(|p| model_of(p)).filter(|m| !is_model_installed(m)).collect();
+    let missing: Vec<&str> = parts.iter().filter_map(|p| part_model(p)).filter(|m| !is_model_installed(m)).collect();
     let mut result = json!({ "output": target, "files": names.len(), "looked": looked, "reused": names.len() - looked });
     if !missing.is_empty() {
         result["notUsed"] = json!(format!("Models not installed (their parts are left out): {}. Add with: {CLI} install <name>", missing.join(", ")));
     }
     answer(result)
+}
+
+// ---------- Watch: everything about one video ----------
+
+/// The folder `look watch` and `listen hear` write their pictures and files into: `output`, or a new one for every
+/// run in the system's temporary folder (joedit-<kind>/<name>-<hash>-<random>), so two runs at once never share one.
+/// Runs there more than a day old are removed then. A read-only sandbox cannot make it, and says what to do.
+pub fn run_folder(kind: &str, input: &str, output: Option<&str>) -> Result<String> {
+    let folder = match output {
+        Some(folder) => folder.to_string(),
+        None => {
+            let parent = std::env::temp_dir().join(format!("joedit-{kind}"));
+            let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+            for entry in fs::read_dir(&parent).into_iter().flatten().flatten() {
+                if entry.metadata().and_then(|m| m.modified()).is_ok_and(|changed| changed < day_ago) {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+            let name = Path::new(input).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            path_string(parent.join(format!("{name}-{}-{}", &short_hash(&resolve(input))[..8], random_id(6))))
+        }
+    };
+    fs::create_dir_all(&folder).map_err(|error| {
+        anyhow!("Could not make the folder {folder} ({error}). If you run in a read-only sandbox, run this command again with write access: it writes only its own pictures and notes there.")
+    })?;
+    Ok(folder)
+}
+
+// How much the picture moves: the average change of each pixel's brightness (0..1) between small frames taken 4
+// times a second, averaged over every `every` seconds. 0 is a still picture; about 0.01 is someone talking or a slow
+// pan; 0.05 and more is fast movement. A change across a cut is left out, so cuts do not count as movement.
+fn motion(input: &str, length: f64, every: f64, cuts: &[f64]) -> Result<Vec<f64>> {
+    const SAMPLES: f64 = 4.0;
+    let count = ((length / every - 0.001).ceil() as usize).max(1);
+    let (mut sums, mut seen) = (vec![0.0; count], vec![0usize; count]);
+    let mut reader = read_frames(input, &FrameOptions { fps: Some(SAMPLES), width: Some(64), ..Default::default() })?;
+    let (mut pixels, mut last) = (Vec::new(), Vec::new());
+    let mut last_time = -1.0;
+    let brightness = |p: &[u8]| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+    while let Some(time) = reader.read_into(&mut pixels)? {
+        let across = cuts.iter().any(|c| *c > last_time - 0.5 / SAMPLES && *c <= time + 0.5 / SAMPLES);
+        if last_time >= 0.0 && !across && last.len() == pixels.len() {
+            let change: f64 = pixels.chunks_exact(4).zip(last.chunks_exact(4)).map(|(now, before)| (brightness(now) - brightness(before)).abs()).sum();
+            let slot = (((last_time + time) / 2.0 / every) as usize).min(count - 1);
+            sums[slot] += change / ((pixels.len() / 4) as f64 * 255.0);
+            seen[slot] += 1;
+        }
+        std::mem::swap(&mut pixels, &mut last);
+        last_time = time;
+    }
+    Ok(sums.iter().zip(&seen).map(|(sum, n)| if *n > 0 { round_to(sum / *n as f64, 3) } else { 0.0 }).collect())
+}
+
+/// Everything joEdit can see in one video, in one answer, so an agent knows what happens and when without watching
+/// it: the shots, how much moves every second (and where the picture stands still), the text on screen, things and
+/// faces with their times (each only when its AI model is installed), the main colors, a contact sheet of the whole
+/// video and close-up strips of the moments that move most. The pictures go into one folder (`run_folder`).
+/// every: seconds between AI checks (None = every 2 s, at most 30 checks for long videos). count: frames on the sheet.
+/// Answers { file, folder, duration, width, height, fps, hasAudio, sheet, sheetTimes, scenes, motion, busiest,
+/// text?, objects?, faces?, colors, notUsed?, checkedEvery, next }.
+pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>) -> Result<Answer> {
+    let details = video::info(&require_file(input)?)?;
+    if details.width == 0 {
+        bail!("This file has no picture. For its sound, use: {CLI} listen hear {}", json_text(&input));
+    }
+    if count < 1 {
+        bail!("--count must be 1 or more.");
+    }
+    let folder = run_folder("watch", input, output)?;
+    let length = match picture_length(input) {
+        0.0 => details.duration,
+        length => length,
+    };
+    let mut out = json!({
+        "file": input, "folder": folder, "duration": round(details.duration), "width": details.width, "height": details.height,
+        "fps": round(details.fps), "hasAudio": details.has_audio,
+    });
+    // The whole video at a glance.
+    let sheet_file = file_in(&folder, "sheet.png");
+    let shown = sheet(input, &sheet_file, count, 320)?;
+    out["sheet"] = json!(sheet_file);
+    out["sheetTimes"] = json!(shown.times);
+    // The shots.
+    let cuts = scenes(input, 0.3)?.cuts;
+    let mut edges = vec![0.0];
+    edges.extend(cuts.iter().copied().filter(|c| *c > 0.0 && *c < length));
+    edges.push(round(length));
+    out["scenes"] = json!(edges.windows(2).map(|pair| json!({ "start": pair[0], "end": pair[1] })).collect::<Vec<_>>());
+    // Movement each second (each few seconds for videos over 10 minutes), and stretches of 2 s or more where nothing moves.
+    let every_second = (length / 600.0).ceil().max(1.0);
+    let moves = motion(input, length, every_second, &cuts)?;
+    let average = moves.iter().sum::<f64>() / moves.len().max(1) as f64;
+    let mut still = Vec::new();
+    let mut run_start = None;
+    for i in 0..=moves.len() {
+        let quiet = moves.get(i).is_some_and(|m| *m < 0.002);
+        match (quiet, run_start) {
+            (true, None) => run_start = Some(i),
+            (false, Some(start)) => {
+                if (i - start) as f64 * every_second >= 2.0 {
+                    still.push([start as f64 * every_second, (i as f64 * every_second).min(round(length))]);
+                }
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    out["motion"] = json!({ "every": every_second, "values": moves, "average": round_to(average, 3), "still": still });
+    // Close-ups of the moments that move most (up to 3, at least 3 s apart).
+    let mut order: Vec<usize> = (0..moves.len()).collect();
+    order.sort_by(|a, b| moves[*b].total_cmp(&moves[*a]));
+    let mut picked: Vec<usize> = Vec::new();
+    for i in order {
+        if picked.len() == 3 || moves[i] < 0.01 {
+            break;
+        }
+        if picked.iter().all(|p| p.abs_diff(i) as f64 * every_second >= 3.0) {
+            picked.push(i);
+        }
+    }
+    picked.sort_unstable();
+    let last = last_frame_time(input, &details);
+    let mut busiest = Vec::new();
+    for (n, i) in picked.into_iter().enumerate() {
+        let start = ((i as f64 - 0.5) * every_second).max(0.0);
+        let end = ((i as f64 + 1.5) * every_second).min(last);
+        if end - start < 0.2 {
+            continue;
+        }
+        let file = file_in(&folder, &format!("strip-{}.png", n + 1));
+        strip(input, &file, start, end, 6, 240)?;
+        busiest.push(json!({ "start": round(start), "end": round(end), "motion": moves[i], "strip": file }));
+    }
+    out["busiest"] = json!(busiest);
+    // What the AI models see, each only when it is installed. A model that fails is a warning: the rest still comes.
+    let checks = every.filter(|e| *e > 0.0).unwrap_or_else(|| (length / 30.0).ceil().max(2.0));
+    let mut missing = Vec::new();
+    for part in ["text", "things", "faces", "colors"] {
+        if let Some(model) = part_model(part).filter(|m| !is_model_installed(m)) {
+            missing.push(model);
+            continue;
+        }
+        match index_file(input, checks, Path::new(&folder), &[part.to_string()], false) {
+            Ok(mut found) => out[if part == "things" { "objects" } else { part }] = found.remove(part).unwrap_or(Value::Null),
+            Err(error) => warn(&format!("{part} were left out: {error}")),
+        }
+    }
+    if !missing.is_empty() {
+        out["notUsed"] = json!(format!("AI models not installed (their parts are left out): {}. Add with: {CLI} install <name>", missing.join(", ")));
+    }
+    out["checkedEvery"] = json!(checks);
+    let sound = if details.has_audio { format!(" For its sound: {CLI} listen hear {}", json_text(&input)) } else { String::new() };
+    out["next"] = json!(format!("Read the sheet and the strips.{sound}"));
+    answer(out)
 }
 
 // ---------- Base64 (the find cache stores vectors as text) ----------
@@ -1854,6 +2015,13 @@ pub fn commands() -> Commands {
                 let options = ObjectsOptions { what: None, min: a.number("min")?, every: Some(optional_number_flag(a, "every", 1.0)?), draw: a.flag_string("draw") };
                 faces(&require_file(a.arg(0))?, &options)
             }),
+        ),
+        (
+            "watch",
+            Command::new(
+                "watch <video> [--output folder] [--count 12] [--every N]  (everything about one video: shots, motion each second, text, objects and faces with times, a contact sheet and close-up strips of the busiest moments)",
+                |a| watch(a.arg(0), a.flag("output"), optional_number_flag(a, "count", 12.0)?.max(0.0) as usize, a.number("every")?),
+            ),
         ),
         (
             "index",
