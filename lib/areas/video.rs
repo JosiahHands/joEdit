@@ -5,7 +5,7 @@
 //! CLI:     joedit video <command> <input> <output> [--flags]
 //! Library: joedit::areas::video::trim(...)
 
-use crate::areas::{graphics, listen, look};
+use crate::areas::{graphics, listen, look, sound};
 use crate::core::shared::*;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -870,11 +870,7 @@ fn transcript_words(input: &str, folder: &Path, transcript: Option<&str>, model:
         }
     };
     let json = read_json(&transcript)?;
-    let words = match json.get("words") {
-        None | Some(Value::Null) => vec![],
-        Some(words) => serde_json::from_value(words.clone()).map_err(|error| anyhow!("{transcript}: {error}"))?,
-    };
-    Ok(Heard { words, duration: json.get("duration").and_then(Value::as_f64), language: json.get("language").and_then(Value::as_str).map(String::from) })
+    Ok(Heard { words: listen::transcript_words(&json, &transcript)?, duration: json.get("duration").and_then(Value::as_f64), language: json.get("language").and_then(Value::as_str).map(String::from) })
 }
 
 /// The words of a transcript moved to where they are after a cut that kept only `ranges` (seconds of the original,
@@ -999,9 +995,9 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
             // The sound as raw numbers, cut in Rust (reading and writing a little at a time, so memory stays small).
             let channels = probe(input)?.audio().and_then(|a| a.channels).unwrap_or(2).clamp(1, 8);
             let (raw, cut) = (file_in(folder, "sound.f32"), file_in(folder, "cut.f32"));
-            ffmpeg(&strings!["-i", input, "-map", "0:a:0", "-vn", "-ac", channels, "-ar", SOUND_RATE, "-f", "f32le", raw])?;
+            ffmpeg(&strings!["-i", input, "-map", "0:a:0", "-vn", "-ac", channels, "-ar", sound::RATE, "-f", "f32le", raw])?;
             cut_sound(&raw, &cut, channels as usize, &ranges, source.duration)?;
-            args.extend(strings!["-f", "f32le", "-ar", SOUND_RATE, "-ac", channels, "-i", cut]);
+            args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", channels, "-i", cut]);
         }
         if has_picture {
             // A steady frame rate first (phone footage changes it), then every frame whose time is inside a range.
@@ -1025,9 +1021,6 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
     Ok((probe(output)?.duration(), ranges))
 }
 
-// Sounds are cut at this rate.
-const SOUND_RATE: u32 = 48000;
-
 // Edit ranges inside 0..duration, moved to the frame grid (step = one frame, 0 = no picture), joined where they touch.
 fn snap_ranges(keep: &[[f64; 2]], duration: f64, step: f64) -> Vec<[f64; 2]> {
     let snap = |t: f64| {
@@ -1048,7 +1041,7 @@ fn snap_ranges(keep: &[[f64; 2]], duration: f64, step: f64) -> Vec<[f64; 2]> {
     ranges
 }
 
-// Copy the [start, end] ranges of a raw f32 sound (SOUND_RATE, `channels` interleaved) into `cut`, one after
+// Copy the [start, end] ranges of a raw f32 sound (sound::RATE, `channels` interleaved) into `cut`, one after
 // another, with a 5 ms fade out and in at every cut (not at the very start or end of the sound).
 fn cut_sound(raw: &str, cut: &str, channels: usize, ranges: &[[f64; 2]], duration: f64) -> Result<()> {
     use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -1056,8 +1049,8 @@ fn cut_sound(raw: &str, cut: &str, channels: usize, ranges: &[[f64; 2]], duratio
     let total = (fs::metadata(raw)?.len() as usize / frame) as i64;
     let mut reader = BufReader::new(fs::File::open(raw)?);
     let mut writer = BufWriter::new(fs::File::create(cut)?);
-    let fade = (f64::from(SOUND_RATE) * 0.005) as i64;
-    let at = |t: f64| (t * f64::from(SOUND_RATE)).round() as i64;
+    let fade = (f64::from(sound::RATE) * 0.005) as i64;
+    let at = |t: f64| (t * f64::from(sound::RATE)).round() as i64;
     const BLOCK: i64 = 4096; // sound frames read at a time
     let mut buffer = vec![0u8; BLOCK as usize * frame];
     for [a, b] in ranges {

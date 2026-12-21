@@ -388,3 +388,43 @@ fn faces_finds_faces_and_blur_faces_hides_them_in_a_moving_video() {
     };
     assert!(detail(&file("blurred.mp4"), "60:80:150:90") < detail(&file("people.mp4"), "60:80:150:90") * 0.5, "face not blurred");
 }
+
+#[test]
+fn watch_gives_shots_motion_and_pictures_of_one_video() {
+    setup();
+    // 3 s still black, then 3 s of one moving test picture, then a hard cut to 3 s of another, with sound.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=320x240:d=3:r=30", "-f", "lavfi", "-i", "testsrc=size=320x240:d=3:r=30",
+        "-f", "lavfi", "-i", "testsrc2=size=320x240:d=3:r=30", "-f", "lavfi", "-i", "sine=frequency=300:duration=9",
+        "-filter_complex", "[0][1][2]concat=n=3:v=1:a=0[v]", "-map", "[v]", "-map", "3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("shots.mp4"),
+    ]);
+    let folder = file("watched");
+    let result = ok_json(&["look", "watch", &file("shots.mp4"), "--output", &folder, "--count", "6"]);
+    assert_eq!(result["folder"], folder.as_str());
+    assert_eq!(result["sheetTimes"].as_array().unwrap().len(), 6);
+    assert!(Path::new(result["sheet"].as_str().unwrap()).exists());
+    assert_eq!(result["scenes"], serde_json::json!([{ "start": 0, "end": 3 }, { "start": 3, "end": 6 }, { "start": 6, "end": 9 }]), "{result}");
+    // One value a second; the black start stands still, the test pictures move.
+    let motion = &result["motion"];
+    assert_eq!(motion["values"].as_array().unwrap().len(), 9, "{motion}");
+    assert_eq!(motion["still"], serde_json::json!([[0, 3]]), "{motion}");
+    let busiest = result["busiest"].as_array().unwrap();
+    assert!(!busiest.is_empty() && busiest.len() <= 3, "{result}");
+    for moment in busiest {
+        assert!(moment["start"].as_f64().unwrap() >= 3.0, "the still start is not busy: {moment}");
+        assert!(Path::new(moment["strip"].as_str().unwrap()).exists());
+    }
+    assert_eq!(result["colors"].as_array().unwrap().len(), 5, "{result}");
+    assert!(result["next"].as_str().unwrap().contains("listen hear"), "{result}");
+    if !has_model("read") {
+        assert!(result["notUsed"].as_str().unwrap().contains("read"), "{result}");
+    }
+    // Without --output it makes a new folder of its own in the temporary folder.
+    let own = ok_json(&["look", "watch", &file("silent.mp4"), "--count", "2"]);
+    let own_folder = own["folder"].as_str().unwrap();
+    assert!(own_folder.contains("joedit-watch") && Path::new(own_folder).join("sheet.png").exists(), "{own}");
+    assert!(!own["next"].as_str().unwrap().contains("listen hear"), "a silent video has no sound to hear: {own}");
+    let sound = cli(&["look", "watch", &file("sound.mp3")]);
+    assert_eq!(sound.code, 1);
+    assert!(sound.stderr.contains("listen hear"), "{}", sound.stderr);
+}

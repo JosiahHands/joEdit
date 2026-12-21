@@ -4,6 +4,7 @@
 
 use crate::core::shared::*;
 use rquickjs::function::Rest;
+use rustfft::{FftPlanner, num_complex::Complex};
 use rquickjs::{Ctx, Exception, Function, Module, Object, Promise, TypedArray};
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -144,10 +145,7 @@ fn save_slices(channels: &[&[f32]], output: &str) -> Result<()> {
 
 /// Build a Web Audio graph with `build(ctx)` and render `seconds` of it (stereo, RATE), faster than real time.
 pub fn render_audio(seconds: f64, build: impl FnOnce(&OfflineAudioContext) -> Result<()>) -> Result<Channels> {
-    let length = ((seconds * f64::from(RATE)).ceil() as usize).max(1);
-    let mut ctx = OfflineAudioContext::new(2, length, RATE as f32);
-    build(&ctx)?;
-    let rendered = ctx.start_rendering_sync();
+    let rendered = render_buffer(seconds, build)?;
     Ok((0..2).map(|c| rendered.get_channel_data(c).to_vec()).collect())
 }
 
@@ -233,42 +231,6 @@ pub fn band_name(hz: f64) -> String {
     if hz >= 1000.0 { format!("{} kHz", hz / 1000.0) } else { format!("{hz} Hz") }
 }
 
-// A fast Fourier transform (in place; the size is a power of two): turns a block of sound into its frequencies.
-fn fft(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut size = 2;
-    while size <= n {
-        let angle = -2.0 * std::f64::consts::PI / size as f64;
-        for start in (0..n).step_by(size) {
-            for k in 0..size / 2 {
-                let (wr, wi) = ((angle * k as f64).cos(), (angle * k as f64).sin());
-                let a = start + k;
-                let b = a + size / 2;
-                let tr = re[b] * wr - im[b] * wi;
-                let ti = re[b] * wi + im[b] * wr;
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
-            }
-        }
-        size <<= 1;
-    }
-}
-
 /// How strong each octave band is, in dB compared with the whole sound (one number per BAND_CENTERS entry).
 /// 0 dB = all of it; -20 dB = a hundredth. Looks at up to 400 blocks spread over the sound. rate: usually RATE.
 pub fn band_levels(mono: &[f32], rate: u32) -> Result<Vec<f64>> {
@@ -278,17 +240,17 @@ pub fn band_levels(mono: &[f32], rate: u32) -> Result<Vec<f64>> {
     }
     let mut power = vec![0.0; SIZE / 2];
     let step = SIZE.max((mono.len() - SIZE) / 400);
-    let (mut re, mut im) = (vec![0.0; SIZE], vec![0.0; SIZE]);
+    let fft = FftPlanner::new().plan_fft_forward(SIZE);
+    let mut block = vec![Complex::default(); SIZE];
     let mut start = 0;
     while start + SIZE <= mono.len() {
-        for i in 0..SIZE {
+        for (i, value) in block.iter_mut().enumerate() {
             // Soft edges (Hann window).
-            re[i] = f64::from(mono[start + i]) * (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (SIZE - 1) as f64).cos());
-            im[i] = 0.0;
+            *value = Complex::from(f64::from(mono[start + i]) * (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (SIZE - 1) as f64).cos()));
         }
-        fft(&mut re, &mut im);
-        for k in 0..SIZE / 2 {
-            power[k] += re[k] * re[k] + im[k] * im[k];
+        fft.process(&mut block);
+        for (sum, value) in power.iter_mut().zip(&block) {
+            *sum += value.norm_sqr();
         }
         start += step;
     }
@@ -1981,7 +1943,7 @@ pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<M
     Ok(Mixed { length: round(length), speech: speech.iter().map(|[s, e]| [round(*s), round(*e)]).collect() })
 }
 
-// render_audio, giving the rendered Web Audio buffer itself (no copy of the whole mix).
+// render_audio, giving the rendered Web Audio buffer itself (no copy of the whole sound).
 fn render_buffer(seconds: f64, build: impl FnOnce(&OfflineAudioContext) -> Result<()>) -> Result<AudioBuffer> {
     let length = ((seconds * f64::from(RATE)).ceil() as usize).max(1);
     let mut ctx = OfflineAudioContext::new(2, length, RATE as f32);
@@ -2013,7 +1975,8 @@ pub fn info(input: &str) -> Result<SoundInfo> {
     })
 }
 
-const SOUND_FILES: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff", "wma"];
+/// Sound file extensions.
+pub const SOUND_FILES: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff", "wma"];
 
 // Run a sound edit: `filter` on the first sound track. A video keeps its picture: copied as it is (no slow
 // re-encode, no quality loss) when the output's container takes it, encoded when it does not (.webm needs VP9),
@@ -2316,9 +2279,7 @@ pub fn sfx(output: &str, kind: &str, duration: Option<f64>) -> Result<Answer> {
         let raw = file_in(folder, "raw.wav");
         ffmpeg(&strings!["-filter_complex", graph(length), "-map", "[out]", "-ar", "44100", "-ac", "2", "-t", length, raw])?;
         // Make every effect equally loud: its loudest moment lands at -3 dB.
-        let log = analyze(&raw, "audio", "volumedetect")?;
-        let peak = regex::Regex::new(r"max_volume: (-?[\d.]+) dB")?.captures(&log).map_or(0.0, |found| js_number(&found[1]));
-        ffmpeg(&strings!["-i", raw, "-filter:a", format!("volume={}dB", round(-3.0 - peak)), output])
+        ffmpeg(&strings!["-i", raw, "-filter:a", format!("volume={}dB", round(-3.0 - peak_db(&raw)?)), output])
     })?;
     answer(json!({ "type": kind, "duration": length }))
 }
@@ -2397,12 +2358,12 @@ fn hum_frequency(audio: &[f32]) -> Option<f64> {
     if audio.len() < 4096 {
         return None;
     }
-    let mut re: Vec<f64> = (0..SIZE).map(|i| audio.get(i).map_or(0.0, |v| f64::from(*v)) * (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / SIZE as f64).cos())).collect();
-    let mut im = vec![0.0; SIZE];
-    fft(&mut re, &mut im);
+    let mut block: Vec<Complex<f64>> =
+        (0..SIZE).map(|i| Complex::from(audio.get(i).map_or(0.0, |v| f64::from(*v)) * (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / SIZE as f64).cos()))).collect();
+    FftPlanner::new().plan_fft_forward(SIZE).process(&mut block);
     let power = |hz: f64| {
         let bin = (hz * SIZE as f64 / 16000.0).round() as usize;
-        (bin.saturating_sub(1)..=bin + 1).map(|b| re[b] * re[b] + im[b] * im[b]).fold(0.0, f64::max)
+        (bin.saturating_sub(1)..=bin + 1).map(|b| block[b].norm_sqr()).fold(0.0, f64::max)
     };
     let stands_out = |hz: f64| {
         let around = [hz - 8.0, hz - 6.0, hz + 6.0, hz + 8.0].iter().map(|f| power(*f)).sum::<f64>() / 4.0;
