@@ -365,7 +365,6 @@ const BLENDS: &[(&str, BlendMode)] = &[
 const DEFAULT_DURATION: f64 = 3.0;
 const CACHE_VERSION: u32 = 8; // bump to throw away old cached scenes after changing how scenes render
 
-// A blend mode by name.
 fn blend(name: &str) -> Option<BlendMode> {
     BLENDS.iter().find(|(n, _)| *n == name).map(|(_, mode)| *mode)
 }
@@ -457,7 +456,6 @@ fn fx_of(spec: &Option<FxSpec>) -> Option<Fx> {
     }
 }
 
-// The effect names, trimmed (empty ones dropped).
 fn effect_list(effect: &str) -> Vec<String> {
     effect.split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_string).collect()
 }
@@ -525,7 +523,6 @@ fn fx_settings(effects: &Fx, ctx: &Ctx) -> Result<IndexMap<String, String>> {
     Ok(set)
 }
 
-// One value of a keyframe by name.
 fn key_value(key: &Key, name: &str) -> Option<f64> {
     match name {
         "x" => key.x,
@@ -580,7 +577,7 @@ fn scene_length(scene: &Scene, base: &str) -> Result<f64> {
 
 // How long the film is: the scenes, minus the overlap of each transition.
 fn film_length(movie: &Movie, lengths: &[f64]) -> f64 {
-    lengths.iter().enumerate().map(|(n, length)| length - if n > 0 { transition_of(&movie.scenes[n]).map_or(0.0, |t| t.duration) } else { 0.0 }).sum()
+    scene_starts(movie, lengths).last().map_or(0.0, |start| start + lengths[lengths.len() - 1])
 }
 
 // Transition lengths in whole frames, so the film is exactly as long as planned (no drift over many cuts).
@@ -632,7 +629,6 @@ fn timing_of(scene: &Value) -> Scene {
     }
 }
 
-// Collects the problems found in a movie.
 struct Checker<'a> {
     base: &'a str,
     errors: Vec<String>,
@@ -653,6 +649,15 @@ impl Checker<'_> {
             Some(_) => return true,
         }
         false
+    }
+
+    // The files an item names under these keys, where given.
+    fn files(&mut self, place: &str, item: &Value, keys: &[&str]) {
+        for key in keys {
+            if truthy(item.get(*key)) {
+                self.file(place, item.get(*key));
+            }
+        }
     }
 
     // A number setting, when given, must be a number that passes `ok`; `rule` says what is allowed.
@@ -763,9 +768,7 @@ impl Checker<'_> {
         if names.contains(&"lut") && !truthy(f.get("lut")) {
             self.error(format!("{place}: the lut effect needs \"lut\": \"look.cube\"."));
         }
-        if truthy(f.get("lut")) {
-            self.file(place, f.get("lut"));
-        }
+        self.files(place, f, &["lut"]);
         self.keys(place, f.get("keys"), &["amount"]);
     }
 
@@ -777,11 +780,7 @@ impl Checker<'_> {
         }
         let known: Vec<&str> = LAYER_KEYS.iter().copied().filter(|k| !film || (*k != "track" && *k != "anchor")).collect();
         self.unknown_keys(place, layer, &known);
-        for kind in ["image", "video", "track"] {
-            if truthy(layer.get(kind)) {
-                self.file(place, layer.get(kind));
-            }
-        }
+        self.files(place, layer, &["image", "video", "track"]);
         if truthy(layer.get("blend")) && layer["blend"].as_str().and_then(blend).is_none() {
             let names: Vec<&str> = BLENDS.iter().map(|(n, _)| *n).collect();
             self.error(format!("{place}: unknown blend \"{}\". Blends: {}.", shown(layer.get("blend")), names.join(", ")));
@@ -838,11 +837,7 @@ impl Checker<'_> {
                 }
             }
         }
-        for kind in ["image", "html", "canvas"] {
-            if truthy(scene.get(kind)) {
-                self.file(&place, scene.get(kind));
-            }
-        }
+        self.files(&place, scene, &["image", "html", "canvas"]);
         self.fx(&format!("{place}, fx"), scene.get("fx"));
         match scene.get("layers") {
             Some(Value::Array(layers)) => {
@@ -951,9 +946,7 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
     if get("fps").is_some() && !get("fps").and_then(Value::as_f64).is_some_and(|fps| fps > 0.0 && fps <= 120.0) {
         check.error("fps: use a number like 24, 30 or 60.");
     }
-    if truthy(get("brand")) {
-        check.file("brand", get("brand"));
-    }
+    check.files("brand", movie, &["brand"]);
     if truthy(get("look")) && get("look").and_then(Value::as_str).and_then(video::look).is_none() {
         check.error(format!("look: unknown look \"{}\". Looks: {}.", shown(get("look")), video::look_names().join(", ")));
     }
@@ -969,11 +962,7 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
         if sources != 1 {
             check.error("music: give exactly one of \"score\" (a score file), \"song\" ({\"prompt\": ...}) or \"file\".");
         }
-        for kind in ["score", "file"] {
-            if truthy(music.get(kind)) {
-                check.file("music", music.get(kind));
-            }
-        }
+        check.files("music", music, &["score", "file"]);
         if truthy(music.get("score")) && !is_asset_installed("instruments") {
             check.error(format!("music: a score needs instrument sounds. Run: {CLI} install instruments"));
         }
@@ -1056,9 +1045,7 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
         {
             check.error(format!("captions: unknown style \"{}\". Styles: karaoke, pop, bold, minimal.", shown(Some(style))));
         }
-        if truthy(captions.get("transcript")) {
-            check.file("captions", captions.get("transcript"));
-        }
+        check.files("captions", captions, &["transcript"]);
         if truthy(captions.get("speakers")) && !truthy(captions.get("transcript")) && !truthy(get("voiceover")) && !is_model_installed("speakers") {
             check.error(format!(
                 "captions: speakers needs the speakers model to tell voices apart. Run: {CLI} install speakers (or give a transcript from listen speakers)."
@@ -1159,7 +1146,6 @@ impl Ctx {
 }
 
 const AUDIO_FORMAT: &str = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo";
-// ffmpeg's arguments for an input of endless stereo silence.
 fn silence() -> Vec<String> {
     strings!["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
 }
@@ -1414,17 +1400,7 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
         return Ok(made_source(made));
     }
     if let Some(title) = &scene.title {
-        let options = graphics::TemplateOptions {
-            text: title.clone(),
-            subtitle: scene.subtitle.clone(),
-            duration: Some(duration),
-            width: Some(width),
-            height: Some(height),
-            fps: Some(fps),
-            transparent: false,
-            brand: Some(ctx.brand.clone()),
-        };
-        graphics::title_with(&made, &options, &scene.layout.clone().unwrap_or_default())?;
+        graphics::title_with(&made, &template_options(title, &scene.subtitle, duration, false, ctx), &scene.layout.clone().unwrap_or_default())?;
         return Ok(made_source(made));
     }
     if let Some(html) = &scene.html {
@@ -1456,6 +1432,12 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
     Ok(SceneSource { source: Source { inputs, graphs: vec![format!("[0:v]{exact},{fit}[v]")], cwd: None }, sound: format!("[1:a]{AUDIO_FORMAT}[a]"), made: None })
 }
 
+// A title or lower third at this render's size, in the brand's colors and fonts.
+fn template_options(text: &str, subtitle: &Option<String>, duration: f64, transparent: bool, ctx: &Ctx) -> graphics::TemplateOptions {
+    let (width, height, fps) = (Some(ctx.width), Some(ctx.height), Some(ctx.fps));
+    graphics::TemplateOptions { text: text.to_string(), subtitle: subtitle.clone(), duration: Some(duration), width, height, fps, transparent, brand: Some(ctx.brand.clone()) }
+}
+
 // A generator's working copy that can go into the cache as it is (only silence added): H.264 4:2:0 at the movie's size.
 fn ready_as_made(made: &str, ctx: &Ctx) -> bool {
     probe(made).is_ok_and(|probed| {
@@ -1474,7 +1456,6 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     let SceneSource { source, sound, made } = scene_source(scene, n, start, duration, ctx)?;
     let Source { inputs, graphs, cwd } = source;
     let (mut inputs, mut graphs) = (inputs, ending_with(&graphs, HOLD, "v"));
-    let (width, height, fps) = (ctx.width, ctx.height, ctx.fps);
 
     // Text on top (rendered as see-through video, shown from `at` seconds into the scene). Each step is a filter
     // graph of its own, so ffmpeg runs them at the same time on their own threads.
@@ -1498,16 +1479,7 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     }
     for (k, overlay) in scene.text.iter().flatten().enumerate() {
         let file = ctx.temp_file(&format!("text-{n}-{k}.mov"));
-        let options = graphics::TemplateOptions {
-            text: overlay.text.clone(),
-            subtitle: overlay.subtitle.clone(),
-            duration: Some(overlay.duration.unwrap_or(DEFAULT_DURATION)),
-            width: Some(width),
-            height: Some(height),
-            fps: Some(fps),
-            transparent: true,
-            brand: Some(ctx.brand.clone()),
-        };
+        let options = template_options(&overlay.text, &overlay.subtitle, overlay.duration.unwrap_or(DEFAULT_DURATION), true, ctx);
         let layout = overlay.layout.clone().unwrap_or_default();
         if overlay.style.as_deref() == Some("title") {
             graphics::title_with(&file, &options, &layout)?;
@@ -1546,7 +1518,7 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
                 args.extend(graph_args(&picture.graphs));
                 args.extend(strings!["-filter_complex", sound, "-map", "[v]", "-map", "[a]"]);
                 args.extend(encoder(ctx, false));
-                args.extend(strings!["-c:a", "pcm_s16le", "-r", num(fps), "-t", num(duration), partial.clone()]);
+                args.extend(strings!["-c:a", "pcm_s16le", "-r", num(ctx.fps), "-t", num(duration), partial.clone()]);
                 ffmpeg_in(&args, picture.cwd.as_deref())?;
             }
         }
@@ -1583,7 +1555,6 @@ struct Source {
     cwd: Option<String>,
 }
 
-// ffmpeg's arguments for a list of filter graphs.
 fn graph_args(graphs: &[String]) -> Vec<String> {
     graphs.iter().flat_map(|graph| strings!["-filter_complex", graph]).collect()
 }
@@ -1601,7 +1572,6 @@ fn ending_with(graphs: &[String], filters: &str, label: &str) -> Vec<String> {
 // A picture that ends a frame early (ffmpeg's fps filter can drop the last one) holds its last frame instead.
 const HOLD: &str = "tpad=stop_mode=clone:stop_duration=1";
 
-// How many frames `length` seconds are at the movie's frame rate.
 fn frame_count(length: f64, fps: f64) -> usize {
     js_round(length * fps).max(1.0) as usize
 }
@@ -2124,7 +2094,6 @@ fn join_graph(movie: &Movie, files: &[String], lengths: &[f64], ctx: &Ctx) -> Re
     Ok(Joined { inputs, picture: vec![format!("{picture}{v}null[joined]")], sound: format!("{sound}{a}anull[sound]") })
 }
 
-// ffmpeg's arguments to open a list of files.
 fn input_args(files: &[String]) -> Vec<String> {
     files.iter().flat_map(|file| strings!["-i", file]).collect()
 }
@@ -2195,7 +2164,6 @@ fn track_end(track: &Track, base: &str) -> Result<f64> {
     Ok(track.at.unwrap_or(0.0) + to - track.from.unwrap_or(0.0))
 }
 
-// A movie's sound track as a mixer clip.
 fn track_clip(track: &Track, file: String, role: &str) -> Clip {
     Clip {
         file,
@@ -2625,7 +2593,6 @@ fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
     Ok(Spoken { file, words: serde_json::from_value(words)? })
 }
 
-// A rendered scene: its file, and whether it came from the cache.
 type SceneResult = Result<(String, bool)>;
 
 // How many scenes render at the same time (each encode already uses several cores).
