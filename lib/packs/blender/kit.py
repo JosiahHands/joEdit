@@ -143,7 +143,7 @@ def shape(kind="cube", location=(0, 0, 0), size=1.0, rotation=(0, 0, 0), materia
         raise ValueError(f"Unknown shape {kind!r}. Shapes: {', '.join(add)}")
     add[kind]()
     obj = bpy.context.active_object
-    if kind != "cube" and kind != "plane":
+    if kind not in ("cube", "plane"):
         bpy.ops.object.shade_smooth()
     if bevel:
         modifier = obj.modifiers.new("bevel", "BEVEL")
@@ -297,18 +297,11 @@ def load(path, size=2.0, location=(0, 0, 0)):
     path = os.path.abspath(path)
     before = set(bpy.data.objects)
     kind = path.lower().rsplit(".", 1)[-1]
-    if kind in ("glb", "gltf"):
-        bpy.ops.import_scene.gltf(filepath=path)
-    elif kind == "obj":
-        bpy.ops.wm.obj_import(filepath=path)
-    elif kind == "fbx":
-        bpy.ops.import_scene.fbx(filepath=path)
-    elif kind == "stl":
-        bpy.ops.wm.stl_import(filepath=path)
-    elif kind == "ply":
-        bpy.ops.wm.ply_import(filepath=path)
-    else:
+    ops = bpy.ops
+    importers = {"glb": ops.import_scene.gltf, "gltf": ops.import_scene.gltf, "obj": ops.wm.obj_import, "fbx": ops.import_scene.fbx, "stl": ops.wm.stl_import, "ply": ops.wm.ply_import}
+    if kind not in importers:
         raise ValueError(f"Can't load .{kind} models. Use .glb, .gltf, .obj, .fbx, .stl or .ply")
+    importers[kind](filepath=path)
     parts = [o for o in bpy.data.objects if o not in before]
     holder = bpy.data.objects.new("model", None)
     bpy.context.scene.collection.objects.link(holder)
@@ -450,7 +443,7 @@ def setup(settings):
     global FPS, FRAMES, WIDTH, HEIGHT, FONTS
     FPS, FRAMES = settings["fps"], settings["frames"]
     WIDTH, HEIGHT = settings["width"], settings["height"]
-    FONTS = settings.get("fonts", "")
+    FONTS = settings["fonts"]
     scene = bpy.context.scene
     render = scene.render
     render.resolution_x, render.resolution_y = WIDTH, HEIGHT
@@ -458,7 +451,7 @@ def setup(settings):
     render.fps = FPS
     scene.frame_start, scene.frame_end = 1, FRAMES
     render.engine = _engine_name(settings["engine"])
-    render.film_transparent = settings.get("transparent", False)
+    render.film_transparent = settings["transparent"]
     render.image_settings.file_format = "PNG"
     render.image_settings.color_mode = "RGBA" if render.film_transparent else "RGB"
     samples = settings["samples"]
@@ -485,8 +478,8 @@ def setup(settings):
         if hasattr(scene.eevee, "use_raytracing"):
             scene.eevee.use_raytracing = True  # real reflections and refraction (glass, chrome, wet floors)
     # Soft motion blur makes movement look filmed rather than computed.
-    render.use_motion_blur = settings.get("motion_blur", True)
-    color_view(settings.get("view", "AgX"))
+    render.use_motion_blur = True
+    color_view(settings["view"])
 
 
 def color_view(name="Standard"):

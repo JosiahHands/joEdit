@@ -116,17 +116,8 @@ fn tail(text: &str, chars: usize) -> String {
 fn open_chrome(profile: &Path, timeout: Duration) -> Result<Chrome> {
     let mut command = Process::new(find_chrome()?);
     command
-        .args([
-            "--headless=new".to_string(),
-            "--remote-debugging-port=0".to_string(),
-            format!("--user-data-dir={}", path_string(profile)),
-            "--hide-scrollbars".to_string(),
-            "--no-first-run".to_string(),
-            "--no-default-browser-check".to_string(),
-            "--mute-audio".to_string(),
-            "--allow-file-access-from-files".to_string(),
-            "about:blank".to_string(),
-        ])
+        .arg(format!("--user-data-dir={}", path_string(profile)))
+        .args(["--headless=new", "--remote-debugging-port=0", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check", "--mute-audio", "--allow-file-access-from-files", "about:blank"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -472,6 +463,14 @@ pub struct RenderOptions {
     pub timeout: Option<f64>,
 }
 
+impl RenderOptions {
+    // How the page is opened: this long, with these beats and loudness (window.joedit.audio).
+    fn page(&self, duration: f64, audio: Option<Value>) -> PageOptions {
+        let (width, height, fps) = (self.width.unwrap_or(1920), self.height.unwrap_or(1080), self.fps.unwrap_or(30.0));
+        PageOptions { width, height, fps, duration, transparent: self.transparent, data: self.data.clone(), audio, timeout: self.timeout }
+    }
+}
+
 /// How many frames were drawn, and anything the agent should know (a font that is not installed, text made
 /// smaller to fit, errors a page printed).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -494,15 +493,12 @@ fn sound_info(sound: &str, fps: f64) -> Result<SoundInfo> {
     let levels = listen::levels(sound, fps)?;
     Ok(match listen::beats(sound, 4) {
         Ok(beat) if beat.bpm > 0.0 => SoundInfo { bpm: Some(beat.bpm), beats: beat.beats, levels },
-        Ok(_) => SoundInfo { bpm: None, beats: Vec::new(), levels }, // silence or speech: no beat
-        Err(_) => SoundInfo { bpm: None, beats: Vec::new(), levels },
+        _ => SoundInfo { bpm: None, beats: Vec::new(), levels }, // silence or speech: no beat
     })
 }
 
 /// Render an HTML page (with its animations) to a video, frame by frame.
 pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn> {
-    let width = options.width.unwrap_or(1920);
-    let height = options.height.unwrap_or(1080);
     let fps = options.fps.unwrap_or(30.0);
     let transparent = options.transparent;
     let frames = js_round(options.duration * fps).max(1.0) as u32;
@@ -527,16 +523,7 @@ pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn
     let mut encoder = spawn_safely(&mut command).map_err(|error| anyhow!("ffmpeg failed: {error}"))?;
     let mut stdin = encoder.stdin.take();
 
-    let page_options = PageOptions {
-        width,
-        height,
-        fps,
-        duration: options.duration,
-        transparent,
-        data: options.data.clone(),
-        audio: audio.as_ref().map(serde_json::to_value).transpose()?,
-        timeout: options.timeout,
-    };
+    let page_options = options.page(options.duration, audio.as_ref().map(serde_json::to_value).transpose()?);
     let drawn = with_page(file, &page_options, |page| {
         for n in 0..frames {
             let time = f64::from(n) / fps;
@@ -566,17 +553,7 @@ pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn
 /// warnings: what went wrong in the page (script errors, console.error, files it could not load).
 pub fn still(file: &str, output: &str, time: f64, options: &RenderOptions) -> Result<Drawn> {
     let duration = if options.duration > 0.0 { options.duration } else { time.max(1.0) };
-    let page_options = PageOptions {
-        width: options.width.unwrap_or(1920),
-        height: options.height.unwrap_or(1080),
-        fps: options.fps.unwrap_or(30.0),
-        duration,
-        transparent: options.transparent,
-        data: options.data.clone(),
-        audio: None,
-        timeout: options.timeout,
-    };
-    with_page(file, &page_options, |page| {
+    with_page(file, &options.page(duration, None), |page| {
         page.seek(time)?;
         fs::write(output, page.screenshot("png")?)?;
         Ok(Drawn { frames: 1, warnings: page.errors() })
@@ -1136,15 +1113,9 @@ struct DrawState {
     shadow_blur: f32,
     shadow_offset: (f32, f32),
     filter: Option<ImageFilter>,
-    font: Font,
+    text: TextLook,
     text_align: String,
     text_baseline: String,
-    letter_spacing: f32,
-    word_spacing: f32,
-    kerning: String,   // fontKerning: auto, normal or none
-    caps: String,      // fontVariantCaps: normal, small-caps ...
-    rendering: String, // textRendering: auto, optimizeSpeed ...
-    right_to_left: bool, // direction "rtl"
     smoothing: bool,
     smoothing_quality: String,
 }
@@ -1166,15 +1137,17 @@ impl Default for DrawState {
             shadow_blur: 0.0,
             shadow_offset: (0.0, 0.0),
             filter: None,
-            font: Font { families: vec!["sans-serif".to_string()], size: 10.0, weight: 400, italic: false, stretch: 5, small_caps: false },
+            text: TextLook {
+                font: Font { families: vec!["sans-serif".to_string()], size: 10.0, weight: 400, italic: false, stretch: 5, small_caps: false },
+                letter_spacing: 0.0,
+                word_spacing: 0.0,
+                kerning: "auto".to_string(),
+                caps: "normal".to_string(),
+                rendering: "auto".to_string(),
+                right_to_left: false,
+            },
             text_align: "start".to_string(),
             text_baseline: "alphabetic".to_string(),
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            kerning: "auto".to_string(),
-            caps: "normal".to_string(),
-            rendering: "auto".to_string(),
-            right_to_left: false,
             smoothing: true,
             smoothing_quality: "low".to_string(),
         }
@@ -1345,11 +1318,6 @@ impl Canvas2D {
         self.surface.height() as u32
     }
 
-    // A clear canvas in the starting state, for the next frame (like ctx.save() before and ctx.restore() after it).
-    fn begin_frame(&mut self) {
-        self.reset();
-    }
-
     // The canvas's pixels as RGBA (not premultiplied).
     fn pixels(&mut self) -> Vec<u8> {
         surface_pixels(&mut self.surface)
@@ -1427,47 +1395,33 @@ impl Canvas2D {
                 Err(()) => return false,
             },
             ("font", font) => match parse_font(font) {
-                Some(font) => s.font = font,
+                Some(font) => s.text.font = font,
                 None => return false,
             },
             ("textAlign", "start" | "end" | "left" | "right" | "center") => s.text_align = value.to_string(),
             ("textBaseline", "top" | "hanging" | "middle" | "alphabetic" | "ideographic" | "bottom") => s.text_baseline = value.to_string(),
-            ("letterSpacing", spacing) => match css_length(spacing, s.font.size) {
-                Some(spacing) => s.letter_spacing = spacing,
+            ("letterSpacing", spacing) => match css_length(spacing, s.text.font.size) {
+                Some(spacing) => s.text.letter_spacing = spacing,
                 None => return false,
             },
-            ("wordSpacing", spacing) => match css_length(spacing, s.font.size) {
-                Some(spacing) => s.word_spacing = spacing,
+            ("wordSpacing", spacing) => match css_length(spacing, s.text.font.size) {
+                Some(spacing) => s.text.word_spacing = spacing,
                 None => return false,
             },
-            ("fontKerning", "auto" | "normal" | "none") => s.kerning = value.to_string(),
+            ("fontKerning", "auto" | "normal" | "none") => s.text.kerning = value.to_string(),
             ("fontStretch", stretch) => match font_stretch(stretch) {
-                Some(stretch) => s.font.stretch = stretch,
+                Some(stretch) => s.text.font.stretch = stretch,
                 None => return false,
             },
             ("fontVariantCaps", "normal" | "small-caps" | "all-small-caps" | "petite-caps" | "all-petite-caps" | "unicase" | "titling-caps") => {
-                s.caps = value.to_string()
+                s.text.caps = value.to_string()
             }
-            ("textRendering", "auto" | "optimizeSpeed" | "optimizeLegibility" | "geometricPrecision") => s.rendering = value.to_string(),
-            ("direction", "ltr" | "rtl" | "inherit") => s.right_to_left = value == "rtl",
+            ("textRendering", "auto" | "optimizeSpeed" | "optimizeLegibility" | "geometricPrecision") => s.text.rendering = value.to_string(),
+            ("direction", "ltr" | "rtl" | "inherit") => s.text.right_to_left = value == "rtl",
             ("imageSmoothingQuality", "low" | "medium" | "high") => s.smoothing_quality = value.to_string(),
             _ => return false,
         }
         true
-    }
-
-    // How text is set now: the font and the typography properties.
-    fn text_look(&self) -> TextLook {
-        let s = &self.state;
-        TextLook {
-            font: s.font.clone(),
-            letter_spacing: s.letter_spacing,
-            word_spacing: s.word_spacing,
-            kerning: s.kerning.clone(),
-            caps: s.caps.clone(),
-            rendering: s.rendering.clone(),
-            right_to_left: s.right_to_left,
-        }
     }
 
     // fillStyle or strokeStyle as a CSS color. True if it is a color.
@@ -1496,10 +1450,10 @@ impl Canvas2D {
         if stroke { &mut self.state.stroke } else { &mut self.state.fill }
     }
 
-    // The font (and letter spacing) of a TextStyle (TypeScript's setFont).
+    // The font (and letter spacing) of a TextStyle.
     fn set_font_style(&mut self, style: &TextStyle) {
-        self.state.font = Font::from_style(style);
-        self.state.letter_spacing = style.letter_spacing.unwrap_or(0.0) as f32;
+        self.state.text.font = Font::from_style(style);
+        self.state.text.letter_spacing = style.letter_spacing.unwrap_or(0.0) as f32;
     }
 
     fn set_line_dash(&mut self, values: &[f64]) -> bool {
@@ -1577,7 +1531,7 @@ impl Canvas2D {
     // A path command on the current path (beginPath, moveTo, lineTo, arc ...).
     fn path_op(&mut self, op: &str, a: &[f64]) -> Result<()> {
         if op == "beginPath" {
-            self.path = PathBuilder::new();
+            self.begin_path();
             return Ok(());
         }
         path_command(&mut self.path, op, a)
@@ -1601,7 +1555,7 @@ impl Canvas2D {
     fn fill(&mut self, id: u32, rule: &str) {
         let Some(path) = self.rule_path(id, rule) else { return };
         let paint = self.fill_paint();
-        let bounds = Canvas2D::path_bounds(&path, &paint);
+        let bounds = Canvas2D::paint_bounds(*path.bounds(), &paint);
         self.draw_shape(Some(paint), Some(bounds), true, |canvas, paint| {
             canvas.draw_path(&path, paint);
         });
@@ -1610,7 +1564,7 @@ impl Canvas2D {
     fn stroke(&mut self, id: u32) {
         let Some(path) = self.path_snapshot(id) else { return };
         let paint = self.stroke_paint();
-        let bounds = Canvas2D::path_bounds(&path, &paint);
+        let bounds = Canvas2D::paint_bounds(*path.bounds(), &paint);
         self.draw_shape(Some(paint), Some(bounds), true, |canvas, paint| {
             canvas.draw_path(&path, paint);
         });
@@ -1701,8 +1655,7 @@ impl Canvas2D {
     // The shadow and filter as one image filter (None when there are neither).
     fn effects(&self) -> Option<ImageFilter> {
         let s = &self.state;
-        let shadow = s.shadow_color.a() > 0 && (s.shadow_blur > 0.0 || s.shadow_offset != (0.0, 0.0));
-        if !shadow {
+        if !self.has_shadow() {
             return s.filter.clone();
         }
         // Canvas shadow blur is twice the Gaussian sigma.
@@ -1785,9 +1738,8 @@ impl Canvas2D {
         }
     }
 
-    // A path's bounds, with room for the stroke when it is stroked.
-    fn path_bounds(path: &SkPath, paint: &Paint) -> Rect {
-        let bounds = *path.bounds();
+    // Where a shape with these bounds lands, with room for the stroke when it is stroked.
+    fn paint_bounds(bounds: Rect, paint: &Paint) -> Rect {
         if paint.style() == PaintStyle::Fill {
             return bounds;
         }
@@ -1810,8 +1762,8 @@ impl Canvas2D {
             }
             "strokeRect" => {
                 let paint = self.stroke_paint();
-                let reach = paint.stroke_width().max(1.0) * paint.stroke_miter().max(1.0);
-                self.draw_shape(Some(paint), Some(rect.with_outset((reach, reach))), true, |canvas, paint| {
+                let bounds = Canvas2D::paint_bounds(rect, &paint);
+                self.draw_shape(Some(paint), Some(bounds), true, |canvas, paint| {
                     canvas.draw_rect(rect, paint);
                 });
             }
@@ -1837,9 +1789,9 @@ impl Canvas2D {
 
     // The left edge and baseline of text drawn at (0, 0) with the current textAlign, direction and textBaseline.
     fn text_offset(&self, width: f32) -> (f32, f32) {
-        let (ascent, descent) = self.state.font.ascent_descent();
+        let (ascent, descent) = self.state.text.font.ascent_descent();
         // start and end follow the direction: right to left, start is the right edge.
-        let align = match (self.state.text_align.as_str(), self.state.right_to_left) {
+        let align = match (self.state.text_align.as_str(), self.state.text.right_to_left) {
             ("start", true) | ("end", false) => "right",
             ("start", false) | ("end", true) => "left",
             (align, _) => align,
@@ -1861,7 +1813,7 @@ impl Canvas2D {
 
     // How wide one line of text is in the current font and typography.
     fn text_width(&self, text: &str) -> f64 {
-        f64::from(paragraph(text, &self.text_look(), None).max_intrinsic_width())
+        f64::from(paragraph(text, &self.state.text, None).max_intrinsic_width())
     }
 
     // fillText or strokeText. max_width: squeeze the text to fit (infinite: no limit).
@@ -1870,7 +1822,7 @@ impl Canvas2D {
             return;
         }
         let text = text.replace(['\n', '\r', '\t', '\u{c}'], " ");
-        let look = self.text_look();
+        let look = self.state.text.clone();
         let width = paragraph(&text, &look, None).max_intrinsic_width();
         let (dx, dy) = self.text_offset(width);
         let squeeze = if f64::from(width) > max_width { (max_width / f64::from(width)) as f32 } else { 1.0 };
@@ -1894,9 +1846,9 @@ impl Canvas2D {
     // emHeight ascent/descent, and the alphabetic, hanging and ideographic baselines (from the textBaseline).
     // The width has the letter and word spacing in it, like the drawn text.
     fn measure_text(&self, text: &str) -> Vec<f64> {
-        let look = self.text_look();
+        let look = &self.state.text;
         let font = &look.font;
-        let width = paragraph(text, &look, None).max_intrinsic_width();
+        let width = paragraph(text, look, None).max_intrinsic_width();
         let (ascent, descent) = font.ascent_descent();
         let (dx, dy) = self.text_offset(width);
         // The ink of the glyphs (from the font), stretched to the spaced width on the right.
@@ -2080,7 +2032,7 @@ fn frame_canvas(output: &str, size: &FrameSize) -> Result<Canvas2D> {
 fn paint_frames<'a>(output: &str, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'a, Canvas2D>, draw: &mut dyn FnMut(f64) -> Result<()>, still_time: f64) -> Result<Drawn> {
     check_see_through(output, size.transparent)?;
     let mut paint = |time: f64| -> Result<()> {
-        canvas().begin_frame();
+        canvas().reset();
         draw(time)
     };
     if is_still(output) {
@@ -2102,13 +2054,6 @@ fn paint_frames<'a>(output: &str, size: &FrameSize, canvas: &dyn Fn() -> RefMut<
     }
     writer.finish()?;
     Ok(Drawn { frames, ..Default::default() })
-}
-
-/// Draw every frame of a video with Skia, or one picture (at still_time) when the output is .png/.jpg/.webp.
-/// `draw(canvas, time)` draws one frame on a cleared canvas.
-pub fn draw_frames(output: &str, size: &FrameSize, draw: &mut dyn FnMut(&skia_safe::Canvas, f64) -> Result<()>, still_time: f64) -> Result<Drawn> {
-    let ctx = RefCell::new(frame_canvas(output, size)?);
-    paint_frames(output, size, &|| ctx.borrow_mut(), &mut |time| draw(ctx.borrow_mut().surface.canvas(), time), still_time)
 }
 
 // ---------- Text laid out by Skia (templates and captions) ----------
@@ -2411,15 +2356,11 @@ fn template_defaults(o: &TemplateOptions, layout: &TemplateLayout) -> Template {
     }
 }
 
-fn template_size(o: &Template) -> FrameSize {
-    FrameSize { width: o.width as u32, height: o.height as u32, fps: o.fps, duration: o.duration, transparent: o.transparent, audio: None }
-}
-
-// Draw a template's frames (on a Skia canvas that starts clear each frame).
+// Draw a template's frames (on a Skia canvas that starts clear each frame). Warns about fonts that are not installed.
 fn draw_template(output: &str, o: &Template, still_time: f64, draw: impl Fn(&Canvas, f64)) -> Result<Drawn> {
-    let size = template_size(o);
+    let size = FrameSize { width: o.width as u32, height: o.height as u32, fps: o.fps, duration: o.duration, transparent: o.transparent, audio: None };
     let ctx = RefCell::new(frame_canvas(output, &size)?);
-    paint_frames(
+    let mut drawn = paint_frames(
         output,
         &size,
         &|| ctx.borrow_mut(),
@@ -2428,7 +2369,9 @@ fn draw_template(output: &str, o: &Template, still_time: f64, draw: impl Fn(&Can
             Ok(())
         },
         still_time,
-    )
+    )?;
+    drawn.warnings = font_warnings(&[&o.brand.fonts.heading, &o.brand.fonts.body]);
+    Ok(drawn)
 }
 
 // Sizes scale with the frame: 1% of the width of a 1920x1080 frame, measured on the frame's shorter side, so text is
@@ -2830,29 +2773,20 @@ fn draw_counter(canvas: &Canvas, t: f64, o: &Template, count: &CounterOptions, p
     }
 }
 
-/// An animated title card (big text and an optional subtitle). A picture (.png/.jpg) shows the moment
-/// when everything is on screen.
-pub fn title(output: &str, options: &TemplateOptions) -> Result<Drawn> {
-    title_with(output, options, &TemplateLayout::default())
-}
-
-/// A title with layout and motion options (align, position, size, animation, max lines, colors).
+/// An animated title card (big text and an optional subtitle), with layout and motion options (align, position,
+/// size, animation, max lines, colors). A picture (.png/.jpg) shows the moment when everything is on screen.
 pub fn title_with(output: &str, options: &TemplateOptions, layout: &TemplateLayout) -> Result<Drawn> {
     layout.check(TITLE_ANIMATIONS)?;
     let o = template_defaults(options, layout);
-    let mut warnings = font_warnings(&[&o.brand.fonts.heading, &o.brand.fonts.body]);
+    let mut warnings = Vec::new();
     let plan = plan_title(&o, &mut warnings);
     let mut drawn = draw_template(output, &o, plan.still, |canvas, t| draw_title(canvas, t, &o, &plan))?;
     drawn.warnings.extend(warnings);
     Ok(drawn)
 }
 
-/// A see-through name and role bar for the lower part of the frame.
-pub fn lower_third(output: &str, options: &TemplateOptions) -> Result<Drawn> {
-    lower_third_with(output, options, &TemplateLayout::default())
-}
-
-/// A lower third with layout and motion options (align, position, size, animation, colors).
+/// A see-through name and role bar for the lower part of the frame, with layout and motion options (align,
+/// position, size, animation, colors).
 pub fn lower_third_with(output: &str, options: &TemplateOptions, layout: &TemplateLayout) -> Result<Drawn> {
     layout.check(LOWER_THIRD_ANIMATIONS)?;
     let mut o = template_defaults(options, layout);
@@ -2860,11 +2794,8 @@ pub fn lower_third_with(output: &str, options: &TemplateOptions, layout: &Templa
     if has_extension(output, &["jpg", "jpeg"]) {
         bail!("A lower third is see-through, and a .jpg cannot be: use .png (a picture) or .mov / .webm (video).");
     }
-    let warnings = font_warnings(&[&o.brand.fonts.heading, &o.brand.fonts.body]);
     let plan = plan_lower_third(&o);
-    let mut drawn = draw_template(output, &o, 1.6f64.min(o.duration / 2.0), |canvas, t| draw_lower_third(canvas, t, &o, &plan))?;
-    drawn.warnings.extend(warnings);
-    Ok(drawn)
+    draw_template(output, &o, 1.6f64.min(o.duration / 2.0), |canvas, t| draw_lower_third(canvas, t, &o, &plan))
 }
 
 /// The counter's own options: counts from `from` (default 0) to `to`, with an optional prefix and suffix.
@@ -2878,23 +2809,15 @@ pub struct CounterOptions {
     pub decimals: Option<u32>,
 }
 
-/// An animated number counting up, with a label (options.text).
-pub fn counter(output: &str, options: &TemplateOptions, count: &CounterOptions) -> Result<Drawn> {
-    counter_with(output, options, count, &TemplateLayout::default())
-}
-
-/// A counter with layout options (align, position, size, colors).
+/// An animated number counting up, with a label (options.text) and layout options (align, position, size, colors).
 pub fn counter_with(output: &str, options: &TemplateOptions, count: &CounterOptions, layout: &TemplateLayout) -> Result<Drawn> {
     layout.check(&["none"])?;
     if !count.to.is_finite() || !count.from.unwrap_or(0.0).is_finite() {
         bail!("--to and --from must be numbers.");
     }
     let o = template_defaults(options, layout);
-    let warnings = font_warnings(&[&o.brand.fonts.heading, &o.brand.fonts.body]);
     let plan = plan_counter(&o, count);
-    let mut drawn = draw_template(output, &o, o.duration * 0.8, |canvas, t| draw_counter(canvas, t, &o, count, &plan))?;
-    drawn.warnings.extend(warnings);
-    Ok(drawn)
+    draw_template(output, &o, o.duration * 0.8, |canvas, t| draw_counter(canvas, t, &o, count, &plan))
 }
 
 // ---------- Canvas: the agent's own drawing code ----------
@@ -3118,11 +3041,11 @@ const CANVAS_JS: &str = r##"(() => {
   // ---------- Canvases ----------
 
   // A canvas: the one the drawing makes (number 0), or one made with createCanvas / new Canvas.
+  const side = (v) => Math.max(0, Math.floor(Number(v)) || 0);
   class Canvas {
     constructor(width = 300, height = 150, id) {
-      const size = (v) => Math.max(0, Math.floor(Number(v)) || 0);
-      this._width = size(width);
-      this._height = size(height);
+      this._width = side(width);
+      this._height = side(height);
       if (id === undefined) {
         this._id = N.newCanvas(this._width, this._height);
         canvasFreed.register(this, this._id);
@@ -3136,8 +3059,8 @@ const CANVAS_JS: &str = r##"(() => {
     // A new size clears the canvas and its context's state (the drawing's own canvas keeps its size).
     _resize(width, height) {
       if (this._id === 0) return;
-      this._width = Math.max(0, Math.floor(Number(width)) || 0);
-      this._height = Math.max(0, Math.floor(Number(height)) || 0);
+      this._width = side(width);
+      this._height = side(height);
       N.resizeCanvas(this._id, this._width, this._height);
       this._context?._reset();
     }
@@ -3651,7 +3574,6 @@ pub fn canvas(script: &str, output: &str, options: &CanvasOptions) -> Result<Dra
     let library: Rc<RefCell<Library>> = Rc::default();
     let (main_width, main_height) = frame_dimensions(output, &size);
     let main = Canvas2D::sharing(main_width, main_height, library.clone())?;
-    let (canvas_width, canvas_height) = (main.width(), main.height());
     let canvases = Rc::new(RefCell::new(Canvases { list: vec![Some(main)], library }));
     let module_name = path_string(sound::tidy_path(&file));
 
@@ -3699,7 +3621,7 @@ pub fn canvas(script: &str, output: &str, options: &CanvasOptions) -> Result<Dra
             .find_map(JsValue::into_function)
             .ok_or_else(|| anyhow!("{script} must export its drawing: export default function draw(ctx, t, info) {{ ... }}"))?;
         let setup: Function = js.globals().get("__joeditSetup")?;
-        let call: Function = setup.call((json_text(&info), canvas_width, canvas_height, draw))?;
+        let call: Function = setup.call((json_text(&info), main_width, main_height, draw))?;
         let flush: Function = js.globals().get("__joeditFlush")?;
 
         paint_frames(
@@ -4161,7 +4083,7 @@ fn plan_captions(words: &[CaptionWord], options: &CaptionsOverlayOptions, layout
 
 // Draw one caption state on a clear canvas.
 fn draw_caption_state(ctx: &mut Canvas2D, captions: &Captions, state: &CaptionState) -> Result<()> {
-    ctx.begin_frame();
+    ctx.reset();
     if let Some(group) = state.group {
         let entrance = f64::from(state.entrance + 1) / 4.0;
         draw_caption(ctx, &captions.groups[group], state.active, &captions.look, entrance.min(1.0), &captions.animation)?;
@@ -4169,14 +4091,10 @@ fn draw_caption_state(ctx: &mut Canvas2D, captions: &Captions, state: &CaptionSt
     Ok(())
 }
 
-/// A see-through video (.mov) of animated captions for these words, to lay over a video, drawn by Skia.
+/// A see-through video (.mov) of animated captions for these words, to lay over a video, drawn by Skia, with their
+/// own font, size, colors, box, capitals, caption length, lines, margin and animation.
 /// Only one picture per caption state is drawn (not one per frame), so long videos are quick.
 /// speaker_colors: words that carry a "speaker" (from listen speakers) get a color per speaker.
-pub fn captions_overlay(words: &[CaptionWord], output: &str, options: &CaptionsOverlayOptions) -> Result<CaptionGroups> {
-    captions_overlay_with(words, output, options, &CaptionLayout::default())
-}
-
-/// Captions with their own font, size, colors, box, capitals, caption length, lines, margin and animation.
 pub fn captions_overlay_with(words: &[CaptionWord], output: &str, options: &CaptionsOverlayOptions, layout: &CaptionLayout) -> Result<CaptionGroups> {
     let captions = plan_captions(words, options, layout)?;
     let mut ctx = Canvas2D::new(options.width, options.height)?;
