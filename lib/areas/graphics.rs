@@ -116,17 +116,8 @@ fn tail(text: &str, chars: usize) -> String {
 fn open_chrome(profile: &Path, timeout: Duration) -> Result<Chrome> {
     let mut command = Process::new(find_chrome()?);
     command
-        .args([
-            "--headless=new".to_string(),
-            "--remote-debugging-port=0".to_string(),
-            format!("--user-data-dir={}", path_string(profile)),
-            "--hide-scrollbars".to_string(),
-            "--no-first-run".to_string(),
-            "--no-default-browser-check".to_string(),
-            "--mute-audio".to_string(),
-            "--allow-file-access-from-files".to_string(),
-            "about:blank".to_string(),
-        ])
+        .arg(format!("--user-data-dir={}", path_string(profile)))
+        .args(["--headless=new", "--remote-debugging-port=0", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check", "--mute-audio", "--allow-file-access-from-files", "about:blank"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -3583,7 +3574,6 @@ pub fn canvas(script: &str, output: &str, options: &CanvasOptions) -> Result<Dra
     let library: Rc<RefCell<Library>> = Rc::default();
     let (main_width, main_height) = frame_dimensions(output, &size);
     let main = Canvas2D::sharing(main_width, main_height, library.clone())?;
-    let (canvas_width, canvas_height) = (main.width(), main.height());
     let canvases = Rc::new(RefCell::new(Canvases { list: vec![Some(main)], library }));
     let module_name = path_string(sound::tidy_path(&file));
 
@@ -3631,7 +3621,7 @@ pub fn canvas(script: &str, output: &str, options: &CanvasOptions) -> Result<Dra
             .find_map(JsValue::into_function)
             .ok_or_else(|| anyhow!("{script} must export its drawing: export default function draw(ctx, t, info) {{ ... }}"))?;
         let setup: Function = js.globals().get("__joeditSetup")?;
-        let call: Function = setup.call((json_text(&info), canvas_width, canvas_height, draw))?;
+        let call: Function = setup.call((json_text(&info), main_width, main_height, draw))?;
         let flush: Function = js.globals().get("__joeditFlush")?;
 
         paint_frames(
