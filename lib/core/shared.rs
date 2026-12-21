@@ -390,11 +390,16 @@ fn not_installed(program: &str, error: std::io::Error) -> Error {
     }
 }
 
-/// True if a program can be found on this computer. Windows has `where` instead of `which`.
+/// True if a program is in a folder on the PATH (and, on macOS and Linux, may be run).
 pub fn has_program(program: &str) -> bool {
-    let mut command = Process::new(if cfg!(windows) { "where" } else { "which" });
-    command.arg(program).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    spawn_safely(&mut command).and_then(|mut child| child.wait()).is_ok_and(|status| status.success())
+    let runs = |meta: fs::Metadata| {
+        #[cfg(unix)]
+        let may_run = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+        #[cfg(not(unix))]
+        let may_run = true;
+        meta.is_file() && may_run
+    };
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|folder| fs::metadata(folder.join(exe_name(program))).is_ok_and(runs))
 }
 
 /// Run ffmpeg quietly, always overwriting the output.
@@ -598,37 +603,6 @@ fn feeds_audio(after: &str) -> bool {
     let video_a = ["alphamerge", "alphaextract", "amplify", "atadenoise", "avgblur"];
     (name.starts_with('a') && !video_a.contains(&name.as_str()))
         || ["volume", "pan", "loudnorm", "highpass", "lowpass", "equalizer", "dynaudnorm", "silenceremove", "showwaves", "showwavespic", "showspectrumpic", "ebur128", "silencedetect", "join", "channelsplit", "compand", "earwax", "extrastereo", "firequalizer", "rubberband", "sidechaincompress", "stereotools", "treble", "bass", "superequalizer", "speechnorm"].contains(&name.as_str())
-}
-
-/// ffmpeg running in the background: other work (more scenes, Chrome renders) keeps going while it runs.
-/// Call `wait()` to get its result.
-pub struct FfmpegTask {
-    child: Child,
-    messages: Messages,
-}
-
-impl FfmpegTask {
-    pub fn wait(mut self) -> Result<()> {
-        let status = self.child.wait()?;
-        if !status.success() {
-            bail!("ffmpeg failed: {}", self.messages.read().trim());
-        }
-        Ok(())
-    }
-}
-
-/// Start ffmpeg without waiting (TypeScript's ffmpegAsync). cwd: see `run_with`.
-pub fn ffmpeg_async<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<FfmpegTask> {
-    let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
-    all.extend(bt709(args));
-    let (messages, stderr) = Messages::new()?;
-    let mut command = Process::new(FFMPEG.as_str());
-    command.args(&all).stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    let child = spawn_safely(&mut command).map_err(|error| not_installed("ffmpeg", error))?;
-    Ok(FfmpegTask { child, messages })
 }
 
 /// Run an ffmpeg analysis filter over a file and return ffmpeg's log text.
@@ -2253,20 +2227,8 @@ pub fn string_flag(args: &Args, name: &str) -> Result<String> {
 /// The closest name to a typo ("trimm" → "trim"), or None when nothing is close.
 pub fn closest(word: &str, names: &[&str]) -> Option<String> {
     // Edit distance: how many letters to add, remove or change to turn one word into the other.
-    let distance = |a: &str, b: &str| {
-        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-        let mut row: Vec<usize> = (0..=b.len()).collect();
-        for i in 1..=a.len() {
-            let mut next = vec![i];
-            for j in 1..=b.len() {
-                next.push((row[j] + 1).min(next[j - 1] + 1).min(row[j - 1] + usize::from(a[i - 1] != b[j - 1])));
-            }
-            row = next;
-        }
-        row[b.len()]
-    };
     let word_lower = word.to_lowercase();
-    let mut ranked: Vec<(usize, &str)> = names.iter().map(|name| (distance(&word_lower, &name.to_lowercase()), *name)).collect();
+    let mut ranked: Vec<(usize, &str)> = names.iter().map(|name| (strsim::levenshtein(&word_lower, &name.to_lowercase()), *name)).collect();
     ranked.sort_by_key(|(d, _)| *d); // stable, like JavaScript's sort: the first of equals wins
     let limit = 2.max(word.chars().count() / 3);
     ranked.first().filter(|(d, _)| *d <= limit).map(|(_, name)| name.to_string())
@@ -2995,20 +2957,6 @@ pub fn is_running(pid: &Value) -> bool {
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     // A finished child this program never waited for lingers as a "zombie": it is not running.
     system.process(pid).is_some_and(|p| !matches!(p.status(), sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead))
-}
-
-/// Ask a program to stop (SIGTERM; on Windows it is ended). Returns false if it was not found.
-pub fn kill_process(pid: u32) -> bool {
-    if pid == 0 {
-        return false; // not started yet (and 0 would mean "every program in this group")
-    }
-    let pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    match system.process(pid) {
-        Some(process) => process.kill_with(sysinfo::Signal::Term).unwrap_or_else(|| process.kill()),
-        None => false,
-    }
 }
 
 // ---------- Packs ----------
