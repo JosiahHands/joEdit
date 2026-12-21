@@ -2630,7 +2630,7 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
         let file = ctx.cache_file(&format!("score-{key}.wav"));
         let score: music::Score = read_json_as(&score_file)?;
         let beat_count = if Path::new(&file).exists() {
-            music::score_to_midi(&score, &music::MidiOptions::default())?.beats
+            music::score_to_midi(&score)?.beats
         } else {
             music::compose(&score_file, &file, None)?.get("beats").and_then(Value::as_f64).unwrap_or(0.0)
         };

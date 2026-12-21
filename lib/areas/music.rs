@@ -3739,14 +3739,6 @@ pub struct Midi {
     pub beats: f64,
 }
 
-/// Options for `score_to_midi`. first_part: unused (kept for older callers; each part keeps its own performance).
-/// drums: false leaves the drums out (default true).
-#[derive(Debug, Clone, Default)]
-pub struct MidiOptions {
-    pub first_part: Option<usize>,
-    pub drums: Option<bool>,
-}
-
 // The tempo track and the file around a list of tracks.
 fn midi_file(score: &Score, tracks: Vec<Vec<u8>>) -> Vec<u8> {
     let tempo = score.tempo.unwrap_or(120.0);
@@ -3909,11 +3901,14 @@ fn perform_drums(score: &Score, grid: &[Event]) -> Result<Vec<Event>> {
 }
 
 /// Build a complete MIDI file from a score: every part (with its feel, swells, vibrato and pedal) and the drums.
-pub fn score_to_midi(score: &Score, options: &MidiOptions) -> Result<Midi> {
-    let arranged = arrange(score)?;
+pub fn score_to_midi(score: &Score) -> Result<Midi> {
+    midi_of(score, &arrange(score)?)
+}
+
+fn midi_of(score: &Score, arranged: &Arranged) -> Result<Midi> {
     let beats_per_bar = score.beats_per_bar.unwrap_or(4.0);
     let beats = (arranged.bars * beats_per_bar).max(arranged.beats);
-    let drums = if options.drums == Some(false) { Vec::new() } else { perform_drums(score, &arranged.drums)? };
+    let drums = perform_drums(score, &arranged.drums)?;
     if arranged.parts.iter().all(|p| p.events.is_empty()) && drums.is_empty() {
         bail!("The score has no notes. Add \"tracks\" (notes, melody or chords) or \"drums\".");
     }
@@ -5184,7 +5179,7 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
         result["advice"] = json!(advice);
     }
     if midi_only {
-        std::fs::write(output, score_to_midi(&score, &MidiOptions::default())?.midi)?;
+        std::fs::write(output, midi_of(&score, &arranged)?.midi)?;
         return answer(result);
     }
     // The musical length plus the tail, where the final chord and the space ring out, then mastered.
@@ -7092,26 +7087,25 @@ pub fn commands() -> Commands {
         ),
         (
             "starters",
-            Command::new(format!("starters  → a finished starting score for each genre ({})", STARTER_NAMES.join(", ")), |_| {
-                let list: Vec<Value> = starters().iter().map(|(name, s)| json!({ "name": name, "description": s.description })).collect();
+            Command::new(format!("starters  → a finished starting score for each genre ({})", starter_names().join(", ")), |_| {
+                let list: Vec<Value> = STARTER_SCORES.iter().map(|(name, (description, _, score))| json!({ "name": name, "description": starter_description(description, score) })).collect();
                 answer(json!({ "starters": list }))
             }),
         ),
         (
             "starter",
-            Command::new(format!("starter <{}> <score.json>  (writes a starting score to change and compose)", STARTER_NAMES.join("|")), |a| {
+            Command::new(format!("starter <{}> <score.json>  (writes a starting score to change and compose)", starter_names().join("|")), |a| {
                 let (name, output) = (a.arg(0), a.arg(1));
-                let Some(starter) = starters().get(name) else {
-                    bail!("Unknown starter \"{name}\". Starters: {}", starters().keys().copied().collect::<Vec<_>>().join(", "));
+                let Some((description, notes, score)) = STARTER_SCORES.get(name) else {
+                    bail!("Unknown starter \"{name}\". Starters: {}", starter_names().join(", "));
                 };
                 if output.is_empty() {
                     bail!("Give the score file to write, e.g. starter pop score.json");
                 }
-                // The score as written above (its keys in this order), indented by 2 spaces.
-                let score = STARTER_SCORES.get(name).map(|(_, _, score)| score.clone()).unwrap_or_else(|| json!(starter.score));
-                std::fs::write(output, json_pretty(&score))?;
+                // The score as written below (its keys in this order), indented by 2 spaces.
+                std::fs::write(output, json_pretty(score))?;
                 let next = format!("{CLI} music compose {} song.wav", serde_json::to_string(output)?);
-                answer(json!({ "output": output, "description": starter.description, "notes": starter.notes, "next": next }))
+                answer(json!({ "output": output, "description": starter_description(description, score), "notes": notes, "next": next }))
             }),
         ),
         (
@@ -7715,33 +7709,14 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
     ])
 });
 
-/// A starting score for a genre: what it is, what makes it work (notes), and the score.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Starter {
-    pub description: String,
-    pub notes: String,
-    pub score: Score,
+fn starter_names() -> Vec<&'static str> {
+    STARTER_SCORES.keys().copied().collect()
 }
 
-/// The starter names, in order (the usage line lists them).
-pub const STARTER_NAMES: &[&str] = &[
-    "pop", "lofi", "edm", "jazz", "rock", "cinematic", "hiphop", "folk", "orchestral", "ambient", "rnb", "trap", "house", "synthwave", "funk", "ballad",
-    "corporate", "dnb",
-];
-
-/// The starter scores by genre. Each description ends with its real tempo and length.
-pub fn starters() -> &'static IndexMap<&'static str, Starter> {
-    static STARTERS: LazyLock<IndexMap<&'static str, Starter>> = LazyLock::new(|| {
-        STARTER_SCORES
-            .iter()
-            .map(|(name, (description, notes, score))| {
-                let score: Score = serde_json::from_value(score.clone()).expect("a starter score is a score");
-                let tempo = score.tempo.unwrap_or(120.0);
-                let beats: f64 = score.sections.iter().flatten().map(|s| s.bars).sum::<f64>() * score.beats_per_bar.unwrap_or(4.0);
-                let description = format!("{description} ({} BPM, {} s)", js(tempo), js((beats * 60.0 / tempo).round()));
-                (*name, Starter { description, notes: notes.to_string(), score })
-            })
-            .collect()
-    });
-    &STARTERS
+// A starter's description, ending with its real tempo and length.
+fn starter_description(description: &str, score: &Value) -> String {
+    let score: Score = serde_json::from_value(score.clone()).expect("a starter score is a score");
+    let tempo = score.tempo.unwrap_or(120.0);
+    let beats: f64 = score.sections.iter().flatten().map(|s| s.bars).sum::<f64>() * score.beats_per_bar.unwrap_or(4.0);
+    format!("{description} ({} BPM, {} s)", js(tempo), js((beats * 60.0 / tempo).round()))
 }

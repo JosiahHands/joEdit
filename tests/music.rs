@@ -43,7 +43,7 @@ fn to_score(value: Value) -> Score {
 }
 
 fn midi_of(value: Value) -> music::Midi {
-    music::score_to_midi(&to_score(value), &music::MidiOptions::default()).expect("score_to_midi")
+    music::score_to_midi(&to_score(value)).expect("score_to_midi")
 }
 
 // A JSON object with some keys changed ({ ...groove, feel: "exact" }).
