@@ -8,7 +8,7 @@
 use crate::areas::{fx, video};
 use crate::core::shared::*;
 use image::imageops::{self, FilterType};
-use image::{RgbImage, RgbaImage};
+use image::RgbaImage;
 use skia_safe::{BlendMode, Canvas, ClipOp, Color, Paint, Point, RRect, Rect, SamplingOptions, TileMode, color_filters, image_filters};
 use std::path::Path;
 
@@ -478,8 +478,7 @@ pub struct Layer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub angle: Option<f64>, // the gradient's direction in degrees: 90 = top to bottom (default), 0 = left to right
 }
-// Note: TypeScript's Layer also had `color` (a rectangle's fill); it is TextStyle's `color` here (the same JSON field).
-// A shape's outline uses the text style's `stroke` (color) and `strokeWidth`.
+// A shape's fill is the text style's `color`, its outline the text style's `stroke` (color) and `strokeWidth`.
 
 /// A design.json: a canvas size, a background and layers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -542,20 +541,14 @@ pub fn load_picture(path: &str) -> Result<skia_safe::Image> {
     load_image(&require_file(path)?)
 }
 
-// Paint that draws a soft canvas-style shadow under what it draws (canvas blur ≈ 2 × sigma).
-fn shadow_paint(color: Color, blur: f64, offset_y: f64) -> Paint {
+// Paint that draws a soft canvas-style shadow (canvas blur ≈ 2 × sigma) under what it draws, or with `only` the
+// shadow alone: for shadows and glows under a picture drawn once on top (so its see-through parts stay see-through).
+fn shadow_paint(color: Color, blur: f64, offset_y: f64, only: bool) -> Paint {
+    let (offset, sigma) = ((0.0, offset_y as f32), ((blur / 2.0) as f32, (blur / 2.0) as f32));
+    let shadow = if only { image_filters::drop_shadow_only } else { image_filters::drop_shadow };
     let mut paint = Paint::default();
     paint.set_anti_alias(true);
-    paint.set_image_filter(image_filters::drop_shadow((0.0, offset_y as f32), ((blur / 2.0) as f32, (blur / 2.0) as f32), color, None, None, None));
-    paint
-}
-
-// Paint that draws only the soft shadow of what it draws (not the thing itself), for shadows and glows
-// under a picture that is drawn once on top (so see-through parts of the picture stay see-through).
-fn shadow_only_paint(color: Color, blur: f64, offset_y: f64) -> Paint {
-    let mut paint = Paint::default();
-    paint.set_anti_alias(true);
-    paint.set_image_filter(image_filters::drop_shadow_only((0.0, offset_y as f32), ((blur / 2.0) as f32, (blur / 2.0) as f32), color, None, None, None));
+    paint.set_image_filter(shadow(offset, sigma, color, None, None, None));
     paint
 }
 
@@ -690,7 +683,7 @@ fn draw_shape(canvas: &Canvas, layer: &Layer, style: &TextStyle, (x, y, width, h
         bail!("Unknown shape \"{shape}\". Shapes: rect, ellipse.");
     }
     let mut paint = match layer.style.shadow.filter(|s| *s > 0.0) {
-        Some(shadow) => shadow_paint(parse_color(&branded(layer.style.shadow_color.as_deref(), brand).unwrap_or("rgba(0,0,0,0.5)".into()))?, shadow, shadow / 4.0),
+        Some(shadow) => shadow_paint(parse_color(&branded(layer.style.shadow_color.as_deref(), brand).unwrap_or("rgba(0,0,0,0.5)".into()))?, shadow, shadow / 4.0, false),
         None => Paint::default(),
     };
     paint.set_anti_alias(true);
@@ -748,11 +741,11 @@ fn draw_picture_layer(canvas: &Canvas, layer: &Layer, picture: &skia_safe::Image
     let at = (x as f32, y as f32);
     let color_of = |value: &Option<String>, fallback: &str| parse_color(&branded(value.as_deref(), brand).unwrap_or(fallback.to_string()));
     if let Some(shadow) = layer.style.shadow.filter(|s| *s > 0.0) {
-        canvas.draw_image(&sprite, at, Some(&shadow_only_paint(color_of(&layer.style.shadow_color, "rgba(0,0,0,0.5)")?, shadow, shadow / 4.0)));
+        canvas.draw_image(&sprite, at, Some(&shadow_paint(color_of(&layer.style.shadow_color, "rgba(0,0,0,0.5)")?, shadow, shadow / 4.0, true)));
     }
     if let Some(glow) = layer.glow.filter(|g| *g > 0.0) {
         // Two passes make the glow visible around thin shapes too.
-        let paint = shadow_only_paint(color_of(&layer.glow_color, "#FFFFFF")?, glow, 0.0);
+        let paint = shadow_paint(color_of(&layer.glow_color, "#FFFFFF")?, glow, 0.0, true);
         canvas.draw_image(&sprite, at, Some(&paint));
         canvas.draw_image(&sprite, at, Some(&paint));
     }
@@ -1194,11 +1187,6 @@ pub fn upscale(input: &str, output: &str, scale: f64, style: &str) -> Result<Ans
     answer(json!({ "width": width, "height": height, "model": model }))
 }
 
-// A picture's pixels, upright, as RGB (see-through parts keep their color; alpha is dropped).
-fn rgb_pixels(input: &str) -> Result<RgbImage> {
-    Ok(image::DynamicImage::ImageRgba8(open_picture(&require_file(input)?)?).to_rgb8())
-}
-
 // Run an ONNX model with one picture-shaped input (1 x 3 x height x width); answers its first output's numbers.
 fn run_model(name: &str, pixels: Vec<f32>, width: u32, height: u32) -> Result<Vec<f32>> {
     let model = onnx_model(name, "onnx/model.onnx")?;
@@ -1214,26 +1202,13 @@ fn run_model(name: &str, pixels: Vec<f32>, width: u32, height: u32) -> Result<Ve
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const SPREAD: [f32; 3] = [0.229, 0.224, 0.225];
 
-/// The subject's mask (cutout model): one byte per pixel, 255 = subject, 0 = background, soft in between.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Mask {
-    pub mask: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// Where the subject is. Uses BiRefNet (the cutout model), prepared the same way rembg does it.
-pub fn subject_mask(input: &str) -> Result<Mask> {
-    let picture = open_picture(&require_file(input)?)?;
-    Ok(picture_mask(&picture)?.0)
-}
-
 /// About how much memory (GB) the cutout model takes while it runs (measured: 9.2 GB for any picture size).
 pub const CUTOUT_RAM_GB: f64 = 9.0;
 
-// The subject's mask of a picture in memory, and how sure the model is that there is a subject (0..1: the most
-// certain pixel). See-through parts of the picture are never subject.
-fn picture_mask(picture: &RgbaImage) -> Result<(Mask, f32)> {
+// Where the subject is (BiRefNet, the cutout model, prepared the same way rembg does it): one byte per pixel,
+// 255 = subject, 0 = background, soft in between; and how sure the model is that there is a subject (0..1: the
+// most certain pixel). See-through parts of the picture are never subject.
+fn picture_mask(picture: &RgbaImage) -> Result<(Vec<u8>, f32)> {
     const SIZE: u32 = 1024;
     let (width, height) = picture.dimensions();
     require_model("cutout")?;
@@ -1270,7 +1245,7 @@ fn picture_mask(picture: &RgbaImage) -> Result<(Mask, f32)> {
     for (value, pixel) in mask.iter_mut().zip(picture.pixels()) {
         *value = ((u32::from(*value) * u32::from(pixel.0[3]) + 127) / 255) as u8;
     }
-    Ok((Mask { mask, width, height }, high))
+    Ok((mask, high))
 }
 
 /// Remove the background. Output is a PNG with a see-through background, or with mask = true a black and white
@@ -1282,7 +1257,8 @@ pub fn cutout(input: &str, output: &str, mask: bool) -> Result<Answer> {
         bail!("Use a .png (or .webp) output so the background can be see-through.");
     }
     let mut picture = open_picture(input)?;
-    let (Mask { mask: alpha, width, height }, certainty) = picture_mask(&picture)?;
+    let (width, height) = picture.dimensions();
+    let (alpha, certainty) = picture_mask(&picture)?;
     let coverage = alpha.iter().map(|a| f64::from(*a)).sum::<f64>() / 255.0 / alpha.len().max(1) as f64;
     // The picture is changed in place (one copy of a big photo in memory, not three).
     for (pixel, a) in picture.pixels_mut().zip(&alpha) {
@@ -1323,7 +1299,8 @@ fn bilinear(values: &[f32], width: u32, height: u32, new_width: u32, new_height:
 /// Answers { width, height }.
 pub fn depth(input: &str, output: &str) -> Result<Answer> {
     require_model("depth")?;
-    let picture = rgb_pixels(input)?;
+    // Upright, as RGB (see-through parts keep their color; alpha is dropped).
+    let picture = image::DynamicImage::ImageRgba8(open_picture(&require_file(input)?)?).to_rgb8();
     let (width, height) = picture.dimensions();
     // Prepared like the model's processor (DPT): the side closest to 518 px decides the scale, both sides
     // a multiple of 14, bicubic, then 0..1 minus the ImageNet averages.
