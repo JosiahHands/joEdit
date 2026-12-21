@@ -538,22 +538,12 @@ fn token_ids(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<Vec<i64>> 
 const SIGLIP_SCALE: f64 = 112.6689;
 const SIGLIP_BIAS: f64 = -16.7717;
 
-/// SigLIP vectors of pictures, one each. With cache_file, vectors are saved and reused when the same pictures
-/// are searched again.
-pub fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<Vec<Vec<f32>>> {
-    let (vectors, failed) = picture_vectors_or_failed(pictures, cache_file)?;
-    if let Some((n, error)) = failed.first() {
-        bail!("{}: {error}", pictures[*n]);
-    }
-    Ok(vectors)
-}
-
 // Pictures that could not be read: (number in the list, why).
 type Failed = Vec<(usize, String)>;
 
-// The vectors of the pictures that can be read; the others get an empty vector and are listed with their error.
-// The cache is only written when every picture was read.
-fn picture_vectors_or_failed(pictures: &[String], cache_file: Option<&str>) -> Result<(Vec<Vec<f32>>, Failed)> {
+// SigLIP vectors of the pictures that can be read; the others get an empty vector and are listed with their error.
+// With cache_file, vectors are saved (only when every picture was read) and reused when the same pictures are searched again.
+fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<(Vec<Vec<f32>>, Failed)> {
     let names: Vec<String> = pictures.iter().map(|p| base_name(p)).collect();
     if let Some(cache) = cache_file
         && let Some(saved) = fs::read(cache).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) // a broken cache is made again
@@ -711,7 +701,7 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     fs::create_dir_all(&cache_root)?;
     let key = short_hash(&candidates.iter().map(|c| resolve(&c.picture)).collect::<Vec<_>>().join("|"));
     let pictures: Vec<String> = candidates.iter().map(|c| c.picture.clone()).collect();
-    let (vectors, failed) = picture_vectors_or_failed(&pictures, Some(&file_in(&cache_root, &format!("{key}.json"))))?;
+    let (vectors, failed) = picture_vectors(&pictures, Some(&file_in(&cache_root, &format!("{key}.json"))))?;
     if !is_folder && let Some((_, error)) = failed.first() {
         bail!("{error}");
     }

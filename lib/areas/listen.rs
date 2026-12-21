@@ -752,28 +752,6 @@ pub fn sentences(words: &[Word]) -> Vec<Segment> {
 
 // ---------- Subtitle files ----------
 
-/// Split words into short groups that fit on screen: at most max_chars, a new group after a pause or a sentence end.
-/// Used for subtitle files here and for burned-in captions (graphics).
-pub fn word_groups(words: &[Word], max_chars: usize) -> Vec<Vec<Word>> {
-    let mut groups = Vec::new();
-    let mut current: Vec<Word> = Vec::new();
-    for word in words {
-        // Lengths count like JavaScript's .length (UTF-16 units: an emoji counts 2), as captions always have.
-        let length = current.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ").encode_utf16().count() + word.word.encode_utf16().count() + 1;
-        let previous = current.last();
-        let pause = previous.map(|p| word.start - p.end).unwrap_or(0.0);
-        let sentence_ended = previous.is_some_and(|p| ends_sentence(&p.word));
-        if !current.is_empty() && (length > max_chars || pause > 0.7 || sentence_ended) {
-            groups.push(std::mem::take(&mut current));
-        }
-        current.push(word.clone());
-    }
-    if !current.is_empty() {
-        groups.push(current);
-    }
-    groups
-}
-
 // "srt", "vtt" or "txt" from a file name, or "" for other files.
 fn subtitle_format(file: &str) -> &'static str {
     match file.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
