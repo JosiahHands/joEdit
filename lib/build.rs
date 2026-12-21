@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 include!("core/pins.rs");
 
@@ -26,23 +25,22 @@ fn main() {
     println!("cargo:rerun-if-changed=packs");
     println!("cargo:rerun-if-changed=libs/raylib");
     println!("cargo:rerun-if-changed=libs/three");
-    println!("cargo:rerun-if-changed=libs/fonts");
     println!("cargo:rerun-if-env-changed=JOEDIT_SKIP_FFMPEG");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     crate_versions(&manifest);
     pack_files(&manifest, &out);
     add_on_files(&manifest, &out);
-    // Without it the program still builds; AI models then ask for `joedit install onnxruntime`.
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    // Without it the program still builds; AI models then ask for `joedit install onnxruntime`.
     if let Err(error) = fetch_onnxruntime(&manifest.join("libs").join("onnxruntime"), &os, &arch) {
         println!("cargo:warning={error}");
     }
     if std::env::var("JOEDIT_SKIP_FFMPEG").is_ok_and(|v| !v.is_empty()) {
         return;
     }
-    if let Err(error) = fetch_ffmpeg(&manifest.join("libs").join("ffmpeg")) {
+    if let Err(error) = fetch_ffmpeg(&manifest.join("libs").join("ffmpeg"), &os, &arch) {
         panic!("Could not get FFmpeg for joEdit: {error}\n(set JOEDIT_SKIP_FFMPEG=1 to build without it and use an ffmpeg on the PATH)");
     }
 }
@@ -67,22 +65,14 @@ fn crate_versions(manifest: &Path) {
     println!("cargo:rustc-env=JOEDIT_CRATE_VERSIONS={}", found.join(","));
 }
 
-fn fetch_ffmpeg(folder: &Path) -> Result<(), String> {
-    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let Some((asset, sha256)) = ffmpeg_build(&os, &arch) else {
+fn fetch_ffmpeg(folder: &Path, os: &str, arch: &str) -> Result<(), String> {
+    let Some((asset, sha256)) = ffmpeg_build(os, arch) else {
         println!("cargo:warning=joEdit has no bundled FFmpeg for {os} {arch}: it will use an ffmpeg on the PATH.");
         return Ok(());
     };
-    let exe = if os == "windows" { ".exe" } else { "" };
-    let stamp = folder.join("VERSION");
-    let wanted = ffmpeg_stamp(asset);
-    let ready = ["ffmpeg", "ffprobe"].iter().all(|name| folder.join(format!("{name}{exe}")).exists());
-    if ready && fs::read_to_string(&stamp).is_ok_and(|text| text.lines().next() == Some(wanted.as_str())) {
+    if ffmpeg_ready(folder, os, arch) {
         return Ok(());
     }
-
-    // Download and check it.
     let url = ffmpeg_url(asset);
     let mut bytes = Vec::new();
     ureq::get(&url)
@@ -96,37 +86,12 @@ fn fetch_ffmpeg(folder: &Path) -> Result<(), String> {
     if got != sha256 {
         return Err(format!("{url} has the wrong checksum (expected {sha256}, got {got})"));
     }
-
-    // Unpack into a fresh folder, then keep only the two programs (and the stamp).
     let _ = fs::remove_dir_all(folder);
-    let unpack = folder.join("unpack");
-    fs::create_dir_all(&unpack).map_err(|e| e.to_string())?;
-    if asset.ends_with(".zip") {
-        zip::ZipArchive::new(std::io::Cursor::new(bytes))
-            .and_then(|mut archive| archive.extract(&unpack))
-            .map_err(|e| format!("unpacking {asset} failed: {e}"))?;
-    } else {
-        let archive = folder.join(asset);
-        fs::write(&archive, &bytes).map_err(|e| e.to_string())?;
-        let status = Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(&unpack).status();
-        if !status.is_ok_and(|s| s.success()) {
-            return Err(format!("unpacking {asset} with tar failed (Linux needs xz-utils)"));
-        }
-        let _ = fs::remove_file(&archive);
-    }
-    for name in ["ffmpeg", "ffprobe"] {
-        let file = format!("{name}{exe}");
-        let from = find(&unpack, &file).ok_or(format!("{file} is missing from {asset}"))?;
-        fs::rename(&from, folder.join(&file)).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(folder.join(&file), fs::Permissions::from_mode(0o755));
-        }
-    }
-    let _ = fs::remove_dir_all(&unpack);
-    fs::write(&stamp, format!("{wanted}\n{url}\nsha256 {sha256}\nGPL-3.0-or-later: https://github.com/jellyfin/jellyfin-ffmpeg\n")).map_err(|e| e.to_string())?;
-    Ok(())
+    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let archive = folder.join(asset);
+    fs::write(&archive, &bytes).map_err(|e| e.to_string())?;
+    unpack_ffmpeg(&archive, folder, os, arch)?;
+    fs::remove_file(&archive).map_err(|e| e.to_string())
 }
 
 // Every file in a folder and the folders inside it, as paths relative to it with "/" (sorted). Python caches and
@@ -178,19 +143,4 @@ fn add_on_files(manifest: &Path, out: &Path) {
     }
     code.push_str("];\n");
     fs::write(out.join("add_on_files.rs"), code).expect("writing add_on_files.rs");
-}
-
-// A file with this name somewhere inside a folder.
-fn find(folder: &Path, name: &str) -> Option<PathBuf> {
-    for entry in fs::read_dir(folder).ok()?.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find(&path, name) {
-                return Some(found);
-            }
-        } else if entry.file_name() == name {
-            return Some(path);
-        }
-    }
-    None
 }

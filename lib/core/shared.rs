@@ -3806,12 +3806,6 @@ pub fn onnxruntime_file() -> PathBuf {
     LIBS.join("onnxruntime").join(format!("{}onnxruntime{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX))
 }
 
-fn onnxruntime_current() -> bool {
-    let Some((entry, ..)) = onnxruntime_build(std::env::consts::OS, std::env::consts::ARCH) else { return false };
-    let stamp = fs::read_to_string(LIBS.join("onnxruntime").join("VERSION")).unwrap_or_default();
-    stamp.lines().next() == Some(onnxruntime_stamp(entry).as_str()) && onnxruntime_file().exists()
-}
-
 // ---------- Assets ----------
 // Assets are free downloads (instrument sounds, helper programs) saved in .assets/<name>.
 // Install one with: joedit install <name>
@@ -4100,7 +4094,7 @@ pub static ADD_ONS: &[AddOn] = &[
         needed_by: "Video and sound",
         license: "GPL-3.0-or-later (jellyfin-ffmpeg)",
         found: || ["ffmpeg", "ffprobe"].iter().all(|name| LIBS.join("ffmpeg").join(exe_name(name)).exists()),
-        current: ffmpeg_current,
+        current: || ffmpeg_ready(&LIBS.join("ffmpeg"), std::env::consts::OS, std::env::consts::ARCH),
         wanted: || true,
         install: install_ffmpeg,
     },
@@ -4110,7 +4104,7 @@ pub static ADD_ONS: &[AddOn] = &[
         needed_by: "AI models",
         license: "MIT",
         found: || onnxruntime_file().exists(),
-        current: onnxruntime_current,
+        current: || onnxruntime_ready(&LIBS.join("onnxruntime"), std::env::consts::OS, std::env::consts::ARCH),
         // setup installs it whenever .models/ holds a model (an update from joEdit 3.0, where it was built in).
         wanted: || AI_MODELS.keys().any(|name| is_model_installed(name)),
         install: install_onnxruntime,
@@ -4197,34 +4191,14 @@ pub fn add_on_matches(name: &str, folder: &Path) -> bool {
     !files.is_empty() && files.iter().all(|(file, sum)| sha256_of(&file.split('/').fold(folder.to_path_buf(), |path, part| path.join(part))).is_ok_and(|have| have == *sum))
 }
 
-fn ffmpeg_current() -> bool {
-    let Some((asset, _)) = ffmpeg_build(std::env::consts::OS, std::env::consts::ARCH) else { return false };
-    let folder = LIBS.join("ffmpeg");
-    let stamp = fs::read_to_string(folder.join("VERSION")).unwrap_or_default();
-    stamp.lines().next() == Some(ffmpeg_stamp(asset).as_str()) && ["ffmpeg", "ffprobe"].iter().all(|name| folder.join(exe_name(name)).exists())
-}
-
-// The pinned jellyfin-ffmpeg build for this system (core/pins.rs, the same one build.rs fetches): only ffmpeg and
-// ffprobe are kept, with the VERSION stamp build.rs writes.
+// The pinned jellyfin-ffmpeg build for this system (core/pins.rs, the same one build.rs fetches).
 fn install_ffmpeg(folder: &Path) -> Result<()> {
-    let Some((asset, sha256)) = ffmpeg_build(std::env::consts::OS, std::env::consts::ARCH) else {
-        bail!("joEdit has no FFmpeg build for {} {}: install ffmpeg with your package manager (joEdit then uses it).", platform(), arch());
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let Some((asset, sha256)) = ffmpeg_build(os, arch) else {
+        bail!("joEdit has no FFmpeg build for {os} {arch}: install ffmpeg with your package manager (joEdit then uses it).");
     };
-    let url = ffmpeg_url(asset);
-    let archive = download_checked(&url, sha256)?;
-    let unpacked = folder.join("unpack");
-    unpack_archive(&archive, &unpacked)?;
-    for name in ["ffmpeg", "ffprobe"] {
-        let from = program_inside(&unpacked, name).with_context(|| format!("{} is missing from {asset}", exe_name(name)))?;
-        fs::rename(&from, folder.join(exe_name(name)))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(folder.join(name), fs::Permissions::from_mode(0o755))?;
-        }
-    }
-    remove_folder(&unpacked);
-    fs::write(folder.join("VERSION"), format!("{}\n{url}\nsha256 {sha256}\nGPL-3.0-or-later: https://github.com/jellyfin/jellyfin-ffmpeg\n", ffmpeg_stamp(asset)))?;
+    let archive = download_checked(&ffmpeg_url(asset), sha256)?;
+    unpack_ffmpeg(&archive, folder, os, arch).map_err(|e| anyhow!(e))?;
     let _ = fs::remove_file(&archive);
     Ok(())
 }
