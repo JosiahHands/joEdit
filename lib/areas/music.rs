@@ -1130,8 +1130,7 @@ fn instrument_range(source: &Source) -> (f64, f64) {
             70 => (34.0, 72.0),
             71 => (50.0, 94.0),
             72 => (74.0, 108.0),
-            73 => (60.0, 96.0),
-            74..=79 => (60.0, 96.0),
+            73..=79 => (60.0, 96.0),
             105 => (48.0, 84.0),
             _ => (21.0, 108.0),
         },
@@ -2485,14 +2484,9 @@ fn pattern_hits(pattern: &[(String, String)], start: f64, bars: f64, beats_per_b
             continue;
         }
         let total = (bars * beats_per_bar * 4.0).round() as usize;
-        // A pattern of whole 4/4 bars is read bar by bar, like the comping patterns: in 3/4 each bar uses the first 12
-        // steps of each 16, so the downbeat stays on beat 1 instead of walking through the bar.
-        let per_bar = (beats_per_bar * 4.0).round() as usize;
-        let by_bar = steps.len().is_multiple_of(16) && per_bar != 16 && per_bar > 0;
         for step in 0..total {
             let at = start + step as f64 / 4.0;
-            let index = if by_bar { (step / per_bar * 16 + (step % per_bar) % 16) % steps.len() } else { step % steps.len() };
-            let c = steps[index];
+            let c = pattern_char(&steps, at, start, beats_per_bar);
             let base = match c {
                 'x' => 100.0,
                 'X' => 122.0,
@@ -4437,8 +4431,8 @@ fn synth_kit(events: &[Event], tempo: f64, seconds: f64, seed: f64, eight_o_eigh
         let start = at(e.beat);
         let choke = if *name == "openhat" { closed.iter().find(|c| **c > start).map(|c| c - start) } else { None };
         let (samples, pan, level) = machine_hit(name, (e.velocity / 127.0).clamp(0.0, 1.0), eight_o_eight, kick_hz, &mut noise, choke);
-        let angle = ((pan + 1.0) * std::f64::consts::PI) / 4.0;
-        let (left, right) = (angle.cos() * std::f64::consts::SQRT_2 * level, angle.sin() * std::f64::consts::SQRT_2 * level);
+        let (left, right) = pan_gains(pan);
+        let (left, right) = (left * level, right * level);
         let fade = (0.002 * rate) as usize;
         let count = samples.len();
         for (i, v) in samples.into_iter().enumerate() {
@@ -4454,7 +4448,13 @@ fn synth_kit(events: &[Event], tempo: f64, seconds: f64, seed: f64, eight_o_eigh
     out
 }
 
-// A mono sound placed left or right (equal loudness wherever it is).
+// The left and right gains that place a sound at `pan` (-1 left .. 1 right) with equal loudness wherever it is.
+fn pan_gains(pan: f64) -> (f64, f64) {
+    let angle = ((pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::PI) / 4.0;
+    (angle.cos() * std::f64::consts::SQRT_2, angle.sin() * std::f64::consts::SQRT_2)
+}
+
+// A mono sound placed left or right (pan_gains in f32).
 fn placed(mono: &[f32], pan: f64) -> sound::Channels {
     let angle = ((pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::PI) / 4.0;
     let (left, right) = (angle.cos() as f32 * std::f32::consts::SQRT_2, angle.sin() as f32 * std::f32::consts::SQRT_2);
@@ -4851,8 +4851,7 @@ fn part_sound(score: &Score, played: &Played, pan: f64, seconds: f64, palm_mute:
             Source::Synth(kind) => {
                 // A synth keeps its stereo (unison voices spread): the pan moves its balance.
                 let mut stereo = synth(kind, &events, tempo, seconds, seed);
-                let angle = ((side.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::PI) / 4.0;
-                let (left, right) = (angle.cos() * std::f64::consts::SQRT_2, angle.sin() * std::f64::consts::SQRT_2);
+                let (left, right) = pan_gains(side);
                 stereo[0].iter_mut().for_each(|v| *v *= left as f32);
                 stereo[1].iter_mut().for_each(|v| *v *= right as f32);
                 stereo
@@ -4926,10 +4925,14 @@ fn regions(arranged: &Arranged, tempo: f64, size: usize) -> Vec<(usize, usize)> 
     }
 }
 
-// The loudness (LUFS) of a stretch of a sound.
-fn lufs_between(channels: &[Vec<f32>], from: usize, to: usize) -> f64 {
-    let part: Vec<Vec<f32>> = channels.iter().map(|c| c[from.min(c.len())..to.min(c.len())].to_vec()).collect();
-    lufs(&part)
+// Samples from..to of a sound.
+fn stretch(channels: &[Vec<f32>], from: usize, to: usize) -> sound::Channels {
+    channels.iter().map(|c| c[from.min(c.len())..to.min(c.len())].to_vec()).collect()
+}
+
+// Left and right as one channel.
+fn mono_mix(channels: &[Vec<f32>]) -> Vec<f32> {
+    channels[0].iter().zip(&channels[1]).map(|(l, r)| (l + r) / 2.0).collect()
 }
 
 // A gain per section, gliding over 80 ms at each change (as section_dynamics does).
@@ -4974,8 +4977,7 @@ fn lift_melodies(stems: &mut [Stem], score: &Score, arranged: &Arranged, tempo: 
 // How far a melody sits over (+) or under (-) the band in a stretch, the way review --stems hears it: the median,
 // over the 400 ms blocks where the melody plays, of its level against the band's. None where it does not play.
 fn melody_gap(lead: &[Vec<f32>], band: &[Vec<f32>], from: usize, to: usize) -> Option<f64> {
-    let slice = |c: &[Vec<f32>]| -> Vec<Vec<f32>> { c.iter().map(|ch| ch[from.min(ch.len())..to.min(ch.len())].to_vec()).collect() };
-    let (lead, band) = (block_levels(&slice(lead)), block_levels(&slice(band)));
+    let (lead, band) = (block_levels(&stretch(lead, from, to)), block_levels(&stretch(band, from, to)));
     let top = lead.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     if top < -100.0 {
         return None;
@@ -5250,7 +5252,7 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
         for (span, (from, to)) in spans.iter().zip(regions(&arranged, tempo, size)) {
             let mut here = Map::new();
             for stem in &parts {
-                let level = lufs_between(&stem.channels, from, to);
+                let level = lufs(&stretch(&stem.channels, from, to));
                 if level > -70.0 {
                     here.insert(stem.name.clone(), json!(round_to(level - reference, 1)));
                 }
@@ -6377,7 +6379,8 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     let mut music: Vec<(String, String)> = Vec::new();
     let file = serde_json::to_string(input)?;
     let channels = sound::decode(input, 0.0, None)?;
-    let length = channels[0].len() as f64 / f64::from(RATE);
+    let mono = mono_mix(&channels);
+    let length = mono.len() as f64 / f64::from(RATE);
     if length < 3.0 {
         bail!("A review needs at least 3 seconds of sound.");
     }
@@ -6397,7 +6400,7 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     }
 
     // Tonal balance, against the reference (or a typical mix of the genre).
-    let measured_bands = sound::band_levels(&sound::mono_of(input)?, RATE)?;
+    let measured_bands = sound::band_levels(&mono, RATE)?;
     let off = |from: usize, to: usize| (from..=to).map(|k| measured_bands[k] - target[k]).sum::<f64>() / (to - from + 1) as f64;
     // The low end is 63-125 Hz: music without a sub (a piano ballad, a string quartet) is not "thin" for an empty 31 Hz.
     let (low, mud, presence, air) = (off(1, 2), off(3, 4), off(6, 7), off(8, 9));
@@ -6427,22 +6430,20 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     }
 
     // Stereo width: how alike the left and right sides are (1 = the same, mono).
-    if channels.len() > 1 {
-        let (mut both, mut left, mut right) = (0f64, 0f64, 0f64);
-        for i in (0..channels[0].len()).step_by(4) {
-            let (l, r) = (f64::from(channels[0][i]), f64::from(channels[1][i]));
-            both += l * r;
-            left += l * l;
-            right += r * r;
-        }
-        let alike = both / (left * right + 1e-12).sqrt();
-        measured.insert("width".into(), json!(round_to(alike, 2)));
-        if alike > 0.97 {
-            mix.push(("mono: left and right are the same, so it sounds small".into(), "pan parts apart (\"pan\": -0.4 / 0.4), \"double\": true on guitars or keys, or more \"space\"".into()));
-        }
-        if alike < 0.2 {
-            mix.push(("very wide or out of phase: it may sound hollow, and parts vanish on a phone speaker".into(), "pan parts closer to the middle; keep bass and kick centred".into()));
-        }
+    let (mut both, mut left, mut right) = (0f64, 0f64, 0f64);
+    for i in (0..channels[0].len()).step_by(4) {
+        let (l, r) = (f64::from(channels[0][i]), f64::from(channels[1][i]));
+        both += l * r;
+        left += l * l;
+        right += r * r;
+    }
+    let alike = both / (left * right + 1e-12).sqrt();
+    measured.insert("width".into(), json!(round_to(alike, 2)));
+    if alike > 0.97 {
+        mix.push(("mono: left and right are the same, so it sounds small".into(), "pan parts apart (\"pan\": -0.4 / 0.4), \"double\": true on guitars or keys, or more \"space\"".into()));
+    }
+    if alike < 0.2 {
+        mix.push(("very wide or out of phase: it may sound hollow, and parts vanish on a phone speaker".into(), "pan parts closer to the middle; keep bass and kick centred".into()));
     }
 
     // Energy over the song (2-second steps): does it build and drop, or stay the same all the way?
@@ -6475,7 +6476,6 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     }
 
     // Harmony: the same short progression all the way through (the loop that makes music sound generated).
-    let mono: Vec<f32> = channels[0].iter().zip(channels.get(1).unwrap_or(&channels[0])).map(|(l, r)| (l + r) / 2.0).collect();
     if length >= 30.0
         && let Ok(beats) = listen::beats(input, 4)
         && beats.downbeats.len() >= 16
@@ -6545,8 +6545,8 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
             let size = loaded.iter().map(|(_, c)| c[0].len()).max().unwrap_or(0);
             let mut out = vec![0f32; size];
             for (_, c) in loaded.iter().filter(|(r, _)| roles.contains(&r.as_str())) {
-                for (i, (l, r)) in c[0].iter().zip(c.get(1).unwrap_or(&c[0])).enumerate() {
-                    out[i] += (l + r) / 2.0;
+                for (sum, v) in out.iter_mut().zip(mono_mix(c)) {
+                    *sum += v;
                 }
             }
             out
@@ -6619,7 +6619,7 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
         // Tuning of single-line parts (lead, counter, bass).
         let mut cents = Vec::new();
         for (_, c) in loaded.iter().filter(|(r, _)| ["lead", "counter", "bass"].contains(&r.as_str())) {
-            let mono: Vec<f32> = c[0].iter().zip(&c[1]).map(|(l, r)| (l + r) / 2.0).collect();
+            let mono = mono_mix(c);
             let frame = 4096;
             let mut at = 0;
             while at + frame <= mono.len() {
@@ -6645,9 +6645,9 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
             && !genre.is_some_and(|g| g.0 == "jazz")
         {
             let low = |c: &sound::Channels| -> Vec<f32> {
-                let mut mono = vec![c[0].iter().zip(&c[1]).map(|(l, r)| (l + r) / 2.0).collect::<Vec<f32>>()];
-                eq(&mut mono, &[("lowpass", 150.0, 0.7, 0.0), ("lowpass", 150.0, 0.7, 0.0)]);
-                mono.remove(0)
+                let mut low = vec![mono_mix(c)];
+                eq(&mut low, &[("lowpass", 150.0, 0.7, 0.0), ("lowpass", 150.0, 0.7, 0.0)]);
+                low.remove(0)
             };
             let kicks = onsets_of(&low(d));
             let notes = onsets_of(&low(b));
@@ -6982,13 +6982,12 @@ fn splice(original: &str, new: &str, start: f64, end: f64, output: &str) -> Resu
     let fade = 0.25 * rate;
     let (from, to) = ((start * rate) as usize, (end * rate) as usize);
     // Level: compare the two around the edges, where both have the same music.
-    let around = |c: &sound::Channels, a: usize, b: usize| -> f64 { rms(&c.iter().map(|ch| ch[a.min(ch.len())..b.min(ch.len())].to_vec()).collect::<Vec<_>>()) };
     let span = (1.5 * rate) as usize;
     let edges = [(from.saturating_sub(span), from), (to, to + span)];
     let (mut a, mut b) = (0.0, 0.0);
     for (x, y) in edges {
-        a += around(&old, x, y);
-        b += around(&take, x, y);
+        a += rms(&stretch(&old, x, y));
+        b += rms(&stretch(&take, x, y));
     }
     let gain = if b > 1e-9 && a > 1e-9 { (a / b).clamp(0.25, 4.0) } else { 1.0 };
     let mut out = old.clone();
