@@ -31,15 +31,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextOverlay {
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>, // seconds from the start of the scene
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>, // "lower-third" | "title"
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<TemplateLayout>, // align, position, size, animation, maxLines, color, accent
 }
 
@@ -48,19 +43,12 @@ pub struct TextOverlay {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Key {
     pub time: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotate: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
 }
 
@@ -69,60 +57,36 @@ pub struct Key {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<TextStyle>, // text: size (pixels at full size), font, weight, color, stroke, shadow, box ...
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>, // video: start time in the clip (layers are silent)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>, // seconds from the start of the scene (default 0)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>, // default: until the scene ends
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>, // centre, 0 = left .. 1 = right (default 0.5; with track: an offset, default 0)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f64>, // centre, 0 = top .. 1 = bottom (default 0.5; with track: an offset, default 0)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>, // image/video: fraction of the frame width (default 0.3)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotate: Option<f64>, // degrees
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>, // 0..1
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blend: Option<String>, // normal, multiply, screen, overlay, add, darken, lighten, soft-light ...
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_in: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<Key>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<String>, // a track.json from `look track` of this scene's video: the layer follows that thing
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>, // "top" (default) | "center" | "bottom": which part of the tracked box
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<Crop>,
 }
 
 /// What a layer hides of its picture, video or text: a fraction of it from each side (0 = nothing). The layer
 /// keeps its place and size (x, y, width are the whole source's), so only the rest of it shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Crop {
-    #[serde(default)]
     pub left: f64,
-    #[serde(default)]
     pub top: f64,
-    #[serde(default)]
     pub right: f64,
-    #[serde(default)]
     pub bottom: f64,
 }
 
@@ -147,13 +111,9 @@ pub enum FxSet {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Fx {
     pub effect: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<FxSet>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<Key>>,
 }
 
@@ -171,11 +131,9 @@ pub enum FxSpec {
 pub enum TransitionSpec {
     Name(String),
     Full {
-        #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "type")]
         kind: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         duration: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         set: Option<String>,
     },
 }
@@ -184,52 +142,29 @@ pub enum TransitionSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     // What the scene shows (one of these):
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canvas: Option<String>, // a draw.mjs for graphics canvas
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     // Options:
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>, // seconds (videos: defaults to from..to or the whole clip)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>, // video: start time in the clip
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<f64>, // video: end time in the clip
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>, // video: loudness of the clip's own sound (0 = silent)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech: Option<bool>, // video: people speak in it, so music ducks (default: heard from the sound)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit: Option<String>, // video: "cover" (fill, crop) | "contain" (fit inside, blurred background)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>, // video: 2 = twice as fast, 0.5 = slow motion
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reframe: Option<String>, // video: "follow" (crop to the movie's shape, following the subject)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<String>, // image: zoom-in, ..., none, or parallax (3D)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>, // title: smaller second line
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<TemplateLayout>, // title: align, position, size, animation, maxLines, color, accent
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>, // html: window.joedit.data; canvas: info.data
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<String>, // a color grade for this scene only
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<TransitionSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Vec<TextOverlay>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<Layer>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<FxSpec>,
 }
 
@@ -238,27 +173,17 @@ pub struct Scene {
 #[serde(rename_all = "camelCase")]
 pub struct Track {
     pub file: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>, // when it starts in the movie
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>, // start time in the file
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<f64>, // end time in the file
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>, // or how much of the file plays (from + duration = to)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_in: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>,
-    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "loop")]
     pub repeat: Option<bool>, // repeat until the movie ends
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duck: Option<bool>, // turn down automatically while people speak (for music)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pan: Option<f64>, // -1 (left) .. 1 (right)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb: Option<String>, // a room: room, studio, hall, plate, cathedral
 }
 
@@ -268,9 +193,7 @@ pub struct SfxSpec {
     #[serde(rename = "type")]
     pub kind: String,
     pub at: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
 }
 
@@ -279,35 +202,20 @@ pub struct SfxSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptionsSpec {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uppercase: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lines: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<CaptionStyle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speakers: Option<bool>,
 }
 
@@ -324,15 +232,10 @@ pub enum Captions {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Voiceover {
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb: Option<String>,
 }
 
@@ -340,13 +243,9 @@ pub struct Voiceover {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SongSpec {
     pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyrics: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bpm: Option<f64>,
 }
 
@@ -354,21 +253,14 @@ pub struct SongSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MusicSpec {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<String>, // a score file for music compose
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub song: Option<SongSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>, // any sound file
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duck: Option<bool>, // default true: quieter while people speak
-    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "loop")]
     pub repeat: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_in: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>, // default 2
 }
 
@@ -384,38 +276,22 @@ pub enum BeatSync {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Movie {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>, // "1920x1080", "1080x1920", "1080x1080"
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brand: Option<String>, // brand.json
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_strength: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<Effects>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<FxSpec>, // GPU effects over the whole film
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<Layer>>, // drawn over the whole film ("at" = seconds from the start of the film)
     pub scenes: Vec<Scene>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<Vec<Track>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sfx: Option<Vec<SfxSpec>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captions: Option<Captions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voiceover: Option<Voiceover>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub music: Option<MusicSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beat_sync: Option<BeatSync>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master: Option<String>, // "none": the mix as given (no loudness change, limiter or automatic ducking)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>, // free text, ignored when rendering
 }
 
@@ -555,7 +431,6 @@ struct Cut {
     #[serde(rename = "type")]
     kind: String,
     duration: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     set: Option<String>,
 }
 
