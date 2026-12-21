@@ -495,7 +495,6 @@ fn download_and_swap(latest: &str, zip_name: &str, work: &Path, exe: &Path) -> (
         if !new.join("packs").join("joedit_pack.py").exists() {
             bail!("The download is not a joEdit release (no joEdit/packs/joedit_pack.py inside).");
         }
-        let exe = exe.to_path_buf();
         let program = new.join(exe_name("joedit"));
         if !program.exists() {
             bail!("The download is missing the joedit program: nothing was changed.");
@@ -503,13 +502,13 @@ fn download_and_swap(latest: &str, zip_name: &str, work: &Path, exe: &Path) -> (
         // The new program goes next to the old one first, so a full disk fails here, before anything changed.
         let incoming = exe.with_file_name(exe_name("joedit.new"));
         fs::copy(&program, &incoming)?;
-        Ok((new, exe, incoming))
+        Ok((new, incoming))
     })();
-    let (new, exe, incoming) = match prepared {
+    let (new, incoming) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return (Err(error), true),
     };
-    let (swapped, all_back) = swap_in(&new, work, &exe, &incoming);
+    let (swapped, all_back) = swap_in(&new, work, exe, &incoming);
     if let Err(error) = swapped {
         let _ = fs::remove_file(&incoming);
         if all_back {

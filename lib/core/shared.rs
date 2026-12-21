@@ -39,7 +39,7 @@ use skia_safe::{Canvas, Color, FontMgr, FontStyle, Paint, Surface};
 /// This joEdit's version (lib/Cargo.toml, the same as the release tag without the "v").
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The versions of the engine crates, "skia-safe 0.158.0,ort 2.0.0-rc.15,..." (from Cargo.lock, by build.rs).
+/// The versions of the crates joEdit is built from, "anyhow 1.0.105,...,skia-safe 0.158.0,..." (Cargo.lock, by build.rs).
 pub const CRATE_VERSIONS: &str = env!("JOEDIT_CRATE_VERSIONS");
 
 /// The name people type to run joEdit (it used to be `node joedit.ts`). Messages say e.g. `joedit doctor`.
@@ -287,28 +287,24 @@ pub fn run<S: AsRef<str>>(program: &str, args: &[S]) -> Result<String> {
 /// `run` with extra environment variables and a folder to run in (cwd lets ffmpeg filters use short
 /// file names, with no "C:" to escape).
 pub fn run_with<S: AsRef<str>>(program: &str, args: &[S], env: &[(&str, &str)], cwd: Option<&str>) -> Result<String> {
+    run_output(program, args, env, cwd).map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
+}
+
+/// Run a program and return its stdout as bytes (raw pixels, samples, encoded pictures).
+pub fn run_bytes<S: AsRef<str>>(program: &str, args: &[S]) -> Result<Vec<u8>> {
+    run_output(program, args, &[], None)
+}
+
+fn run_output<S: AsRef<str>>(program: &str, args: &[S], env: &[(&str, &str)], cwd: Option<&str>) -> Result<Vec<u8>> {
     let mut command = Process::new(program_path(program));
-    command.args(args.iter().map(|a| a.as_ref())).stdin(Stdio::null());
-    command.envs(env.iter().map(|(k, v)| (*k, *v)));
+    command.args(args.iter().map(|a| a.as_ref())).envs(env.iter().copied()).stdin(Stdio::null());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
     let output = output_safely(&mut command).map_err(|error| not_installed(program, error))?;
     if !output.status.success() {
         let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let details = if details.is_empty() { output.status.to_string() } else { details };
-        bail!("{program} failed: {details}");
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Run a program and return its stdout as bytes (raw pixels, samples, encoded pictures).
-pub fn run_bytes<S: AsRef<str>>(program: &str, args: &[S]) -> Result<Vec<u8>> {
-    let mut command = Process::new(program_path(program));
-    command.args(args.iter().map(|a| a.as_ref())).stdin(Stdio::null());
-    let output = output_safely(&mut command).map_err(|error| not_installed(program, error))?;
-    if !output.status.success() {
-        bail!("{program} failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        bail!("{program} failed: {}", if details.is_empty() { output.status.to_string() } else { details });
     }
     Ok(output.stdout)
 }

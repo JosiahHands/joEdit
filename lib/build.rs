@@ -45,18 +45,15 @@ fn main() {
     }
 }
 
-// "skia-safe 0.158.0,ort 2.0.0-rc.15,..." for the crates doctor lists.
+// "anyhow 1.0.105,...,skia-safe 0.158.0,..." for the crates doctor lists (LIBRARIES in joedit.rs).
 fn crate_versions(manifest: &Path) {
-    let wanted = ["skia-safe", "image", "web-audio-api", "ort", "tokenizers", "rustysynth", "libloading", "rquickjs", "tungstenite", "ureq"];
     let lock = fs::read_to_string(manifest.join("Cargo.lock")).unwrap_or_default();
     let mut found = Vec::new();
     let mut name = "";
     for line in lock.lines() {
         if let Some(value) = line.strip_prefix("name = ") {
             name = value.trim_matches('"');
-        } else if let Some(value) = line.strip_prefix("version = ")
-            && wanted.contains(&name)
-        {
+        } else if let Some(value) = line.strip_prefix("version = ") {
             // A crate can be in Cargo.lock twice; the newest (listed last) is the one joEdit uses.
             found.retain(|entry: &String| !entry.starts_with(&format!("{name} ")));
             found.push(format!("{name} {}", value.trim_matches('"')));
