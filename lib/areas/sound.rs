@@ -145,10 +145,7 @@ fn save_slices(channels: &[&[f32]], output: &str) -> Result<()> {
 
 /// Build a Web Audio graph with `build(ctx)` and render `seconds` of it (stereo, RATE), faster than real time.
 pub fn render_audio(seconds: f64, build: impl FnOnce(&OfflineAudioContext) -> Result<()>) -> Result<Channels> {
-    let length = ((seconds * f64::from(RATE)).ceil() as usize).max(1);
-    let mut ctx = OfflineAudioContext::new(2, length, RATE as f32);
-    build(&ctx)?;
-    let rendered = ctx.start_rendering_sync();
+    let rendered = render_buffer(seconds, build)?;
     Ok((0..2).map(|c| rendered.get_channel_data(c).to_vec()).collect())
 }
 
@@ -1946,7 +1943,7 @@ pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<M
     Ok(Mixed { length: round(length), speech: speech.iter().map(|[s, e]| [round(*s), round(*e)]).collect() })
 }
 
-// render_audio, giving the rendered Web Audio buffer itself (no copy of the whole mix).
+// render_audio, giving the rendered Web Audio buffer itself (no copy of the whole sound).
 fn render_buffer(seconds: f64, build: impl FnOnce(&OfflineAudioContext) -> Result<()>) -> Result<AudioBuffer> {
     let length = ((seconds * f64::from(RATE)).ceil() as usize).max(1);
     let mut ctx = OfflineAudioContext::new(2, length, RATE as f32);
@@ -2282,9 +2279,7 @@ pub fn sfx(output: &str, kind: &str, duration: Option<f64>) -> Result<Answer> {
         let raw = file_in(folder, "raw.wav");
         ffmpeg(&strings!["-filter_complex", graph(length), "-map", "[out]", "-ar", "44100", "-ac", "2", "-t", length, raw])?;
         // Make every effect equally loud: its loudest moment lands at -3 dB.
-        let log = analyze(&raw, "audio", "volumedetect")?;
-        let peak = regex::Regex::new(r"max_volume: (-?[\d.]+) dB")?.captures(&log).map_or(0.0, |found| js_number(&found[1]));
-        ffmpeg(&strings!["-i", raw, "-filter:a", format!("volume={}dB", round(-3.0 - peak)), output])
+        ffmpeg(&strings!["-i", raw, "-filter:a", format!("volume={}dB", round(-3.0 - peak_db(&raw)?)), output])
     })?;
     answer(json!({ "type": kind, "duration": length }))
 }
