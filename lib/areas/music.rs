@@ -537,6 +537,16 @@ fn js(n: f64) -> String {
     if n == 0.0 { "0".to_string() } else { n.to_string() }
 }
 
+// The names of a (name, value) table, in order.
+fn names<T>(table: &[(&'static str, T)]) -> Vec<&'static str> {
+    table.iter().map(|(name, _)| *name).collect()
+}
+
+// The value a (name, value) table has for a name.
+fn lookup<'a, T>(table: &'a [(&str, T)], name: &str) -> Option<&'a T> {
+    table.iter().find(|(n, _)| *n == name).map(|(_, value)| value)
+}
+
 // A JSON value the way JavaScript's `${value}` writes it (a string without quotes).
 fn js_value(value: &Value) -> String {
     match value {
@@ -746,7 +756,7 @@ fn parse_chord(name: &str) -> Result<Chord> {
     let explain = || anyhow!("\"{name}\" is not a chord I know. Examples: C, Am, G7, Fmaj7, Dm9, Bm7b5, E7b9, Cdim7, G13, Esus4, C7sus, Cadd9, Cmadd9, C6/9, C/E, N.C. (no chord). See: {CLI} music instruments");
     let found = CHORD.captures(chord).ok_or_else(explain)?;
     let suffix = chord_suffix(&found[3]);
-    let tones = CHORD_SHAPES.iter().find(|(n, _)| *n == suffix).map(|(_, t)| t.to_vec()).ok_or_else(explain)?;
+    let tones = lookup(CHORD_SHAPES, &suffix).ok_or_else(explain)?.to_vec();
     let bass = bass.and_then(|b| BASS.captures(b)).map(|b| pitch_class(&b[1], &b[2]));
     Ok(Chord { root: pitch_class(&found[1], &found[2]), tones, bass, name: name.to_string() })
 }
@@ -796,7 +806,7 @@ fn parse_key(text: &str) -> Result<Key> {
         "m" | "min" | "minor" => "minor".to_string(),
         other => other.to_string(),
     };
-    let scale = MODES.iter().find(|(name, _)| *name == mode).map(|(_, s)| s.to_vec()).ok_or_else(explain)?;
+    let scale = lookup(MODES, &mode).ok_or_else(explain)?.to_vec();
     Ok(Key { tonic: pitch_class(&found[1], &found[2]), scale })
 }
 
@@ -1024,7 +1034,7 @@ fn instrument_source(instrument: Option<&NameOrNumber>) -> Result<Source> {
             None => bail!("Unknown synth \"{kind}\". Synths: {}", SYNTHS.iter().map(|(n, _)| format!("synth:{n}")).collect::<Vec<_>>().join(", ")),
         };
     }
-    if let Some((_, program)) = INSTRUMENT_ALIASES.iter().find(|(alias, _)| *alias == lower) {
+    if let Some(program) = lookup(INSTRUMENT_ALIASES, &lower) {
         return Ok(Source::Program(*program));
     }
     if let Some(index) = INSTRUMENTS.iter().position(|n| *n == lower) {
@@ -1166,9 +1176,7 @@ fn first_rhythm(part: &Part) -> Option<&str> {
 // A part's role: as written, or from what it plays.
 fn role_of(part: &Part, source: &Source) -> Result<Role> {
     if let Some(name) = part.role.as_deref() {
-        return ROLES.iter().find(|(n, _)| *n == name).map(|(_, r)| *r).ok_or_else(|| {
-            anyhow!("Unknown role \"{name}\". Roles: {}", ROLES.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "))
-        });
+        return lookup(ROLES, name).copied().ok_or_else(|| anyhow!("Unknown role \"{name}\". Roles: {}", names(ROLES).join(", ")));
     }
     let rhythm = first_rhythm(part).unwrap_or("");
     let family = family(source);
@@ -1954,9 +1962,7 @@ fn part_range(plan: &Plan) -> (f64, f64) {
 // The voicing a part uses: as written, or what its role, instrument and pattern suggest.
 fn part_voicing(plan: &Plan, pattern: &str, chord: &Chord) -> Result<Voicing> {
     if let Some(name) = plan.part.voicing.as_deref() {
-        return VOICINGS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v).ok_or_else(|| {
-            anyhow!("Unknown voicing \"{name}\". Voicings: {}", VOICINGS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "))
-        });
+        return lookup(VOICINGS, name).copied().ok_or_else(|| anyhow!("Unknown voicing \"{name}\". Voicings: {}", names(VOICINGS).join(", ")));
     }
     if chord.tones == [0, 7] {
         return Ok(Voicing::Power);
@@ -2447,7 +2453,7 @@ fn walking(c: &Comping, hands: &mut Hands, windows: &[ChordAt], from: f64, to: f
 // ---------- Drums on the grid ----------
 
 fn drum_sound(name: &str) -> Option<f64> {
-    DRUM_SOUNDS.iter().find(|(n, _)| *n == name).map(|(_, note)| f64::from(*note))
+    lookup(DRUM_SOUNDS, name).map(|note| f64::from(*note))
 }
 
 // A drum sound's note number, for the names this file uses.
@@ -2476,8 +2482,7 @@ fn pattern_hits(pattern: &[(String, String)], start: f64, bars: f64, beats_per_b
     let mut events = Vec::new();
     for (name, steps) in pattern {
         let Some(note) = drum_sound(name) else {
-            let names: Vec<&str> = DRUM_SOUNDS.iter().map(|(n, _)| *n).collect();
-            bail!("Unknown drum \"{name}\". Drums: {}", names.join(", "));
+            bail!("Unknown drum \"{name}\". Drums: {}", names(DRUM_SOUNDS).join(", "));
         };
         let steps: Vec<char> = steps.chars().collect();
         if steps.is_empty() {
@@ -3456,9 +3461,8 @@ fn soundfont(sounds: Option<&str>) -> Result<String> {
     if has_extension(sounds, &["sf2", "sf3"]) {
         return require_file(sounds);
     }
-    let Some((_, name)) = SOUND_BANKS.iter().find(|(bank, _)| *bank == sounds) else {
-        let banks: Vec<&str> = SOUND_BANKS.iter().map(|(bank, _)| *bank).collect();
-        bail!("Unknown sounds \"{sounds}\". Use {}, or the path of a .sf2/.sf3 file.", banks.join(" or "));
+    let Some(name) = lookup(SOUND_BANKS, sounds) else {
+        bail!("Unknown sounds \"{sounds}\". Use {}, or the path of a .sf2/.sf3 file.", names(SOUND_BANKS).join(" or "));
     };
     let file = ASSETS.join("instruments").join(name);
     if !file.exists() {
@@ -3842,8 +3846,8 @@ fn kit_name(score: &Score) -> Result<String> {
             if drums.pattern.is_some() { "standard".to_string() } else { style(style_name).map(|s| s.1.to_string()).unwrap_or_else(|_| "standard".to_string()) }
         }
     };
-    if !KITS.iter().any(|(n, _)| *n == name) {
-        bail!("Unknown kit \"{name}\". Kits: {}", KITS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
+    if lookup(KITS, &name).is_none() {
+        bail!("Unknown kit \"{name}\". Kits: {}", names(KITS).join(", "));
     }
     Ok(name)
 }
@@ -3851,7 +3855,7 @@ fn kit_name(score: &Score) -> Result<String> {
 // The drum kit's General MIDI program (a synthesized kit names its nearest GM kit in a .mid file).
 fn kit_number(score: &Score) -> Result<u8> {
     let name = kit_name(score)?;
-    Ok(KITS.iter().find(|(n, _)| *n == name).map_or(0, |(_, k)| *k))
+    Ok(lookup(KITS, &name).copied().unwrap_or(0))
 }
 
 // The key's root (pitch class) for sounds tuned to the key (the 808 kick): the score's key, else its first chord.
@@ -4745,7 +4749,7 @@ fn distort(ctx: &OfflineAudioContext, chain: &mut Vec<Box<dyn AudioNode>>, drive
 fn part_effects(channels: &[Vec<f32>], fx: &PartFxSetting, seconds: f64, seed: f64) -> Result<sound::Channels> {
     let effects = part_fx(fx);
     let amp = match effects.amp.as_deref() {
-        Some(name) => Some(&AMPS.iter().find(|(n, _)| *n == name).ok_or_else(|| anyhow!("Unknown amp \"{name}\". Amps: {}", AMPS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")))?.1),
+        Some(name) => Some(lookup(AMPS, name).ok_or_else(|| anyhow!("Unknown amp \"{name}\". Amps: {}", names(AMPS).join(", ")))?),
         None => None,
     };
     // (fx.eq was checked with the score: check_eq.)
@@ -5355,7 +5359,7 @@ fn risers(score: &Score, seconds: f64) -> Result<Option<sound::Channels>> {
 // The score's "master" as written: a preset name, a preset with tweaks ({"preset": "edm", "duck": 8}), or false (none).
 // Checked from the JSON itself, so a wrong tweak is explained rather than refused by the score's types.
 fn check_master(master: &Value) -> Result<()> {
-    let names: Vec<&str> = MASTERS.iter().map(|(name, _)| *name).collect();
+    let presets = names(MASTERS);
     let (preset, tweaks) = match master {
         Value::String(preset) => (Value::String(preset.clone()), Map::new()),
         Value::Object(fields) => {
@@ -5364,8 +5368,8 @@ fn check_master(master: &Value) -> Result<()> {
         }
         _ => return Ok(()), // false (none), or missing (balanced)
     };
-    if !preset.as_str().is_some_and(|p| names.contains(&p)) {
-        bail!("Unknown master \"{}\". Presets: {}, or false for none.", js_value(&preset), names.join(", "));
+    if !preset.as_str().is_some_and(|p| presets.contains(&p)) {
+        bail!("Unknown master \"{}\". Presets: {}, or false for none.", js_value(&preset), presets.join(", "));
     }
     for (key, value) in &tweaks {
         if !["duck", "ratio", "threshold", "low", "high", "lufs"].contains(&key.as_str()) || !value.is_number() {
@@ -5383,9 +5387,8 @@ fn master_settings(master: Option<&MasterSetting>) -> Result<Option<Master>> {
         Some(MasterSetting::Tweaks(tweaks)) => (tweaks.preset.as_deref().unwrap_or("balanced"), tweaks.clone()),
         Some(MasterSetting::Off(true)) | None => ("balanced", MasterTweaks::default()),
     };
-    let Some((_, base)) = MASTERS.iter().find(|(name, _)| *name == preset) else {
-        let names: Vec<&str> = MASTERS.iter().map(|(name, _)| *name).collect();
-        bail!("Unknown master \"{preset}\". Presets: {}, or false for none.", names.join(", "));
+    let Some(base) = lookup(MASTERS, preset) else {
+        bail!("Unknown master \"{preset}\". Presets: {}, or false for none.", names(MASTERS).join(", "));
     };
     Ok(Some(Master {
         duck: tweaks.duck.unwrap_or(base.duck),
@@ -6647,18 +6650,18 @@ pub fn instruments() -> Result<Answer> {
     let masters: Map<String, Value> = MASTERS.iter().map(|(name, master)| (name.to_string(), json!(master))).collect();
     let synths: Map<String, Value> = SYNTHS.iter().map(|(name, what)| (format!("synth:{name}"), json!(what))).collect();
     answer(json!({
-        "aliases": INSTRUMENT_ALIASES.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "aliases": names(INSTRUMENT_ALIASES),
         "instruments": instruments,
         "synths": synths,
-        "roles": ROLES.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-        "drums": DRUM_SOUNDS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-        "kits": KITS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "roles": names(ROLES),
+        "drums": names(DRUM_SOUNDS),
+        "kits": names(KITS),
         "drumStyles": DRUM_STYLES.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
         "rhythms": rhythm_names(),
-        "voicings": VOICINGS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "voicings": names(VOICINGS),
         "chords": CHORD_SHAPES.iter().map(|(shape, _)| format!("C{shape}")).collect::<Vec<_>>(),
         "keys": MODES.iter().map(|(name, _)| format!("A {name}")).collect::<Vec<_>>(),
-        "amps": AMPS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "amps": names(AMPS),
         "reverbs": sound::room_names(),
         "feels": FEELS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
         "into": INTOS,
