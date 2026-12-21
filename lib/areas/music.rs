@@ -2812,17 +2812,15 @@ fn drum_grid(score: &Score, spans: Option<&[Span]>, total_bars: f64) -> Result<V
 
 
 // The material a part plays in one stretch: melody, exact notes, its own chords, or the song's harmony.
-#[allow(clippy::too_many_arguments)]
-fn arrange_part(score: &Score, plan: &Plan, span: Option<&Span>, from: f64, to: f64, c: &Comping, hands: &mut Hands, windows: &mut Vec<ChordAt>) -> Result<Vec<Event>> {
+fn arrange_part(score: &Score, span: Option<&Span>, from: f64, to: f64, c: &Comping, hands: &mut Hands, windows: &mut Vec<ChordAt>) -> Result<Vec<Event>> {
+    let plan = c.plan;
     let part = &plan.part;
     let beats_per_bar = c.beats_per_bar;
     let section = span.map(|s| s.name.as_str());
     let repeat = if span.is_some() { None } else { Some(part.repeat.unwrap_or(1.0)) };
-    let motifs = score.motifs.clone().unwrap_or_default();
-    let key = span.and_then(|s| s.key.clone()).or(score.key.as_deref().map(parse_key).transpose()?);
     let mut events = Vec::new();
     if let Some(melody) = part.melody.as_ref().and_then(|m| m.get(section)).filter(|m| !m.trim().is_empty()) {
-        let phrase = parse_melody(melody, &motifs, key.as_ref(), 0).with_context(|| format!("track {} melody", plan.index + 1))?;
+        let phrase = parse_melody(melody, score.motifs.as_ref().unwrap_or(&IndexMap::new()), c.key, 0).with_context(|| format!("track {} melody", plan.index + 1))?;
         let pickup = part.pickup.unwrap_or(0.0);
         // Pickup notes before the song starts are left out (check says so), not crowded onto the first downbeat.
         let placed = place_phrase(&phrase, from - pickup, to - pickup, c.origin, beats_per_bar, repeat, plan.family);
@@ -2983,7 +2981,7 @@ fn arrange(score: &Score) -> Result<Arranged> {
                 key: key.as_ref(),
                 after,
             };
-            let here = arrange_part(score, plan, span, from, to, &c, &mut hands, &mut windows)?;
+            let here = arrange_part(score, span, from, to, &c, &mut hands, &mut windows)?;
             events.extend(energy_scale(here, energy));
         }
         if let Some(spans) = &spans {
