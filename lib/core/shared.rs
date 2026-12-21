@@ -2883,18 +2883,13 @@ pub static PACK_RECIPES: LazyLock<PathBuf> = LazyLock::new(|| LIB.join("packs"))
 /// Installed packs (created by `install`).
 pub static PACK_ENVIRONMENTS: LazyLock<PathBuf> = LazyLock::new(|| LIB.join(".packs"));
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PackInfo {
     pub name: String,
     pub description: String,
     pub installed: bool,
     /// False when the pack cannot run on this system (its pyproject.toml's environments leave it out).
-    #[serde(default = "yes")]
     pub supported: bool,
-}
-
-fn yes() -> bool {
-    true
 }
 
 /// A file of the built-in pack recipes, by its path inside packs/ ("song/uv.lock").
