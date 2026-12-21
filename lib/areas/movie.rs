@@ -107,6 +107,23 @@ pub struct Layer {
     pub track: Option<String>, // a track.json from `look track` of this scene's video: the layer follows that thing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>, // "top" (default) | "center" | "bottom": which part of the tracked box
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<Crop>,
+}
+
+/// What a layer hides of its picture, video or text: a fraction of it from each side (0 = nothing). The layer
+/// keeps its place and size (x, y, width are the whole source's), so only the rest of it shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Crop {
+    #[serde(default)]
+    pub left: f64,
+    #[serde(default)]
+    pub top: f64,
+    #[serde(default)]
+    pub right: f64,
+    #[serde(default)]
+    pub bottom: f64,
 }
 
 /// A setting value in an fx "set" object: a number, text (a color) or numbers.
@@ -441,7 +458,7 @@ const CAPTION_KEYS: &[&str] = &[
 ];
 const TRACK_KEYS: &[&str] = &["file", "at", "volume", "from", "to", "fadeIn", "fadeOut", "loop", "duck", "pan", "reverb"];
 const LAYER_KEYS: &[&str] = &[
-    "image", "video", "text", "style", "from", "at", "duration", "x", "y", "width", "scale", "rotate", "opacity", "blend", "fadeIn", "fadeOut", "keys", "track", "anchor",
+    "image", "video", "text", "style", "from", "at", "duration", "x", "y", "width", "scale", "rotate", "opacity", "blend", "fadeIn", "fadeOut", "keys", "track", "anchor", "crop",
 ];
 const KEY_VALUES: &[&str] = &["x", "y", "width", "scale", "rotate", "opacity", "amount"];
 const FX_KEYS: &[&str] = &["effect", "set", "amount", "lut", "keys"];
@@ -891,6 +908,14 @@ impl Checker<'_> {
         }
         if truthy(layer.get("anchor")) && !["top", "center", "bottom"].contains(&layer["anchor"].as_str().unwrap_or("")) {
             self.error(format!("{place}: anchor is \"top\", \"center\" or \"bottom\"."));
+        }
+        if let Some(crop) = layer.get("crop") {
+            let fits = |c: Crop| [c.left, c.top, c.right, c.bottom].iter().all(|f| (0.0..1.0).contains(f)) && c.left + c.right < 1.0 && c.top + c.bottom < 1.0;
+            if !serde_json::from_value(crop.clone()).is_ok_and(fits) {
+                self.error(format!(
+                    "{place}: crop is the part hidden from each side, as fractions of the source, e.g. {{\"left\": 0.1, \"top\": 0, \"right\": 0.1, \"bottom\": 0.25}} (each 0 to 1, left + right and top + bottom under 1)."
+                ));
+            }
         }
         let allowed: Vec<&str> = KEY_VALUES.iter().copied().filter(|v| *v != "amount").collect();
         self.keys(place, layer.get("keys"), &allowed);
@@ -2011,6 +2036,11 @@ impl Drawer {
         canvas.translate((x as f32, y as f32));
         canvas.rotate(value_at(keys, "rotate", t, layer.rotate.unwrap_or(0.0)) as f32, None);
         let place = Rect::from_xywh((-width / 2.0) as f32, (-height / 2.0) as f32, width as f32, height as f32);
+        if let Some(c) = layer.crop {
+            let (w, h) = (place.width(), place.height());
+            let shown = Rect::new(place.left + w * c.left as f32, place.top + h * c.top as f32, place.right - w * c.right as f32, place.bottom - h * c.bottom as f32);
+            canvas.clip_rect(shown, None, true);
+        }
         let smooth = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
         match &self.content {
             Content::Picture(picture) | Content::Video { frame: Some(picture), .. } => {

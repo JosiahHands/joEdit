@@ -680,3 +680,25 @@ fn the_lyric_template_has_big_captions_and_light_grain() {
     assert!(movie["captions"]["size"].as_f64().unwrap() >= 100.0, "{}", movie["captions"]);
     assert!(movie["effects"]["grain"].as_f64().unwrap() <= 0.1, "{}", movie["effects"]);
 }
+
+// ---------- A host's timeline: crop, exact audio clips, the mix as given, output options ----------
+
+#[test]
+fn a_layer_crop_hides_the_sides_of_its_source_in_place() {
+    let dir = folder("movie-crop", &[]);
+    paint(&at(&dir, "white.png"), 160, 90, |_, _| WHITE);
+    let crop = json!({ "left": 0.5, "top": 0.5 });
+    let film = json!({ "size": "160x90", "scenes": [{ "color": "#000000", "duration": 1 }], "layers": [{ "image": "white.png", "width": 1, "crop": crop }] });
+    let video_file = at(&dir, "crop.mp4");
+    ok_json(&["movie", "render", &write(&dir, "crop.json", &film), &video_file]);
+    let still = at(&dir, "crop.png");
+    frame_at(&video_file, 0.5, &still);
+    // The layer fills the frame, but only its bottom-right quarter shows.
+    assert!(rgb(&still, 120, 70)[0] > 240.0, "the kept part is missing");
+    for (x, y) in [(40, 20), (40, 70), (120, 20)] {
+        assert!(rgb(&still, x, y)[0] < 15.0, "the cropped part shows at {x},{y}");
+    }
+    let bad = json!({ "scenes": [{ "color": "red" }], "layers": [{ "image": "white.png", "crop": { "left": 0.6, "right": 0.6 } }, { "image": "white.png", "crop": { "side": 1 } }] });
+    let all = errors(&write(&dir, "bad.json", &bad));
+    has_all(&all, &["layer 1: crop is the part hidden", "layer 2: crop"]);
+}
