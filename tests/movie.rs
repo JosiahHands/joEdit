@@ -680,3 +680,131 @@ fn the_lyric_template_has_big_captions_and_light_grain() {
     assert!(movie["captions"]["size"].as_f64().unwrap() >= 100.0, "{}", movie["captions"]);
     assert!(movie["effects"]["grain"].as_f64().unwrap() <= 0.1, "{}", movie["effects"]);
 }
+
+// ---------- A host's timeline: crop, exact audio clips, the mix as given, output options ----------
+
+// The mean level (dB) of a file's sound from `from` to `to` seconds.
+fn level(path: &str, from: f64, to: f64) -> f64 {
+    let filter = format!("atrim={from}:{to},volumedetect");
+    let output = std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-hide_banner", "-i", path, "-af", &filter, "-f", "null", "-"]).output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    regex::Regex::new(r"mean_volume: (-?[\d.]+) dB").unwrap().captures(&log).unwrap_or_else(|| panic!("no level in {path}"))[1].parse().unwrap()
+}
+
+#[test]
+fn a_layer_crop_hides_the_sides_of_its_source_in_place() {
+    let dir = folder("movie-crop", &[]);
+    paint(&at(&dir, "white.png"), 160, 90, |_, _| WHITE);
+    let crop = json!({ "left": 0.5, "top": 0.5 });
+    let film = json!({ "size": "160x90", "scenes": [{ "color": "#000000", "duration": 1 }], "layers": [{ "image": "white.png", "width": 1, "crop": crop }] });
+    let video_file = at(&dir, "crop.mp4");
+    ok_json(&["movie", "render", &write(&dir, "crop.json", &film), &video_file]);
+    let still = at(&dir, "crop.png");
+    frame_at(&video_file, 0.5, &still);
+    // The layer fills the frame, but only its bottom-right quarter shows.
+    assert!(rgb(&still, 120, 70)[0] > 240.0, "the kept part is missing");
+    for (x, y) in [(40, 20), (40, 70), (120, 20)] {
+        assert!(rgb(&still, x, y)[0] < 15.0, "the cropped part shows at {x},{y}");
+    }
+    let bad = json!({ "scenes": [{ "color": "red" }], "layers": [{ "image": "white.png", "crop": { "left": 0.6, "right": 0.6 } }, { "image": "white.png", "crop": { "side": 1 } }] });
+    let all = errors(&write(&dir, "bad.json", &bad));
+    has_all(&all, &["layer 1: crop is the part hidden", "layer 2: crop"]);
+}
+
+#[test]
+fn audio_tracks_play_for_a_duration_and_take_the_sound_of_video_files() {
+    let dir = folder("movie-clip-sound", &["in.mp4", "silent.mp4"]);
+    // As a host exports a clip: its sound from 0.5 s in the file, at 1 s in the film, for 1 s. A video without sound adds nothing.
+    let film = json!({
+        "size": "160x90",
+        "scenes": [{ "color": "#000000", "duration": 3 }],
+        "audio": [{ "file": "in.mp4", "from": 0.5, "at": 1, "duration": 1 }, { "file": "silent.mp4" }],
+    });
+    let video_file = at(&dir, "clip.mp4");
+    let result = ok_json(&["movie", "render", &write(&dir, "clip.json", &film), &video_file]);
+    assert!(result["warnings"].to_string().contains("silent.mp4 has no sound"), "{result}");
+    assert!(level(&video_file, 1.2, 1.8) > -40.0, "the clip's sound is missing");
+    for (from, to) in [(0.1, 0.9), (2.2, 2.9)] {
+        assert!(level(&video_file, from, to) < -60.0, "sound outside the clip at {from}-{to}s");
+    }
+    let bad = json!({ "scenes": [{ "color": "red" }], "audio": [{ "file": "in.mp4", "duration": -1 }, { "file": "in.mp4", "to": 2, "duration": 1 }] });
+    has_all(&errors(&write(&dir, "bad.json", &bad)), &[r#"audio 1: "duration""#, r#"audio 2: give "to".*or "duration""#]);
+}
+
+#[test]
+fn master_none_keeps_the_mix_as_given() {
+    let dir = folder("movie-master", &[]);
+    // A stereo tone at 220 Hz, and a 3 kHz "voice" from 1 s to 3 s.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=4", "-ac", "2", &at(&dir, "tone.wav")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=3000:duration=2", "-ac", "2", &at(&dir, "voice.wav")]);
+    let render = |name: &str, master: Option<&str>, duck: Option<bool>| {
+        let mut film = json!({
+            "size": "160x90",
+            "scenes": [{ "color": "#000000", "duration": 4 }],
+            "music": { "file": "tone.wav", "volume": 1, "fadeOut": 0 },
+            "audio": [{ "file": "voice.wav", "at": 1, "volume": 0.5 }],
+        });
+        if let Some(master) = master {
+            film["master"] = json!(master);
+        }
+        if let Some(duck) = duck {
+            film["music"]["duck"] = json!(duck);
+        }
+        let output = at(&dir, &format!("{name}.mp4"));
+        let result = ok_json(&["movie", "render", &write(&dir, &format!("{name}.json"), &film), &output]);
+        (result, output)
+    };
+    let source = level(&at(&dir, "tone.wav"), 0.2, 0.8);
+    let (result, kept) = render("kept", Some("none"), None);
+    // Not made louder (-14 LUFS), and the music does not duck under the voice unless it asks to.
+    near(level(&kept, 0.2, 0.8), source, 0.6);
+    near(band_level(&kept, 220, 1.5, 2.5), band_level(&kept, 220, 0.2, 0.8), 1.0);
+    assert!(result["check"]["expected"].to_string().contains("as given"), "{result}");
+    let (_, normalised) = render("normalised", None, None);
+    assert!(level(&normalised, 0.2, 0.8) - source > 3.0, "the default master did not set the loudness");
+    let (_, ducked) = render("ducked", Some("none"), Some(true));
+    assert!(band_level(&ducked, 220, 0.2, 0.8) - band_level(&ducked, 220, 1.5, 2.5) > 6.0, "a track that asks to duck did not");
+    has_all(&errors(&write(&dir, "bad.json", &json!({ "scenes": [{ "color": "red" }], "master": "loud" }))), &[r#"master: "none""#]);
+}
+
+#[test]
+fn render_options_choose_codec_size_fps_quality_and_sound_only_outputs() {
+    let dir = folder("movie-output", &["in.mp4"]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=3:a=0.3", "-ac", "2", &at(&dir, "noise.wav")]);
+    let movie = write(
+        &dir,
+        "out.json",
+        &json!({ "size": "320x180", "scenes": [{ "color": "#203040", "duration": 1 }, { "video": "in.mp4", "from": 0, "to": 2 }], "audio": [{ "file": "noise.wav" }] }),
+    );
+    let video_file = at(&dir, "small.mp4");
+    let flags = ["--codec", "hevc", "--size", "160x90", "--fps", "15", "--quality", "30"];
+    let result = ok_json(&[&["movie", "render", &movie, &video_file][..], &flags].concat());
+    assert_eq!(result["size"], "160x90", "{result}");
+    let info = video::info(&video_file).unwrap();
+    assert_eq!((info.codec.as_str(), info.width, info.height, info.fps), ("hevc", 160, 90, 15.0), "{info:?}");
+    near(info.duration, 3.0, 0.1);
+    // Sound only: the extension picks the format; the bitrate is kbit/s.
+    let bits_per_second = |file: &str| fs::metadata(file).unwrap().len() as f64 * 8.0 / 3.0;
+    for (name, kbps) in [("low.m4a", "64"), ("high.m4a", "256"), ("sound.mp3", "128")] {
+        let file = at(&dir, name);
+        let made = ok_json(&["movie", "render", &movie, &file, "--audio-bitrate", kbps]);
+        assert_eq!(made["picture"], "none (sound only)", "{made}");
+        assert_eq!(made["made"]["width"], Value::Null, "{made}");
+        near(made["made"]["duration"].as_f64().unwrap(), 3.0, 0.1);
+        let wanted: f64 = kbps.parse::<f64>().unwrap() * 1000.0;
+        assert!((bits_per_second(&file) / wanted - 1.0).abs() < 0.3, "{name}: {} bit/s for {kbps}k", bits_per_second(&file));
+    }
+    let wav = at(&dir, "sound.wav");
+    ok_json(&["movie", "render", &movie, &wav]);
+    near(video::info(&wav).unwrap().duration, 3.0, 0.05);
+    for (flags, says) in [
+        (vec!["--codec", "av1"], "--codec is h264 or hevc"),
+        (vec!["--size", "320x320"], "not the movie's shape"),
+        (vec!["--quality", "70"], "--quality is the encoder's CRF"),
+    ] {
+        let run = cli(&[&["movie", "render", &movie, &at(&dir, "x.mp4")][..], &flags].concat());
+        assert!(run.code == 1 && run.stderr.contains(says), "{flags:?}: {}", run.stderr);
+    }
+    let run = cli(&["movie", "render", &movie, &at(&dir, "x.wav"), "--sheet", &at(&dir, "s.png")]);
+    assert!(run.code == 1 && run.stderr.contains("--sheet needs a picture"), "{}", run.stderr);
+}

@@ -1,7 +1,9 @@
-//! Movie: renders a movie.json (scenes incl. canvas, ffmpeg and GPU transitions, text, layers with keyframes, blend
-//! and tracking, fx, an audio mix with ducking, sfx, voiceover, music, captions with speaker colors, looks, beat
-//! sync). Scenes and the finished picture are cached in .joedit-cache/ next to the movie file; --draft renders at
-//! 1/3 size; --sheet writes a contact sheet; the result's check (joedit::cli::check) marks designed stills and silence.
+//! Movie: renders a movie.json (scenes incl. canvas, ffmpeg and GPU transitions, text, layers with keyframes, blend,
+//! crop and tracking, fx, an audio mix with ducking (or kept as given: "master": "none"), sfx, voiceover, music,
+//! captions with speaker colors, looks, beat sync). Scenes and the finished picture are cached in .joedit-cache/ next
+//! to the movie file; --draft renders at 1/3 size; --sheet writes a contact sheet; RenderOptions pick the codec, size,
+//! fps and quality, and a sound file as output renders the sound alone; the result's check (joedit::cli::check) marks
+//! designed stills and silence.
 //!
 //! The movie file is checked as raw JSON (`validate` reports unknown keys and wrong types with hints), then read
 //! into the typed `Movie` for rendering. Each scene is rendered once and cached, so changing one scene only
@@ -31,15 +33,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextOverlay {
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>, // seconds from the start of the scene
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>, // "lower-third" | "title"
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<TemplateLayout>, // align, position, size, animation, maxLines, color, accent
 }
 
@@ -48,19 +45,12 @@ pub struct TextOverlay {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Key {
     pub time: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotate: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
 }
 
@@ -69,44 +59,37 @@ pub struct Key {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<TextStyle>, // text: size (pixels at full size), font, weight, color, stroke, shadow, box ...
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>, // video: start time in the clip (layers are silent)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>, // seconds from the start of the scene (default 0)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>, // default: until the scene ends
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>, // centre, 0 = left .. 1 = right (default 0.5; with track: an offset, default 0)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f64>, // centre, 0 = top .. 1 = bottom (default 0.5; with track: an offset, default 0)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>, // image/video: fraction of the frame width (default 0.3)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotate: Option<f64>, // degrees
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>, // 0..1
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blend: Option<String>, // normal, multiply, screen, overlay, add, darken, lighten, soft-light ...
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_in: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<Key>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<String>, // a track.json from `look track` of this scene's video: the layer follows that thing
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>, // "top" (default) | "center" | "bottom": which part of the tracked box
+    pub crop: Option<Crop>,
+}
+
+/// What a layer hides of its picture, video or text: a fraction of it from each side (0 = nothing). The layer
+/// keeps its place and size (x, y, width are the whole source's), so only the rest of it shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Crop {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
 }
 
 /// A setting value in an fx "set" object: a number, text (a color) or numbers.
@@ -130,13 +113,9 @@ pub enum FxSet {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Fx {
     pub effect: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<FxSet>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<Key>>,
 }
 
@@ -154,11 +133,9 @@ pub enum FxSpec {
 pub enum TransitionSpec {
     Name(String),
     Full {
-        #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "type")]
         kind: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         duration: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         set: Option<String>,
     },
 }
@@ -167,52 +144,29 @@ pub enum TransitionSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     // What the scene shows (one of these):
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canvas: Option<String>, // a draw.mjs for graphics canvas
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     // Options:
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>, // seconds (videos: defaults to from..to or the whole clip)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>, // video: start time in the clip
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<f64>, // video: end time in the clip
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>, // video: loudness of the clip's own sound (0 = silent)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech: Option<bool>, // video: people speak in it, so music ducks (default: heard from the sound)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit: Option<String>, // video: "cover" (fill, crop) | "contain" (fit inside, blurred background)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>, // video: 2 = twice as fast, 0.5 = slow motion
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reframe: Option<String>, // video: "follow" (crop to the movie's shape, following the subject)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<String>, // image: zoom-in, ..., none, or parallax (3D)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>, // title: smaller second line
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<TemplateLayout>, // title: align, position, size, animation, maxLines, color, accent
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>, // html: window.joedit.data; canvas: info.data
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<String>, // a color grade for this scene only
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<TransitionSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Vec<TextOverlay>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<Layer>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<FxSpec>,
 }
 
@@ -221,25 +175,17 @@ pub struct Scene {
 #[serde(rename_all = "camelCase")]
 pub struct Track {
     pub file: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>, // when it starts in the movie
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>, // start time in the file
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<f64>, // end time in the file
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>, // or how much of the file plays (from + duration = to)
     pub fade_in: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>,
-    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "loop")]
     pub repeat: Option<bool>, // repeat until the movie ends
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duck: Option<bool>, // turn down automatically while people speak (for music)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pan: Option<f64>, // -1 (left) .. 1 (right)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb: Option<String>, // a room: room, studio, hall, plate, cathedral
 }
 
@@ -249,9 +195,7 @@ pub struct SfxSpec {
     #[serde(rename = "type")]
     pub kind: String,
     pub at: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
 }
 
@@ -260,35 +204,20 @@ pub struct SfxSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptionsSpec {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uppercase: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lines: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<CaptionStyle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speakers: Option<bool>,
 }
 
@@ -305,15 +234,10 @@ pub enum Captions {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Voiceover {
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb: Option<String>,
 }
 
@@ -321,13 +245,9 @@ pub struct Voiceover {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SongSpec {
     pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyrics: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bpm: Option<f64>,
 }
 
@@ -335,21 +255,14 @@ pub struct SongSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MusicSpec {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<String>, // a score file for music compose
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub song: Option<SongSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>, // any sound file
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duck: Option<bool>, // default true: quieter while people speak
-    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "loop")]
     pub repeat: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_in: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>, // default 2
 }
 
@@ -365,36 +278,22 @@ pub enum BeatSync {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Movie {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>, // "1920x1080", "1080x1920", "1080x1080"
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brand: Option<String>, // brand.json
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_strength: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<Effects>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<FxSpec>, // GPU effects over the whole film
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<Layer>>, // drawn over the whole film ("at" = seconds from the start of the film)
     pub scenes: Vec<Scene>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<Vec<Track>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sfx: Option<Vec<SfxSpec>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captions: Option<Captions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voiceover: Option<Voiceover>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub music: Option<MusicSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beat_sync: Option<BeatSync>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master: Option<String>, // "none": the mix as given (no loudness change, limiter or automatic ducking)
     pub notes: Option<String>, // free text, ignored when rendering
 }
 
@@ -433,15 +332,15 @@ const SCENE_KEYS: &[&str] = &[
     "subtitle", "layout", "data", "look", "transition", "text", "layers", "fx",
 ];
 const MOVIE_KEYS: &[&str] = &[
-    "size", "fps", "brand", "look", "lookStrength", "effects", "fx", "layers", "scenes", "audio", "sfx", "captions", "voiceover", "music", "beatSync", "notes",
+    "size", "fps", "brand", "look", "lookStrength", "effects", "fx", "layers", "scenes", "audio", "sfx", "captions", "voiceover", "music", "beatSync", "master", "notes",
 ];
 const TEXT_KEYS: &[&str] = &["text", "subtitle", "at", "duration", "style", "layout"];
 const CAPTION_KEYS: &[&str] = &[
     "style", "position", "transcript", "model", "speakers", "font", "size", "color", "highlight", "background", "uppercase", "maxChars", "maxLines", "margin", "animation",
 ];
-const TRACK_KEYS: &[&str] = &["file", "at", "volume", "from", "to", "fadeIn", "fadeOut", "loop", "duck", "pan", "reverb"];
+const TRACK_KEYS: &[&str] = &["file", "at", "volume", "from", "to", "duration", "fadeIn", "fadeOut", "loop", "duck", "pan", "reverb"];
 const LAYER_KEYS: &[&str] = &[
-    "image", "video", "text", "style", "from", "at", "duration", "x", "y", "width", "scale", "rotate", "opacity", "blend", "fadeIn", "fadeOut", "keys", "track", "anchor",
+    "image", "video", "text", "style", "from", "at", "duration", "x", "y", "width", "scale", "rotate", "opacity", "blend", "fadeIn", "fadeOut", "keys", "track", "anchor", "crop",
 ];
 const KEY_VALUES: &[&str] = &["x", "y", "width", "scale", "rotate", "opacity", "amount"];
 const FX_KEYS: &[&str] = &["effect", "set", "amount", "lut", "keys"];
@@ -468,7 +367,6 @@ const BLENDS: &[(&str, BlendMode)] = &[
 const DEFAULT_DURATION: f64 = 3.0;
 const CACHE_VERSION: u32 = 8; // bump to throw away old cached scenes after changing how scenes render
 
-// A blend mode by name (TypeScript's BLENDS[name]).
 fn blend(name: &str) -> Option<BlendMode> {
     BLENDS.iter().find(|(n, _)| *n == name).map(|(_, mode)| *mode)
 }
@@ -486,14 +384,14 @@ fn path_from(base: &str, path: &str) -> String {
     if Path::new(path).is_absolute() { path.to_string() } else { path_string(Path::new(base).join(path)) }
 }
 
-// A number as JavaScript's String(n) writes it (for filter graphs and file names): 3 → "3", 0.5 → "0.5".
+// A number for filter graphs and file names: 3 → "3", 0.5 → "0.5".
 fn num(n: f64) -> String {
     json_text(&n)
 }
 
-// The first 16 hex digits of the SHA-256 of some text: a short fingerprint for cache file names.
-fn fingerprint(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))[..16].to_string()
+// The first 16 hex digits of the SHA-256 of some text or bytes: a short fingerprint for cache file names.
+fn fingerprint(data: impl AsRef<[u8]>) -> String {
+    hex::encode(Sha256::digest(data))[..16].to_string()
 }
 
 // "path:size:modified" of a file, so a changed file changes the fingerprint.
@@ -501,6 +399,19 @@ fn file_stamp(base: &str, path: &str) -> Result<String> {
     let stats = fs::metadata(path_from(base, path)).with_context(|| format!("File not found: {path}"))?;
     let modified = stats.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
     Ok(format!("{path}:{}:{modified}", stats.len()))
+}
+
+// What a clip holds (video::info), read once: a movie asks about the same files many times, and each ffprobe run
+// takes a moment. Keyed by the file's stamp, so a changed file is read again.
+fn clip_info(path: &str) -> Result<video::VideoInfo> {
+    static SEEN: LazyLock<Mutex<HashMap<String, video::VideoInfo>>> = LazyLock::new(Default::default);
+    let key = file_stamp("", path)?;
+    if let Some(info) = SEEN.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        return Ok(info.clone());
+    }
+    let info = video::info(path)?;
+    SEEN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, info.clone());
+    Ok(info)
 }
 
 // Move a finished file into place. A rename, or a copy when the temporary folder is on another drive.
@@ -521,7 +432,6 @@ struct Cut {
     #[serde(rename = "type")]
     kind: String,
     duration: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     set: Option<String>,
 }
 
@@ -548,7 +458,6 @@ fn fx_of(spec: &Option<FxSpec>) -> Option<Fx> {
     }
 }
 
-// The effect names, trimmed (empty ones dropped).
 fn effect_list(effect: &str) -> Vec<String> {
     effect.split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_string).collect()
 }
@@ -565,25 +474,23 @@ fn fx_files(spec: &Fx) -> Vec<String> {
     files
 }
 
-// Settings as fx's --set text: "bloom.amount=0.5,grade.tint=#ff8800". An object works too.
-fn fx_set(set: &Option<FxSet>) -> String {
+// The fx settings as fx takes them: from the text "bloom.amount=0.5,grade.tint=#ff8800", or the same as an object.
+fn fx_set(set: &Option<FxSet>) -> Result<IndexMap<String, String>> {
+    let text = |value: &SetValue| match value {
+        SetValue::Number(n) => num(*n),
+        SetValue::Text(text) => text.clone(),
+        SetValue::Numbers(list) => list.iter().map(|n| num(*n)).collect::<Vec<_>>().join(" "),
+    };
     match set {
-        None => String::new(),
-        Some(FxSet::Text(text)) => text.clone(),
-        Some(FxSet::Values(values)) => values
-            .iter()
-            .map(|(key, value)| match value {
-                SetValue::Number(n) => format!("{key}={}", num(*n)),
-                SetValue::Text(text) => format!("{key}={text}"),
-                SetValue::Numbers(list) => format!("{key}={}", list.iter().map(|n| num(*n)).collect::<Vec<_>>().join(" ")),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
+        None => Ok(IndexMap::new()),
+        Some(FxSet::Text(set)) => fx::parse_set(set),
+        Some(FxSet::Values(values)) => Ok(values.iter().map(|(key, value)| (key.clone(), text(value))).collect()),
     }
 }
 
 // fx settings measured in pixels (and their defaults): a draft is a third of the size, so they are made a third
-// as big, and the draft looks like a small copy of the film (grain as fine, blurs as soft).
+// as big, and the draft looks like a small copy of the film (grain as fine, blurs as soft). The same for a render
+// at another --size.
 const PIXEL_SETTINGS: &[(&str, &str, f64)] = &[
     ("grain", "size", 1.5),
     ("bloom", "radius", 16.0),
@@ -596,11 +503,11 @@ const PIXEL_SETTINGS: &[(&str, &str, f64)] = &[
     ("tilt-shift", "radius", 10.0),
 ];
 
-// The fx settings, scaled for a draft. Grain is also fainter there: a full-size film's grain, seen at a third of
-// the size, averages out.
+// The fx settings, scaled to this render's size. Grain is also fainter in a draft: a full-size film's grain, seen
+// at a third of the size, averages out.
 fn fx_settings(effects: &Fx, ctx: &Ctx) -> Result<IndexMap<String, String>> {
-    let mut set = fx::parse_set(&fx_set(&effects.set))?;
-    if ctx.unit >= 1.0 {
+    let mut set = fx_set(&effects.set)?;
+    if ctx.unit == 1.0 {
         return Ok(set);
     }
     let names = effect_list(&effects.effect);
@@ -618,7 +525,6 @@ fn fx_settings(effects: &Fx, ctx: &Ctx) -> Result<IndexMap<String, String>> {
     Ok(set)
 }
 
-// One value of a keyframe by name.
 fn key_value(key: &Key, name: &str) -> Option<f64> {
     match name {
         "x" => key.x,
@@ -664,7 +570,7 @@ fn scene_length(scene: &Scene, base: &str) -> Result<f64> {
     if let Some(clip) = &scene.video {
         let end = match scene.to {
             Some(to) => to,
-            None => video::info(&path_from(base, clip))?.duration,
+            None => clip_info(&path_from(base, clip))?.duration,
         };
         return Ok((end - scene.from.unwrap_or(0.0)) / scene.speed.unwrap_or(1.0));
     }
@@ -673,7 +579,7 @@ fn scene_length(scene: &Scene, base: &str) -> Result<f64> {
 
 // How long the film is: the scenes, minus the overlap of each transition.
 fn film_length(movie: &Movie, lengths: &[f64]) -> f64 {
-    lengths.iter().enumerate().map(|(n, length)| length - if n > 0 { transition_of(&movie.scenes[n]).map_or(0.0, |t| t.duration) } else { 0.0 }).sum()
+    scene_starts(movie, lengths).last().map_or(0.0, |start| start + lengths[lengths.len() - 1])
 }
 
 // Transition lengths in whole frames, so the film is exactly as long as planned (no drift over many cuts).
@@ -708,39 +614,23 @@ fn shown(value: Option<&Value>) -> String {
     }
 }
 
-// A raw scene's transition as (type, duration): a type name (0.5 s), or { type (default fade), duration (default 0.5) }.
-fn raw_transition(scene: &Value) -> Option<(String, f64)> {
-    let transition = scene.get("transition");
-    if !truthy(transition) {
-        return None;
+// A raw scene's timing (video, duration, from, to, speed, transition) as a Scene, for scene_length and
+// transition_of. A field with a mistake is left out (it is reported on its own).
+fn timing_of(scene: &Value) -> Scene {
+    fn field<T: serde::de::DeserializeOwned>(scene: &Value, key: &str) -> Option<T> {
+        serde_json::from_value(scene.get(key)?.clone()).ok()
     }
-    let transition = transition?;
-    Some(match transition.as_str() {
-        Some(name) => (name.to_string(), 0.5),
-        None => (
-            transition.get("type").and_then(Value::as_str).unwrap_or("fade").to_string(),
-            transition.get("duration").and_then(Value::as_f64).unwrap_or(0.5),
-        ),
-    })
+    Scene {
+        video: field(scene, "video"),
+        duration: field(scene, "duration"),
+        from: field(scene, "from"),
+        to: field(scene, "to"),
+        speed: field(scene, "speed"),
+        transition: field(scene, "transition"),
+        ..Scene::default()
+    }
 }
 
-// How long a raw scene lasts (scene_length for a scene that may have mistakes; None when its clip cannot be read).
-fn raw_scene_length(scene: &Value, base: &str) -> Option<f64> {
-    let number = |key: &str| scene.get(key).and_then(Value::as_f64);
-    if let Some(duration) = number("duration").filter(|d| *d != 0.0) {
-        return Some(duration);
-    }
-    if truthy(scene.get("video")) {
-        let end = match number("to") {
-            Some(to) => to,
-            None => video::info(&path_from(base, scene["video"].as_str()?)).ok()?.duration,
-        };
-        return Some((end - number("from").unwrap_or(0.0)) / number("speed").unwrap_or(1.0));
-    }
-    Some(DEFAULT_DURATION)
-}
-
-// Collects the problems found in a movie.
 struct Checker<'a> {
     base: &'a str,
     errors: Vec<String>,
@@ -761,6 +651,15 @@ impl Checker<'_> {
             Some(_) => return true,
         }
         false
+    }
+
+    // The files an item names under these keys, where given.
+    fn files(&mut self, place: &str, item: &Value, keys: &[&str]) {
+        for key in keys {
+            if truthy(item.get(*key)) {
+                self.file(place, item.get(*key));
+            }
+        }
     }
 
     // A number setting, when given, must be a number that passes `ok`; `rule` says what is allowed.
@@ -871,9 +770,7 @@ impl Checker<'_> {
         if names.contains(&"lut") && !truthy(f.get("lut")) {
             self.error(format!("{place}: the lut effect needs \"lut\": \"look.cube\"."));
         }
-        if truthy(f.get("lut")) {
-            self.file(place, f.get("lut"));
-        }
+        self.files(place, f, &["lut"]);
         self.keys(place, f.get("keys"), &["amount"]);
     }
 
@@ -885,11 +782,7 @@ impl Checker<'_> {
         }
         let known: Vec<&str> = LAYER_KEYS.iter().copied().filter(|k| !film || (*k != "track" && *k != "anchor")).collect();
         self.unknown_keys(place, layer, &known);
-        for kind in ["image", "video", "track"] {
-            if truthy(layer.get(kind)) {
-                self.file(place, layer.get(kind));
-            }
-        }
+        self.files(place, layer, &["image", "video", "track"]);
         if truthy(layer.get("blend")) && layer["blend"].as_str().and_then(blend).is_none() {
             let names: Vec<&str> = BLENDS.iter().map(|(n, _)| *n).collect();
             self.error(format!("{place}: unknown blend \"{}\". Blends: {}.", shown(layer.get("blend")), names.join(", ")));
@@ -897,13 +790,21 @@ impl Checker<'_> {
         if truthy(layer.get("anchor")) && !["top", "center", "bottom"].contains(&layer["anchor"].as_str().unwrap_or("")) {
             self.error(format!("{place}: anchor is \"top\", \"center\" or \"bottom\"."));
         }
+        if let Some(crop) = layer.get("crop") {
+            let fits = |c: Crop| [c.left, c.top, c.right, c.bottom].iter().all(|f| (0.0..1.0).contains(f)) && c.left + c.right < 1.0 && c.top + c.bottom < 1.0;
+            if !serde_json::from_value(crop.clone()).is_ok_and(fits) {
+                self.error(format!(
+                    "{place}: crop is the part hidden from each side, as fractions of the source, e.g. {{\"left\": 0.1, \"top\": 0, \"right\": 0.1, \"bottom\": 0.25}} (each 0 to 1, left + right and top + bottom under 1)."
+                ));
+            }
+        }
         let allowed: Vec<&str> = KEY_VALUES.iter().copied().filter(|v| *v != "amount").collect();
         self.keys(place, layer.get("keys"), &allowed);
     }
 
-    // The items of an optional list (TypeScript's `(x ?? []).forEach`).
-    fn items(value: Option<&Value>) -> Vec<Value> {
-        value.and_then(Value::as_array).cloned().unwrap_or_default()
+    // The items of an optional list.
+    fn items(value: Option<&Value>) -> &[Value] {
+        value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
     }
 
     fn scene(&mut self, scenes: &[Value], n: usize) {
@@ -917,7 +818,7 @@ impl Checker<'_> {
         self.unknown_keys(&place, scene, SCENE_KEYS);
         let number = |key: &str| scene.get(key).and_then(Value::as_f64);
         if truthy(scene.get("video")) && self.file(&place, scene.get("video")) {
-            match video::info(&path_from(self.base, scene["video"].as_str().unwrap_or(""))) {
+            match clip_info(&path_from(self.base, scene["video"].as_str().unwrap_or(""))) {
                 Err(error) => self.error(format!("{place}: {error}")),
                 Ok(details) => {
                     let length = details.duration;
@@ -938,11 +839,7 @@ impl Checker<'_> {
                 }
             }
         }
-        for kind in ["image", "html", "canvas"] {
-            if truthy(scene.get(kind)) {
-                self.file(&place, scene.get(kind));
-            }
-        }
+        self.files(&place, scene, &["image", "html", "canvas"]);
         self.fx(&format!("{place}, fx"), scene.get("fx"));
         match scene.get("layers") {
             Some(Value::Array(layers)) => {
@@ -986,7 +883,7 @@ impl Checker<'_> {
         if truthy(scene.get("look")) && scene["look"].as_str().and_then(video::look).is_none() {
             self.error(format!("{place}: unknown look \"{}\". Looks: {}.", shown(scene.get("look")), video::look_names().join(", ")));
         }
-        if let Some((kind, duration)) = raw_transition(scene) {
+        if let Some(Cut { kind, duration, .. }) = transition_of(&timing_of(scene)) {
             if n == 0 {
                 self.error(format!("{place}: the first scene has nothing to transition from. Remove its transition."));
             }
@@ -998,7 +895,8 @@ impl Checker<'_> {
             }
             if n > 0 {
                 // A clip that is missing or unreadable is already reported above.
-                if let (Some(this), Some(before)) = (raw_scene_length(scene, self.base), raw_scene_length(&scenes[n - 1], self.base)) {
+                let length = |scene: &Value| scene_length(&timing_of(scene), self.base).ok();
+                if let (Some(this), Some(before)) = (length(scene), length(&scenes[n - 1])) {
                     let shortest = this.min(before);
                     if duration >= shortest {
                         self.error(format!(
@@ -1036,8 +934,9 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
     let mut check = Checker { base, errors: Vec::new() };
     let get = |key: &str| movie.get(key);
     check.unknown_keys("movie", movie, MOVIE_KEYS);
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     if let Some(size) = get("size")
-        && !size.as_str().is_some_and(|s| regex::Regex::new(r"^\d+x\d+$").expect("size pattern").is_match(s))
+        && !size.as_str().and_then(|s| s.split_once('x')).is_some_and(|(w, h)| digits(w) && digits(h))
     {
         check.error(format!("size: \"{}\" should look like \"1920x1080\" (wide), \"1080x1920\" (phone) or \"1080x1080\" (square).", shown(Some(size))));
     } else if let Some(size) = get("size").and_then(Value::as_str) {
@@ -1049,9 +948,7 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
     if get("fps").is_some() && !get("fps").and_then(Value::as_f64).is_some_and(|fps| fps > 0.0 && fps <= 120.0) {
         check.error("fps: use a number like 24, 30 or 60.");
     }
-    if truthy(get("brand")) {
-        check.file("brand", get("brand"));
-    }
+    check.files("brand", movie, &["brand"]);
     if truthy(get("look")) && get("look").and_then(Value::as_str).and_then(video::look).is_none() {
         check.error(format!("look: unknown look \"{}\". Looks: {}.", shown(get("look")), video::look_names().join(", ")));
     }
@@ -1067,11 +964,7 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
         if sources != 1 {
             check.error("music: give exactly one of \"score\" (a score file), \"song\" ({\"prompt\": ...}) or \"file\".");
         }
-        for kind in ["score", "file"] {
-            if truthy(music.get(kind)) {
-                check.file("music", music.get(kind));
-            }
-        }
+        check.files("music", music, &["score", "file"]);
         if truthy(music.get("score")) && !is_asset_installed("instruments") {
             check.error(format!("music: a score needs instrument sounds. Run: {CLI} install instruments"));
         }
@@ -1082,6 +975,9 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
             check.error(format!("music: a song needs the song pack. Run: {CLI} install song"));
         }
         check.sound_settings("music", music);
+    }
+    if get("master").is_some_and(|master| master != "none") {
+        check.error("master: \"none\" keeps the mix as given (no loudness change, limiter or automatic ducking); leave it out for -14 LUFS.");
     }
     if truthy(get("effects")) {
         let graph = serde_json::from_value::<Effects>(movie["effects"].clone())
@@ -1119,6 +1015,10 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
             check.error(format!("{place}: unknown reverb \"{}\". Rooms: {}.", shown(track.get("reverb")), sound::room_names().join(", ")));
         }
         check.sound_settings(&place, track);
+        check.number(&place, track, "duration", |d| d > 0.0, "is seconds of the file to play (from \"from\"), more than 0");
+        if track.get("duration").is_some() && track.get("to").is_some() {
+            check.error(format!("{place}: give \"to\" (where to stop in the file) or \"duration\" (how long it plays), not both."));
+        }
     }
     for (n, effect) in Checker::items(get("sfx")).iter().enumerate() {
         let place = format!("sfx {}", n + 1);
@@ -1147,9 +1047,7 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
         {
             check.error(format!("captions: unknown style \"{}\". Styles: karaoke, pop, bold, minimal.", shown(Some(style))));
         }
-        if truthy(captions.get("transcript")) {
-            check.file("captions", captions.get("transcript"));
-        }
+        check.files("captions", captions, &["transcript"]);
         if truthy(captions.get("speakers")) && !truthy(captions.get("transcript")) && !truthy(get("voiceover")) && !is_model_installed("speakers") {
             check.error(format!(
                 "captions: speakers needs the speakers model to tell voices apart. Run: {CLI} install speakers (or give a transcript from listen speakers)."
@@ -1208,18 +1106,25 @@ struct Ctx {
     music: Option<String>, // the movie's music file, for canvas scenes that react to it
     look: Option<(String, f64)>, // the film's look and its strength (footage scenes take it)
     effects: Option<Effects>,    // the film's effects but letterbox (footage scenes take them; grain sized for this render)
+    hevc: bool,                  // the finished picture is HEVC (else H.264)
+    quality: Option<f64>,        // the finished picture's CRF (default: FINAL_CRF, or 22 for HEVC)
+    as_given: bool,              // "master": "none": the mix is not made -14 LUFS or limited
+    kbps: f64,                   // the finished sound's bitrate (AAC, MP3)
 }
 
-// Footage (video and picture scenes) takes the film's look; titles, canvas, html and color scenes keep their exact
-// (brand) colors, and so does text drawn over footage.
+// Footage (video and picture scenes) takes the film's look and effects (vignette, grain, glow, chromatic, sharpen),
+// under the text; titles, canvas, html and color scenes keep their exact (brand) colors. A letterbox frames the
+// whole film (finish_picture).
 fn film_look<'a>(scene: &Scene, ctx: &'a Ctx) -> Option<&'a (String, f64)> {
-    ctx.look.as_ref().filter(|_| scene.video.is_some() || scene.image.is_some())
+    ctx.look.as_ref().filter(|_| is_footage(scene))
 }
 
-// The same for the film's effects (vignette, grain, glow, chromatic, sharpen): footage only, under the text, so a
-// brand-colored title, chart or page keeps its exact colors. A letterbox frames the whole film (film_frame).
 fn film_effects<'a>(scene: &Scene, ctx: &'a Ctx) -> Option<&'a Effects> {
-    ctx.effects.as_ref().filter(|_| scene.video.is_some() || scene.image.is_some())
+    ctx.effects.as_ref().filter(|_| is_footage(scene))
+}
+
+fn is_footage(scene: &Scene) -> bool {
+    scene.video.is_some() || scene.image.is_some()
 }
 
 // The film's effects split in two: the ones footage takes (all but letterbox), and the letterbox that frames the
@@ -1243,15 +1148,27 @@ impl Ctx {
 }
 
 const AUDIO_FORMAT: &str = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo";
-const SILENCE: [&str; 4] = ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"];
+fn silence() -> Vec<String> {
+    strings!["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+}
 
-// Encoder settings. Drafts are fast and rough. Scenes and other working files (.mkv) are near-lossless and fast to
-// write and read (their sound is kept apart, uncompressed). The finished picture is the one encode at final quality:
-// x264 "faster" at CRF 17 measured as sharp as "medium" at CRF 18 (SSIM 0.9905 vs 0.9895 on 1080p footage) in 57%
-// of the time, with files about 10% bigger.
+// Encoder settings. Drafts are fast and rough. Scenes and other working files (.mkv) are near-lossless H.264 and fast
+// to write and read (their sound is kept apart, uncompressed). The finished picture (`last`) is the one encode at
+// final quality, in the codec asked for: x264 "faster" at CRF 17 measured as sharp as "medium" at CRF 18 (SSIM
+// 0.9905 vs 0.9895 on 1080p footage) in 57% of the time, with files about 10% bigger. HEVC is x265 "fast" at CRF 22,
+// tagged hvc1 so Apple's players open it.
 fn encoder(ctx: &Ctx, last: bool) -> Vec<String> {
-    let (preset, crf) = if ctx.draft { ("ultrafast", "28") } else if last { (FINAL_PRESET, FINAL_CRF) } else { ("ultrafast", "8") };
-    strings!["-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"]
+    let hevc = ctx.hevc && last;
+    let (preset, crf) = match (ctx.draft, last) {
+        (true, _) => ("ultrafast", if hevc { "30" } else { "28" }.to_string()),
+        (false, false) => ("ultrafast", "8".to_string()),
+        (false, true) => (if hevc { "fast" } else { FINAL_PRESET }, ctx.quality.map_or_else(|| if hevc { "22" } else { FINAL_CRF }.to_string(), num)),
+    };
+    let mut args = strings!["-c:v", if hevc { "libx265" } else { "libx264" }, "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"];
+    if hevc {
+        args.extend(strings!["-tag:v", "hvc1", "-x265-params", "log-level=error"]);
+    }
+    args
 }
 
 // Sound at another speed (video's tempo_filter: atempo, kept in sync), ending in ","; "" for normal speed.
@@ -1287,8 +1204,8 @@ fn ffmpeg_color(color: &str) -> Result<String> {
 // A filter graph with its inner labels made unique (so the same graph can be used for several scenes in one
 // ffmpeg run). The labels `from` and `to` stay as they are.
 fn unique_labels(graph: &str, from: &str, to: &str, tag: &str) -> String {
-    let label = regex::Regex::new(r"\[([A-Za-z0-9_]+)\]").expect("label pattern");
-    label
+    static LABEL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9_]+)\]").expect("label pattern"));
+    LABEL
         .replace_all(graph, |found: &regex::Captures| {
             let name = &found[1];
             if name == from || name == to || name.contains(':') { found[0].to_string() } else { format!("[{name}_{tag}]") }
@@ -1302,8 +1219,9 @@ fn unique_labels(graph: &str, from: &str, to: &str, tag: &str) -> String {
 fn used_files(file: &Path, found: &mut Vec<String>) {
     let Ok(text) = fs::read_to_string(file) else { return };
     let folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
-    let names = regex::Regex::new(r#""([^"\r\n]{1,260})"|'([^'\r\n]{1,260})'|`([^`\r\n]{1,260})`|url\(\s*([^)"'\s]{1,260})\s*\)"#).expect("name pattern");
-    for found_name in names.captures_iter(&text) {
+    static NAMES: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""([^"\r\n]{1,260})"|'([^'\r\n]{1,260})'|`([^`\r\n]{1,260})`|url\(\s*([^)"'\s]{1,260})\s*\)"#).expect("name pattern"));
+    for found_name in NAMES.captures_iter(&text) {
         let Some(name) = (1..=4).find_map(|n| found_name.get(n)).map(|m| m.as_str()) else { continue };
         let name = name.split(['?', '#']).next().unwrap_or("");
         if name.is_empty() || name.contains("://") || name.starts_with("data:") || name.starts_with("node:") {
@@ -1355,7 +1273,7 @@ fn scene_key(scene: &Scene, start: f64, duration: f64, ctx: &Ctx) -> Result<Stri
         "scene": look, "duration": duration, "files": files, "music": music, "width": ctx.width, "height": ctx.height, "fps": ctx.fps,
         "draft": ctx.draft, "brand": ctx.brand, "filmLook": film_look(scene, ctx), "filmEffects": film_effects(scene, ctx), "CACHE_VERSION": CACHE_VERSION,
     });
-    Ok(fingerprint(&json_text(&recipe)))
+    Ok(fingerprint(json_text(&recipe)))
 }
 
 // Scenes whose picture is made on the GPU (parallax) render on the thread that owns it (OpenGL lives on one thread).
@@ -1412,20 +1330,19 @@ fn animate_source(args: &[String]) -> Option<(String, String)> {
 fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -> Result<SceneSource> {
     let (width, height, fps) = (ctx.width, ctx.height, ctx.fps);
     let fit = fit_filter(ctx, "cover");
-    let silence = strings![SILENCE[0], SILENCE[1], SILENCE[2], SILENCE[3]];
     let made_source = |made: String| SceneSource {
-        source: Source { inputs: [strings!["-i", made.clone()], silence.clone()].concat(), graphs: vec![format!("[0:v]{fit}[v]")], cwd: None },
+        source: Source { inputs: [strings!["-i", made.clone()], silence()].concat(), graphs: vec![format!("[0:v]{fit}[v]")], cwd: None },
         sound: format!("[1:a]{AUDIO_FORMAT}[a]"),
         made: Some(made),
     };
     if let Some(clip) = &scene.video {
         let clip = path_from(&ctx.base, clip);
-        let has_audio = video::info(&clip)?.has_audio && scene.volume != Some(0.0);
+        let has_audio = clip_info(&clip)?.has_audio && scene.volume != Some(0.0);
         let from = scene.from.unwrap_or(0.0);
         let speed = scene.speed.unwrap_or(1.0);
         let mut inputs = strings!["-ss", num(from), "-t", num(round_to(duration * speed, 4)), "-i", clip];
         if !has_audio {
-            inputs.extend(silence.clone());
+            inputs.extend(silence());
         }
         // Follow the subject: crop to the movie's shape along its (cached) path, before the speed change.
         let mut follow = String::new();
@@ -1476,7 +1393,7 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
         // The camera move runs inside the scene's own graph: no working copy to encode and read back.
         if let Some((input, filter)) = animate_source(&args) {
             return Ok(SceneSource {
-                source: Source { inputs: [strings!["-i", input], silence.clone()].concat(), graphs: vec![format!("[0:v]{filter},{fit}[v]")], cwd: None },
+                source: Source { inputs: [strings!["-i", input], silence()].concat(), graphs: vec![format!("[0:v]{filter},{fit}[v]")], cwd: None },
                 sound: format!("[1:a]{AUDIO_FORMAT}[a]"),
                 made: None,
             });
@@ -1485,17 +1402,7 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
         return Ok(made_source(made));
     }
     if let Some(title) = &scene.title {
-        let options = graphics::TemplateOptions {
-            text: title.clone(),
-            subtitle: scene.subtitle.clone(),
-            duration: Some(duration),
-            width: Some(width),
-            height: Some(height),
-            fps: Some(fps),
-            transparent: false,
-            brand: Some(ctx.brand.clone()),
-        };
-        graphics::title_with(&made, &options, &scene.layout.clone().unwrap_or_default())?;
+        graphics::title_with(&made, &template_options(title, &scene.subtitle, duration, false, ctx), &scene.layout.clone().unwrap_or_default())?;
         return Ok(made_source(made));
     }
     if let Some(html) = &scene.html {
@@ -1520,11 +1427,17 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
         return Ok(made_source(made));
     }
     let color = ffmpeg_color(scene.color.as_deref().unwrap_or("black"))?;
-    let inputs = [strings!["-f", "lavfi", "-i", format!("color=c={color}:s={width}x{height}:r={}:d={}", num(fps), num(duration))], silence.clone()].concat();
+    let inputs = [strings!["-f", "lavfi", "-i", format!("color=c={color}:s={width}x{height}:r={}:d={}", num(fps), num(duration))], silence()].concat();
     // ffmpeg's color source draws BT.601 YUV. Left to the automatic conversion to BT.709, a brand color came out
     // up to 5/255 darker on Linux and Windows (x86) and 2/255 on macOS; this explicit one is exact on all of them.
     let exact = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int";
     Ok(SceneSource { source: Source { inputs, graphs: vec![format!("[0:v]{exact},{fit}[v]")], cwd: None }, sound: format!("[1:a]{AUDIO_FORMAT}[a]"), made: None })
+}
+
+// A title or lower third at this render's size, in the brand's colors and fonts.
+fn template_options(text: &str, subtitle: &Option<String>, duration: f64, transparent: bool, ctx: &Ctx) -> graphics::TemplateOptions {
+    let (width, height, fps) = (Some(ctx.width), Some(ctx.height), Some(ctx.fps));
+    graphics::TemplateOptions { text: text.to_string(), subtitle: subtitle.clone(), duration: Some(duration), width, height, fps, transparent, brand: Some(ctx.brand.clone()) }
 }
 
 // A generator's working copy that can go into the cache as it is (only silence added): H.264 4:2:0 at the movie's size.
@@ -1545,7 +1458,6 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     let SceneSource { source, sound, made } = scene_source(scene, n, start, duration, ctx)?;
     let Source { inputs, graphs, cwd } = source;
     let (mut inputs, mut graphs) = (inputs, ending_with(&graphs, HOLD, "v"));
-    let (width, height, fps) = (ctx.width, ctx.height, ctx.fps);
 
     // Text on top (rendered as see-through video, shown from `at` seconds into the scene). Each step is a filter
     // graph of its own, so ffmpeg runs them at the same time on their own threads.
@@ -1569,16 +1481,7 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     }
     for (k, overlay) in scene.text.iter().flatten().enumerate() {
         let file = ctx.temp_file(&format!("text-{n}-{k}.mov"));
-        let options = graphics::TemplateOptions {
-            text: overlay.text.clone(),
-            subtitle: overlay.subtitle.clone(),
-            duration: Some(overlay.duration.unwrap_or(DEFAULT_DURATION)),
-            width: Some(width),
-            height: Some(height),
-            fps: Some(fps),
-            transparent: true,
-            brand: Some(ctx.brand.clone()),
-        };
+        let options = template_options(&overlay.text, &overlay.subtitle, overlay.duration.unwrap_or(DEFAULT_DURATION), true, ctx);
         let layout = overlay.layout.clone().unwrap_or_default();
         if overlay.style.as_deref() == Some("title") {
             graphics::title_with(&file, &options, &layout)?;
@@ -1608,8 +1511,8 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
         match made.filter(|made| plain && ready_as_made(made, ctx)) {
             // A generator's picture is already final: add the silence, copying the picture as it is.
             Some(made) => {
-                let mut args = strings!["-i", made, SILENCE[0], SILENCE[1], SILENCE[2], SILENCE[3], "-map", "0:v", "-map", "1:a", "-c:v", "copy"];
-                args.extend(strings!["-c:a", "pcm_s16le", "-t", num(duration), partial]);
+                let mut args = [strings!["-i", made], silence()].concat();
+                args.extend(strings!["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", "-t", num(duration), partial]);
                 ffmpeg(&args)?;
             }
             None => {
@@ -1617,7 +1520,7 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
                 args.extend(graph_args(&picture.graphs));
                 args.extend(strings!["-filter_complex", sound, "-map", "[v]", "-map", "[a]"]);
                 args.extend(encoder(ctx, false));
-                args.extend(strings!["-c:a", "pcm_s16le", "-r", num(fps), "-t", num(duration), partial.clone()]);
+                args.extend(strings!["-c:a", "pcm_s16le", "-r", num(ctx.fps), "-t", num(duration), partial.clone()]);
                 ffmpeg_in(&args, picture.cwd.as_deref())?;
             }
         }
@@ -1654,7 +1557,6 @@ struct Source {
     cwd: Option<String>,
 }
 
-// ffmpeg's arguments for a list of filter graphs.
 fn graph_args(graphs: &[String]) -> Vec<String> {
     graphs.iter().flat_map(|graph| strings!["-filter_complex", graph]).collect()
 }
@@ -1672,26 +1574,23 @@ fn ending_with(graphs: &[String], filters: &str, label: &str) -> Vec<String> {
 // A picture that ends a frame early (ffmpeg's fps filter can drop the last one) holds its last frame instead.
 const HOLD: &str = "tpad=stop_mode=clone:stop_duration=1";
 
-// How many frames `length` seconds are at the movie's frame rate.
 fn frame_count(length: f64, fps: f64) -> usize {
     js_round(length * fps).max(1.0) as usize
 }
 
-static LOGS: AtomicUsize = AtomicUsize::new(0);
-
-// A running ffmpeg with a pipe for frames, and the file its messages go to (a file, not a pipe, so nothing ever
-// waits for it to be closed). Both ends know how many frames there are, so neither waits for a pipe to close either.
+// A running ffmpeg with a pipe for frames, and its messages (in a file, not a pipe, so nothing ever waits for it
+// to be closed). Both ends know how many frames there are, so neither waits for a pipe to close either.
 struct Running {
     child: Child,
-    log: String,
+    messages: Messages,
 }
 
 impl Running {
     // Start ffmpeg; feed: frames go into it (else they come out of it).
-    fn start(args: &[String], cwd: Option<&str>, feed: bool, temp: &str) -> Result<Running> {
-        let log = file_in(temp, &format!("ffmpeg-{}.log", LOGS.fetch_add(1, Ordering::Relaxed)));
+    fn start(args: &[String], cwd: Option<&str>, feed: bool) -> Result<Running> {
+        let (messages, stderr) = Messages::new()?;
         let mut command = std::process::Command::new(FFMPEG.as_str());
-        command.args(args).stderr(Stdio::from(fs::File::create(&log)?));
+        command.args(args).stderr(stderr);
         if feed {
             command.stdin(Stdio::piped()).stdout(Stdio::null());
         } else {
@@ -1702,13 +1601,13 @@ impl Running {
         }
         // Started with shared's spawn_safely (one at a time), so no other program inherits this pipe and keeps it open.
         let child = spawn_safely(&mut command).with_context(|| format!("Could not start ffmpeg. Run: {CLI} doctor"))?;
-        Ok(Running { child, log })
+        Ok(Running { child, messages })
     }
 
     // Wait for ffmpeg to end; its messages say what went wrong.
     fn finish(mut self) -> Result<()> {
         if !self.child.wait()?.success() {
-            bail!("ffmpeg failed: {}", fs::read_to_string(&self.log).unwrap_or_default().trim());
+            bail!("ffmpeg failed: {}", self.messages.read().trim());
         }
         Ok(())
     }
@@ -1722,14 +1621,14 @@ impl Running {
 
 // Read `count` frames of a source as RGBA and send them on. Buffers that come back through `spare` are filled
 // again (no new memory per frame). A source that ends early holds its last frame. A failure is sent as the last item.
-fn read_source(source: &Source, size: (u32, u32), count: usize, temp: &str, frames: mpsc::SyncSender<Result<Vec<u8>>>, spare: mpsc::Receiver<Vec<u8>>) {
+fn read_source(source: &Source, size: (u32, u32), count: usize, frames: mpsc::SyncSender<Result<Vec<u8>>>, spare: mpsc::Receiver<Vec<u8>>) {
     let bytes = size.0 as usize * size.1 as usize * 4;
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
     args.extend(source.inputs.iter().cloned());
     args.extend(graph_args(&ending_with(&source.graphs, &format!("{HOLD},format=rgba"), "px")));
     args.extend(strings!["-map", "[px]", "-frames:v", count, "-f", "rawvideo", "-"]);
     let result = (|| -> Result<()> {
-        let mut running = Running::start(&args, source.cwd.as_deref(), false, temp)?;
+        let mut running = Running::start(&args, source.cwd.as_deref(), false)?;
         let mut stdout = running.child.stdout.take().context("ffmpeg gave no frames")?;
         for _ in 0..count {
             let mut buffer = spare.try_recv().unwrap_or_else(|_| vec![0u8; bytes]);
@@ -1756,8 +1655,8 @@ fn read_source(source: &Source, size: (u32, u32), count: usize, temp: &str, fram
 
 // Encode `count` RGBA frames as they arrive; each buffer goes back through `spare` once written.
 // failed: the frames stopped coming because drawing them failed (the half-made file is not wanted).
-fn write_frames(args: &[String], count: usize, temp: &str, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>, failed: &AtomicBool) -> Result<()> {
-    let mut running = Running::start(args, None, true, temp)?;
+fn write_frames(args: &[String], count: usize, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>, failed: &AtomicBool) -> Result<()> {
+    let mut running = Running::start(args, None, true)?;
     let mut stdin = running.child.stdin.take().context("ffmpeg takes no frames")?;
     let mut written = 0;
     let mut stopped = false;
@@ -1802,9 +1701,9 @@ fn pipe_frames(source: &Source, writer: &[String], length: f64, ctx: &Ctx, mut w
     let (spare_out, spare) = mpsc::channel::<Vec<u8>>();
     let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let reader = scope.spawn(move || read_source(source, size, count, &ctx.temp, frames_in, spare));
+        let reader = scope.spawn(move || read_source(source, size, count, frames_in, spare));
         let failed = &failed;
-        let encoder = scope.spawn(move || write_frames(writer, count, &ctx.temp, to_encode, spare_out, failed));
+        let encoder = scope.spawn(move || write_frames(writer, count, to_encode, spare_out, failed));
         let drawn = (|| -> Result<()> {
             for (index, frame) in frames.iter().enumerate() {
                 let pixels = work(frame?, index as f64 / ctx.fps)?;
@@ -1906,7 +1805,7 @@ fn prepare_layer(layer: &Layer, scene_length: f64, ctx: &Ctx) -> Result<Drawer> 
         (Content::Picture(picture), natural)
     } else if let Some(clip) = &layer.video {
         let file = path_from(&ctx.base, clip);
-        let details = video::info(&file)?;
+        let details = clip_info(&file)?;
         let frame_width = (js_round(layer.width.unwrap_or(0.3) * w / 2.0) * 2.0).max(2.0);
         let frame_height = (js_round(frame_width * f64::from(details.height) / f64::from(details.width) / 2.0) * 2.0).max(2.0);
         let options = FrameOptions {
@@ -2008,6 +1907,11 @@ impl Drawer {
         canvas.translate((x as f32, y as f32));
         canvas.rotate(value_at(keys, "rotate", t, layer.rotate.unwrap_or(0.0)) as f32, None);
         let place = Rect::from_xywh((-width / 2.0) as f32, (-height / 2.0) as f32, width as f32, height as f32);
+        if let Some(c) = layer.crop {
+            let (w, h) = (place.width(), place.height());
+            let shown = Rect::new(place.left + w * c.left as f32, place.top + h * c.top as f32, place.right - w * c.right as f32, place.bottom - h * c.bottom as f32);
+            canvas.clip_rect(shown, None, true);
+        }
         let smooth = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
         match &self.content {
             Content::Picture(picture) | Content::Video { frame: Some(picture), .. } => {
@@ -2099,14 +2003,14 @@ fn scene_starts(movie: &Movie, lengths: &[f64]) -> Vec<f64> {
 
 // A GPU transition's overlap clip: the end of one scene blending into the start of the next, cached like scenes. Both scenes are read on threads of their own while the GPU blends.
 fn overlap_clip(n: usize, files: &[String], lengths: &[f64], cut: &Cut, ctx: &Ctx) -> Result<String> {
-    let duration = js_round(cut.duration * ctx.fps).max(1.0) / ctx.fps;
+    let duration = cut.duration; // whole frames (transitions_on_frames)
     let head = lengths[n - 1] - duration;
     let name = |file: &String| Path::new(file).file_name().map(path_string).unwrap_or_default();
     let recipe = json!({
         "from": name(&files[n - 1]), "to": name(&files[n]), "head": head, "duration": duration, "cut": cut,
         "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "draft": ctx.draft, "CACHE_VERSION": CACHE_VERSION,
     });
-    let output = ctx.cache_file(&format!("overlap-{}.mkv", fingerprint(&json_text(&recipe))));
+    let output = ctx.cache_file(&format!("overlap-{}.mkv", fingerprint(json_text(&recipe))));
     if Path::new(&output).exists() {
         return Ok(output);
     }
@@ -2119,13 +2023,13 @@ fn overlap_clip(n: usize, files: &[String], lengths: &[f64], cut: &Cut, ctx: &Ct
     let shader = fx::prepare_transition(&cut.kind, &fx::parse_set(cut.set.as_deref().unwrap_or(""))?)?;
     let partial = ctx.temp_file(&format!("overlap-{n}.mkv"));
     let writer = writer_args(&partial, ctx, None, duration, false);
-    let count = js_round(duration * ctx.fps).max(1.0) as usize;
+    let count = frame_count(duration, ctx.fps);
     let size = (ctx.width, ctx.height);
     // The second scene's frames come in on their own thread; the first scene's frames drive the pipe.
     let (later_in, later) = mpsc::sync_channel::<Result<Vec<u8>>>(3);
     let (_, spare) = mpsc::channel::<Vec<u8>>();
     std::thread::scope(|scope| {
-        let reader = scope.spawn(move || read_source(&second, size, count, &ctx.temp, later_in, spare));
+        let reader = scope.spawn(move || read_source(&second, size, count, later_in, spare));
         let mut held: (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
         let mut index = 0;
         let result = pipe_frames(&first, &writer, duration, ctx, |from, _| {
@@ -2152,14 +2056,13 @@ fn overlap_clip(n: usize, files: &[String], lengths: &[f64], cut: &Cut, ctx: &Ct
 // one scene blending into the start of the next), put between the trimmed scenes.
 fn join_graph(movie: &Movie, files: &[String], lengths: &[f64], ctx: &Ctx) -> Result<Joined> {
     let transitions: Vec<Option<Cut>> = movie.scenes.iter().map(transition_of).collect();
-    // The GPU overlap clips, added as extra inputs after the scenes. Their length is whole frames.
+    // The GPU overlap clips, added as extra inputs after the scenes.
     let mut inputs = files.to_vec();
     let mut overlaps: HashMap<usize, (usize, f64)> = HashMap::new(); // scene → (input, duration)
     for (n, transition) in transitions.iter().enumerate().skip(1) {
         let Some(t) = transition.as_ref().filter(|t| is_gpu_transition(&t.kind)) else { continue };
-        let duration = js_round(t.duration * ctx.fps).max(1.0) / ctx.fps;
         let clip = overlap_clip(n, files, lengths, t, ctx)?;
-        overlaps.insert(n, (inputs.len(), duration));
+        overlaps.insert(n, (inputs.len(), t.duration));
         inputs.push(clip);
     }
     // Give every clip the same time base and pixel shape, which xfade and concat need to work together. (In one
@@ -2193,7 +2096,6 @@ fn join_graph(movie: &Movie, files: &[String], lengths: &[f64], ctx: &Ctx) -> Re
     Ok(Joined { inputs, picture: vec![format!("{picture}{v}null[joined]")], sound: format!("{sound}{a}anull[sound]") })
 }
 
-// ffmpeg's arguments to open a list of files.
 fn input_args(files: &[String]) -> Vec<String> {
     files.iter().flat_map(|file| strings!["-i", file]).collect()
 }
@@ -2250,18 +2152,25 @@ fn picture_key(movie: &Movie, segments: &[String], lengths: &[f64], ctx: &Ctx) -
         "look": movie.look, "lookStrength": movie.look_strength, "effects": movie.effects, "fx": movie.fx, "fxFiles": fx_stamps,
         "layers": movie.layers, "layerFiles": layer_files,
         "captions": captions, "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "draft": ctx.draft, "brand": ctx.brand, "CACHE_VERSION": CACHE_VERSION,
+        "hevc": ctx.hevc, "quality": ctx.quality,
     });
-    Ok(fingerprint(&json_text(&recipe)))
+    Ok(fingerprint(json_text(&recipe)))
 }
 
-// A movie's sound track as a mixer clip. A track that starts before the film (negative `at`) starts that far into
-// its file instead.
+// When a track (played once) ends in the film.
+fn track_end(track: &Track, base: &str) -> Result<f64> {
+    let to = match track.to {
+        Some(to) => to,
+        None => clip_info(&path_from(base, &track.file))?.duration,
+    };
+    Ok(track.at.unwrap_or(0.0) + to - track.from.unwrap_or(0.0))
+}
+
 fn track_clip(track: &Track, file: String, role: &str) -> Clip {
-    let early = track.at.filter(|at| *at < 0.0).map_or(0.0, |at| -at);
     Clip {
         file,
-        at: track.at.map(|at| at.max(0.0)),
-        from: if early > 0.0 { Some(track.from.unwrap_or(0.0) + early) } else { track.from },
+        at: track.at,
+        from: track.from,
         to: track.to,
         volume: track.volume,
         fade_in: track.fade_in,
@@ -2271,11 +2180,6 @@ fn track_clip(track: &Track, file: String, role: &str) -> Clip {
         reverb: track.reverb.clone(),
         role: Some(role.into()),
     }
-}
-
-// The first 16 hex digits of a file's SHA-256 (what it holds, not its name or time).
-fn content_key(file: &str) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(fs::read(file)?))[..16].to_string())
 }
 
 // Caption words as they should be shown: in time order, inside the film, and none held on screen for more than
@@ -2308,8 +2212,8 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
     }
     let tracks = speech_tracks(movie);
     let stamps = tracks.iter().map(|t| Ok(json!({ "track": t, "file": file_stamp(&ctx.base, &t.file)? }))).collect::<Result<Vec<Value>>>()?;
-    let recipe = json!({ "sound": content_key(scene_sound)?, "tracks": stamps, "length": length, "model": options.model, "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
-    let transcript = ctx.cache_file(&format!("words-{}.json", fingerprint(&json_text(&recipe))));
+    let recipe = json!({ "sound": fingerprint(fs::read(scene_sound)?), "tracks": stamps, "length": length, "model": options.model, "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
+    let transcript = ctx.cache_file(&format!("words-{}.json", fingerprint(json_text(&recipe))));
     if !Path::new(&transcript).exists() {
         let speech = ctx.temp_file("speech.wav");
         let mut clips = vec![Clip { file: scene_sound.to_string(), role: Some("voice".into()), ..Clip::default() }];
@@ -2327,13 +2231,14 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
     words_of(&transcript)
 }
 
-// Keep the `keep` most recently used cache files whose names match `pattern` (with their companion files), delete
-// older ones: finished pictures and caption overlays are big.
-fn prune_cache(cache: &str, pattern: &str, keep: usize, companions: &[&str]) -> Result<()> {
-    let pattern = regex::Regex::new(pattern)?;
+// Keep the `keep` most recently used cache files named <prefix>-<key>.<extension> (with their companion files),
+// delete older ones: finished pictures and caption overlays are big.
+fn prune_cache(cache: &str, prefix: &str, extension: &str, keep: usize, companions: &[&str]) -> Result<()> {
+    let (start, end) = (format!("{prefix}-"), format!(".{extension}"));
+    let ours = |name: &str| name.starts_with(&start) && name.ends_with(&end);
     let mut found: Vec<(SystemTime, String)> = fs::read_dir(cache)?
         .flatten()
-        .filter(|entry| pattern.is_match(&entry.file_name().to_string_lossy()))
+        .filter(|entry| ours(&entry.file_name().to_string_lossy()))
         .map(|entry| (entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), path_string(entry.path())))
         .collect();
     found.sort_by_key(|file| std::cmp::Reverse(file.0));
@@ -2430,7 +2335,7 @@ fn caption_overlay(movie: &Movie, words: &[CaptionWord], position: &str, length:
         "words": words, "style": options.style, "position": options.position, "speakers": options.speakers, "layout": layout,
         "length": length, "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "brand": ctx.brand, "CACHE_VERSION": CACHE_VERSION,
     });
-    let file = ctx.cache_file(&format!("captions-{}.mov", fingerprint(&json_text(&recipe))));
+    let file = ctx.cache_file(&format!("captions-{}.mov", fingerprint(json_text(&recipe))));
     if Path::new(&file).exists() {
         touch(&file)?;
         return Ok(file);
@@ -2448,7 +2353,7 @@ fn caption_overlay(movie: &Movie, words: &[CaptionWord], position: &str, length:
     let partial = ctx.temp_file("captions.mov");
     graphics::captions_overlay_with(words, &partial, &overlay, &layout)?;
     move_file(&partial, &file)?;
-    prune_cache(&ctx.cache, r"^captions-\w+\.mov$", 4, &[])?;
+    prune_cache(&ctx.cache, "captions", "mov", 4, &[])?;
     Ok(file)
 }
 
@@ -2571,16 +2476,25 @@ fn scene_sound_clips(movie: &Movie, lengths: &[f64], scene_sound: &str, length: 
         .collect())
 }
 
-// Mix the scene sound with music, voice-over and sound effects (Web Audio), then make it -14 LUFS.
-// Music (duck: true) dips a moment before anyone speaks, in the scenes or the voice-over, and comes back after.
+// Mix the scene sound with music, voice-over and sound effects (Web Audio), then make it -14 LUFS (unless the
+// movie keeps its mix as given). Music (duck: true) dips a moment before anyone speaks, in the scenes or the
+// voice-over, and comes back after; with nothing to duck, the scenes' speech is not looked for.
 fn mix_sound(movie: &Movie, tracks: &[Track], lengths: &[f64], scene_sound: &str, length: f64, output: &str, ctx: &Ctx) -> Result<()> {
-    let mut clips = scene_sound_clips(movie, lengths, scene_sound, length)?;
+    let mut clips = if tracks.iter().any(|track| track.duck == Some(true)) {
+        scene_sound_clips(movie, lengths, scene_sound, length)?
+    } else {
+        vec![Clip { file: scene_sound.to_string(), ..Clip::default() }]
+    };
     for track in tracks {
         let role = if track.duck == Some(true) { "music" } else { "voice" };
         clips.push(track_clip(track, path_from(&ctx.base, &track.file), role));
     }
     for effect in movie.sfx.iter().flatten() {
         clips.push(Clip { file: sfx_file(effect, ctx)?, at: Some(effect.at.max(0.0)), volume: Some(effect.volume.unwrap_or(0.8)), role: Some("effect".into()), ..Clip::default() });
+    }
+    if ctx.as_given {
+        sound::mix_clips(&clips, output, &MixOptions { length: Some(length), duck: None })?;
+        return Ok(());
     }
     let raw = ctx.temp_file("mix.wav");
     sound::mix_clips(&clips, &raw, &MixOptions { length: Some(length), duck: None })?;
@@ -2601,15 +2515,31 @@ fn sfx_file(effect: &SfxSpec, ctx: &Ctx) -> Result<String> {
     Ok(file)
 }
 
-// Picture and sound together. The picture is copied as it is (no re-encoding); the sound is compressed once (AAC),
-// held under `ceiling` dB when given (a limiter at 4x the sample rate, so peaks between samples count too).
-fn mux(picture: &str, sound: &str, output: &str, length: f64, ceiling: Option<f64>) -> Result<()> {
-    let mut args = strings!["-i", picture, "-i", sound, "-map", "0:v", "-map", "1:a:0"];
+// The finished file: the picture copied as it is (no re-encoding) with the sound, compressed once (AAC; MP3 or
+// uncompressed in a sound-only .mp3 or .wav), held under `ceiling` dB when given (a limiter at 4x the sample rate,
+// so peaks between samples count too).
+fn mux(picture: Option<&str>, sound: &str, output: &str, length: f64, ceiling: Option<f64>, ctx: &Ctx) -> Result<()> {
+    let mut args = match picture {
+        Some(picture) => strings!["-i", picture, "-i", sound, "-map", "0:v", "-map", "1:a:0", "-c:v", "copy"],
+        None => strings!["-i", sound],
+    };
     if let Some(ceiling) = ceiling {
         let limit = 10f64.powf(ceiling / 20.0).clamp(0.0625, 1.0);
         args.extend(strings!["-af", format!("aresample=192000,alimiter=limit={}:attack=1:release=50:level=false,aresample=48000", round_to(limit, 4))]);
     }
-    args.extend(strings!["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-t", num(round_to(length, 3)), output]);
+    let bitrate = format!("{}k", num(ctx.kbps));
+    args.extend(match extension(output).as_str() {
+        "wav" => strings!["-c:a", "pcm_s16le"],
+        "mp3" => strings!["-c:a", "libmp3lame", "-b:a", bitrate],
+        _ => strings!["-c:a", "aac", "-b:a", bitrate],
+    });
+    if picture.is_some() && ctx.hevc && has_extension(output, &["mp4", "m4v", "mov"]) {
+        args.extend(strings!["-tag:v", "hvc1"]);
+    }
+    if has_extension(output, &["mp4", "m4v", "mov", "m4a"]) {
+        args.extend(strings!["-movflags", "+faststart"]);
+    }
+    args.extend(strings!["-t", num(round_to(length, 3)), output]);
     ffmpeg(&args)
 }
 
@@ -2626,8 +2556,7 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
     }
     if let Some(score_name) = &spec.score {
         let score_file = path_from(&ctx.base, score_name);
-        let key = hex::encode(Sha256::digest(fs::read(&score_file)?))[..16].to_string();
-        let file = ctx.cache_file(&format!("score-{key}.wav"));
+        let file = ctx.cache_file(&format!("score-{}.wav", fingerprint(fs::read(&score_file)?)));
         let score: music::Score = read_json_as(&score_file)?;
         let beat_count = if Path::new(&file).exists() {
             music::score_to_midi(&score, &music::MidiOptions::default())?.beats
@@ -2639,7 +2568,7 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
         return Ok(Backing { file, beats: Some(beats) });
     }
     let Some(song) = &spec.song else { bail!("music: give exactly one of \"score\", \"song\" or \"file\".") };
-    let file = ctx.cache_file(&format!("song-{}.wav", fingerprint(&json_text(song))));
+    let file = ctx.cache_file(&format!("song-{}.wav", fingerprint(json_text(song))));
     if !Path::new(&file).exists() {
         let options = music::SongOptions { lyrics: song.lyrics.clone(), duration: song.duration, seed: song.seed, bpm: song.bpm, ..Default::default() };
         music::song(&file, &song.prompt, &options)?;
@@ -2655,7 +2584,7 @@ struct Spoken {
 
 // Speak the voice-over (cached like scenes).
 fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
-    let key = fingerprint(&json_text(&json!({ "text": spec.text, "voice": spec.voice, "speed": spec.speed })));
+    let key = fingerprint(json_text(&json!({ "text": spec.text, "voice": spec.voice, "speed": spec.speed })));
     let file = ctx.cache_file(&format!("voice-{key}.wav"));
     let words_file = ctx.cache_file(&format!("voice-{key}.json"));
     if !Path::new(&file).exists() || !Path::new(&words_file).exists() {
@@ -2666,7 +2595,6 @@ fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
     Ok(Spoken { file, words: serde_json::from_value(words)? })
 }
 
-// A rendered scene: its file, and whether it came from the cache.
 type SceneResult = Result<(String, bool)>;
 
 // How many scenes render at the same time (each encode already uses several cores).
@@ -2728,16 +2656,32 @@ fn render_scenes(movie: &Movie, lengths: &[f64], ctx: &Ctx) -> Result<Vec<(Strin
         }
         Ok(())
     })?;
-    let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-    // The first error, if any scene failed.
-    if let Some(error) = results.iter().position(|r| matches!(r, Some(Err(_)))) {
-        return Err(results.into_iter().nth(error).flatten().and_then(Result::err).unwrap_or_else(|| anyhow!("A scene failed.")));
+    let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // The first error, if any scene failed (later scenes may not have been rendered).
+    if let Some(Some(Err(error))) = results.iter_mut().find(|r| matches!(r, Some(Err(_)))).map(Option::take) {
+        return Err(error);
     }
     results.into_iter().map(|r| r.unwrap_or_else(|| Err(anyhow!("A scene was not rendered.")))).collect()
 }
 
+/// How `render` writes the film (its flags). By default: the movie's own size and fps, H.264 at joEdit's final
+/// quality, AAC at 192 kbit/s.
+#[derive(Debug, Clone, Default)]
+pub struct RenderOptions {
+    pub draft: bool,                // a third of the size, fast and rough
+    pub sheet: Option<String>,      // a contact sheet of the result
+    pub codec: Option<String>,      // "h264" | "hevc"
+    pub size: Option<String>,       // "WxH" in the movie's shape: the film is laid out again at this size
+    pub fps: Option<f64>,           // instead of the movie's fps
+    pub quality: Option<f64>,       // the encoder's CRF: 0 (lossless) to 51, lower is sharper
+    pub audio_bitrate: Option<f64>, // kbit/s
+}
+
+// Sound-only outputs: the film's sound, no picture.
+const SOUND_ONLY: &[&str] = &["m4a", "wav", "mp3"];
+
 /// Render a movie file. Answers { duration, size, draft, scenes, rendered, cached, picture, seconds, check, warnings?, sheet? }.
-pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) -> Result<Answer> {
+pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
     let loaded = load_movie(file)?;
     let Validation { valid, errors } = validate(&loaded.movie, &loaded.base);
     if !valid {
@@ -2745,12 +2689,60 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
     }
     let base = loaded.base;
     let mut movie: Movie = serde_json::from_value(loaded.movie).map_err(|error| anyhow!("{file}: {error}"))?;
-    let fps = movie.fps.unwrap_or(30.0);
+    let sound_only = has_extension(output, SOUND_ONLY);
+    let hevc = match options.codec.as_deref() {
+        None | Some("h264") => false,
+        Some("hevc") => true,
+        Some(other) => bail!("--codec is h264 or hevc (not \"{other}\")."),
+    };
+    if options.quality.is_some_and(|q| !(0.0..=51.0).contains(&q)) {
+        bail!("--quality is the encoder's CRF, 0 (lossless) to 51 (lower is sharper; joEdit's default is {FINAL_CRF} for h264, 22 for hevc).");
+    }
+    if options.audio_bitrate.is_some_and(|k| !(32.0..=512.0).contains(&k)) {
+        bail!("--audio-bitrate is kbit/s, 32 to 512 (default 192).");
+    }
+    if options.fps.is_some_and(|fps| !(fps > 0.0 && fps <= 120.0)) {
+        bail!("--fps is a number like 24, 30 or 60.");
+    }
+    if sound_only && options.sheet.is_some() {
+        bail!("--sheet needs a picture: render to .mp4 or .mov for a contact sheet.");
+    }
+    let fps = options.fps.or(movie.fps).unwrap_or(30.0);
     transitions_on_frames(&mut movie, fps);
+    // Audio tracks: "duration" is where to stop in the file; a video without sound adds nothing.
+    let mut left_out = Vec::new();
+    for track in movie.audio.iter_mut().flatten() {
+        track.to = track.to.or(track.duration.map(|d| track.from.unwrap_or(0.0) + d));
+    }
+    if let Some(tracks) = &mut movie.audio {
+        tracks.retain(|track| {
+            let heard = clip_info(&path_from(&base, &track.file)).is_ok_and(|info| info.has_audio);
+            if !heard {
+                left_out.push(format!("{} has no sound, so it adds nothing to the mix.", track.file));
+            }
+            heard
+        });
+    }
 
     let started = Instant::now();
-    let (full_width, full_height) = size_of(&movie);
-    // Drafts are a third of the size (kept even, as video needs).
+    let (movie_width, movie_height) = size_of(&movie);
+    let (full_width, full_height) = match &options.size {
+        None => (movie_width, movie_height),
+        Some(size) => {
+            let sides: Vec<u32> = size.split('x').map(|side| side.parse().unwrap_or(0)).collect();
+            let [w, h] = sides[..] else { bail!("--size is like 1280x720.") };
+            if w % 2 != 0 || h % 2 != 0 || !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
+                bail!("--size: width and height must be even numbers from 16 to 8192, e.g. 1280x720.");
+            }
+            if (f64::from(w) / f64::from(h) / (f64::from(movie_width) / f64::from(movie_height)) - 1.0).abs() > 0.01 {
+                bail!("--size {size} is not the movie's shape ({movie_width}x{movie_height}). Change the movie's \"size\" for another shape.");
+            }
+            (w, h)
+        }
+    };
+    // Drafts are a third of the size (kept even, as video needs). A film that is only heard renders its scenes as
+    // drafts: only their sound is used.
+    let draft = options.draft || sound_only;
     let width = if draft { even(f64::from(full_width) / 3.0) } else { full_width };
     let height = if draft { even(f64::from(full_height) / 3.0) } else { full_height };
     let cache = path_string(Path::new(&base).join(".joedit-cache"));
@@ -2761,10 +2753,12 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
     }
     with_temp_dir(|temp| {
         let brand = load_brand(movie.brand.as_ref().map(|b| path_from(&base, b)).as_deref())?;
-        let unit = f64::from(width) / f64::from(full_width);
+        let unit = f64::from(width) / f64::from(movie_width);
         let look = movie.look.clone().map(|look| (look, movie.look_strength.unwrap_or(1.0)));
         let effects = split_effects(movie.effects.as_ref(), unit).0;
-        let mut ctx = Ctx { base: base.clone(), width, height, fps, draft, unit, brand, cache: cache.clone(), temp: path_string(temp), music: None, look, effects };
+        let (cache, temp) = (cache.clone(), path_string(temp));
+        let (quality, as_given, kbps) = (options.quality, movie.master.as_deref() == Some("none"), options.audio_bitrate.unwrap_or(192.0));
+        let mut ctx = Ctx { base: base.clone(), width, height, fps, draft, unit, brand, cache, temp, music: None, look, effects, hevc, quality, as_given, kbps };
         // Music first when beatSync cuts to its beats or a canvas scene reacts to it; else it is made (and the
         // voice-over spoken) on a helper thread while the scenes render.
         let listening = movie.scenes.iter().any(|scene| scene.canvas.as_ref().is_some_and(|script| listens(&path_from(&base, script))));
@@ -2803,11 +2797,12 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         // 2. The picture: the joined scenes with the film-wide look, effects, captions, GPU fx and layers.
         // It is cached on its own, with the scenes' joined sound next to it, so a change to only the music,
         // voice-over level or sound effects re-mixes the sound and keeps the picture.
+        // A film that is only heard has no picture to finish: its scenes' sound is joined for the mix alone.
         let length = film_length(&movie, &lengths);
         let picture_file = ctx.cache_file(&format!("picture-{}.mp4", picture_key(&movie, &segments, &lengths, &ctx)?));
-        let scene_sound = path_string(Path::new(&picture_file).with_extension("wav"));
+        let scene_sound = if sound_only { ctx.temp_file("scenes.wav") } else { path_string(Path::new(&picture_file).with_extension("wav")) };
         let moments_file = path_string(Path::new(&picture_file).with_extension("json"));
-        let picture_cached = Path::new(&picture_file).exists() && Path::new(&scene_sound).exists();
+        let picture_cached = !sound_only && Path::new(&picture_file).exists() && Path::new(&scene_sound).exists();
         let joined = if picture_cached {
             // Used now: kept by the clean-up below.
             touch(&picture_file)?;
@@ -2830,7 +2825,7 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             tracks.push(Track {
                 file: backing.file.clone(),
                 volume: Some(m.volume.unwrap_or(0.8)),
-                duck: Some(m.duck.unwrap_or(true)),
+                duck: Some(m.duck.unwrap_or(!ctx.as_given)),
                 repeat: m.repeat,
                 fade_in: m.fade_in,
                 fade_out: Some(m.fade_out.unwrap_or(2.0)),
@@ -2841,11 +2836,14 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             tracks.push(Track { file: spoken.file.clone(), at: Some(v.at.unwrap_or(0.0)), volume: Some(v.volume.unwrap_or(1.0)), reverb: v.reverb.clone(), ..Track::default() });
         }
         let mixed = ctx.temp_file("mix-final.wav");
-        let mut warnings = Vec::new();
-        let (mixing, moments) = std::thread::scope(|scope| -> Result<(Result<()>, Result<PictureMoments>)> {
+        let mut warnings = left_out;
+        let (mixing, moments) = std::thread::scope(|scope| -> Result<(Result<()>, Result<Option<PictureMoments>>)> {
             let mixer = std::thread::Builder::new().stack_size(16 << 20);
             let mixing = mixer.spawn_scoped(scope, || mix_sound(&movie, &tracks, &lengths, &scene_sound, length, &mixed, &ctx))?;
-            let moments = (|| -> Result<PictureMoments> {
+            let moments = (|| -> Result<Option<PictureMoments>> {
+                if sound_only {
+                    return Ok(None);
+                }
                 if let Some(joined) = &joined {
                     let words = if captions_on(&movie) { caption_words(&movie, &scene_sound, length, spoken.as_ref(), &ctx)? } else { Vec::new() };
                     let given = caption_settings(&movie).transcript.is_some();
@@ -2862,11 +2860,11 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
                 }
                 // The picture's part of the check (every frame read) is saved with the cached picture.
                 match read_json_as(&moments_file) {
-                    Ok(moments) => Ok(moments),
+                    Ok(moments) => Ok(Some(moments)),
                     Err(_) => {
                         let moments = picture_moments(&picture_file)?;
                         fs::write(&moments_file, json_text(&moments))?;
-                        Ok(moments)
+                        Ok(Some(moments))
                     }
                 }
             })();
@@ -2876,7 +2874,7 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         mixing?;
         let moments = moments?;
         // Finished pictures are big: keep the 3 used most recently (e.g. a draft and a final), delete older ones.
-        prune_cache(&cache, r"^picture-\w+\.mp4$", 3, &["json", "wav"])?;
+        prune_cache(&ctx.cache, "picture", "mp4", 3, &["json", "wav"])?;
 
         // Sound that would be cut off by the end of the film. Not for looped or faded-out tracks (music): those are
         // meant to be cut, and their fade-out happens at the end of the film.
@@ -2884,11 +2882,7 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             if track.repeat == Some(true) || track.fade_out.is_some_and(|f| f != 0.0) {
                 continue;
             }
-            let to = match track.to {
-                Some(to) => to,
-                None => sound::info(&path_from(&base, &track.file))?.duration,
-            };
-            let end = track.at.unwrap_or(0.0) + to - track.from.unwrap_or(0.0);
+            let end = track_end(track, &base)?;
             if end > length + 0.1 {
                 let voice = spoken.as_ref().is_some_and(|s| s.file == track.file);
                 let name = if voice { "the voice-over".to_string() } else { track.file.clone() };
@@ -2903,23 +2897,30 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         }
 
         // 4. Picture and sound together. The mix was limited with room for AAC; if the finished sound still peaks
-        // above -1.2 dB, it is limited lower and put in again (sound only, quick).
-        mux(&picture_file, &mixed, output, length, None)?;
-        let peak = listen::loudness(output)?.peak;
-        if peak > -1.2 {
-            mux(&picture_file, &mixed, output, length, Some(-2.0 - (peak + 1.5)))?;
+        // above -1.2 dB, it is limited lower and put in again (sound only, quick). A mix kept as given is left alone.
+        let picture = (!sound_only).then_some(picture_file.as_str());
+        mux(picture, &mixed, output, length, None, &ctx)?;
+        if !ctx.as_given {
+            let peak = listen::loudness(output)?.peak;
+            if peak > -1.2 {
+                mux(picture, &mixed, output, length, Some(-2.0 - (peak + 1.5)), &ctx)?;
+            }
         }
 
         // 5. Quality check. A picture that holds still inside a title, canvas, page, color or unmoving picture scene,
         // or is black inside a color scene, is how it was designed; so is silence where nothing was meant to sound.
-        let report = check(output, Some(moments))?;
+        let report = check(output, moments)?;
         let designed = designed_scenes(&movie, &lengths);
         let quiet = quiet_by_design(&movie, &lengths, &tracks, length, &ctx)?;
         // A film with nothing to hear (no video scenes, audio, sfx, music or voice-over) is silent on purpose.
         let silent_by_design = !movie.scenes.iter().any(|s| s.video.is_some()) && tracks.is_empty() && movie.sfx.as_ref().is_none_or(Vec::is_empty);
+        let as_given = |problem: &Problem| ctx.as_given && (problem.problem.starts_with("too quiet") || problem.problem.starts_with("too loud"));
         let is_expected = |problem: &Problem| -> bool {
             if problem.problem == "the sound is silent" {
                 return silent_by_design;
+            }
+            if as_given(problem) {
+                return true;
             }
             let Some((start, end)) = problem.at.as_deref().map(|at| {
                 let mut times = at.split('-').map(seconds_of);
@@ -2943,12 +2944,13 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
             .iter()
             .filter(|p| is_expected(p))
             .map(|p| match &p.at {
+                None if as_given(p) => format!("{} (\"master\": \"none\" keeps the mix as given)", p.problem),
                 Some(at) if p.problem.ends_with("s of silence") => format!("{} {at} (scenes with no sound of their own, and nothing added there)", p.problem),
                 Some(at) => format!("{} {at} (a scene designed to hold still)", p.problem),
                 None => format!("{} (nothing in the movie makes sound)", p.problem),
             })
             .collect();
-        if let Some(sheet) = sheet {
+        if let Some(sheet) = &options.sheet {
             sheet_of(output, sheet)?;
         }
         // Grain (and fine noise in general) is very costly to encode: say so when the file came out huge.
@@ -2967,18 +2969,21 @@ pub fn render_movie(file: &str, output: &str, draft: bool, sheet: Option<&str>) 
         let mut result = json!({
             "duration": round(length),
             "size": format!("{width}x{height}"),
-            "draft": draft,
+            "draft": options.draft,
             "scenes": movie.scenes.len(),
             "rendered": movie.scenes.len() - cached,
             "cached": cached,
-            "picture": if picture_cached { "cached (only the sound was mixed again)" } else { "rendered" },
+            "picture": if sound_only { "none (sound only)" } else if picture_cached { "cached (only the sound was mixed again)" } else { "rendered" },
             "seconds": round_to(started.elapsed().as_secs_f64(), 1),
             "check": quality,
         });
         if !warnings.is_empty() {
             result["warnings"] = json!(warnings);
         }
-        if let Some(sheet) = sheet {
+        if let Some(fields) = result.as_object_mut().filter(|_| sound_only) {
+            fields.shift_remove("size");
+        }
+        if let Some(sheet) = &options.sheet {
             result["sheet"] = json!(sheet);
         }
         answer(result)
@@ -3043,7 +3048,7 @@ fn quiet_by_design(movie: &Movie, lengths: &[f64], tracks: &[Track], length: f64
     let mut quiet: Vec<[f64; 2]> = Vec::new();
     for ((scene, start), scene_length) in movie.scenes.iter().zip(scene_starts(movie, lengths)).zip(lengths) {
         let sounds = match &scene.video {
-            Some(clip) => scene.volume != Some(0.0) && video::info(&path_from(base, clip))?.has_audio,
+            Some(clip) => scene.volume != Some(0.0) && clip_info(&path_from(base, clip))?.has_audio,
             None => false,
         };
         if sounds {
@@ -3058,19 +3063,10 @@ fn quiet_by_design(movie: &Movie, lengths: &[f64], tracks: &[Track], length: f64
     let mut playing: Vec<[f64; 2]> = Vec::new();
     for track in tracks {
         let at = track.at.unwrap_or(0.0);
-        let end = if track.repeat == Some(true) {
-            length
-        } else {
-            let to = match track.to {
-                Some(to) => to,
-                None => sound::info(&path_from(base, &track.file))?.duration,
-            };
-            at + to - track.from.unwrap_or(0.0)
-        };
-        playing.push([at, end]);
+        playing.push([at, if track.repeat == Some(true) { length } else { track_end(track, base)? }]);
     }
     for effect in movie.sfx.iter().flatten() {
-        playing.push([effect.at, effect.at + sound::info(&sfx_file(effect, ctx)?)?.duration]);
+        playing.push([effect.at, effect.at + clip_info(&sfx_file(effect, ctx)?)?.duration]);
     }
     // Take away the playing parts.
     for [from, to] in playing {
@@ -3088,16 +3084,9 @@ fn quiet_by_design(movie: &Movie, lengths: &[f64], tracks: &[Track], length: f64
     Ok(quiet)
 }
 
-/// A starting movie.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Template {
-    pub description: String,
-    pub movie: Movie,
-}
-
-// Starting points: (name, description, movie file). Each one renders after its placeholder files are replaced
-// (validate lists them). The movie is kept as JSON too, so `template` writes it with its keys in this order.
-fn template_list() -> [(&'static str, &'static str, Value); 6] {
+/// Starting points: (name, description, movie file). Each one renders after its placeholder files are replaced
+/// (validate lists them).
+pub fn templates() -> [(&'static str, &'static str, Value); 6] {
     [
         (
             "short",
@@ -3207,35 +3196,30 @@ fn template_list() -> [(&'static str, &'static str, Value); 6] {
     ]
 }
 
-/// The templates by name: short, ad, explainer, slideshow, lyric, podcast.
-pub fn templates() -> &'static IndexMap<&'static str, Template> {
-    static TEMPLATES: LazyLock<IndexMap<&'static str, Template>> = LazyLock::new(|| {
-        template_list()
-            .into_iter()
-            .map(|(name, description, movie)| {
-                let movie = serde_json::from_value(movie).unwrap_or_else(|error| panic!("template {name}: {error}"));
-                (name, Template { description: description.to_string(), movie })
-            })
-            .collect()
-    });
-    &TEMPLATES
-}
-
-/// The template names, in order (the usage line lists them).
-pub const TEMPLATE_NAMES: &[&str] = &["short", "ad", "explainer", "slideshow", "lyric", "podcast"];
-
 // ---------- Commands ----------
 
 pub fn commands() -> Commands {
     Commands::from([
         (
             "render",
-            Command::new("render <movie.json> <output.mp4> [--draft] [--sheet sheet.png]  (draft = a third of the size, fast, for checking; sheet = a contact sheet of the result)", |a| {
-                if a.positional.len() < 2 {
-                    bail!("Give the movie file and the output video.");
-                }
-                render_movie(a.arg(0), a.arg(1), a.is_true("draft"), a.flag("sheet"))
-            }),
+            Command::new(
+                "render <movie.json> <output.mp4> [--draft] [--sheet sheet.png] [--codec h264|hevc] [--size WxH] [--fps N] [--quality CRF] [--audio-bitrate kbps]  (draft = a third of the size, fast, for checking; sheet = a contact sheet of the result; an .m4a, .wav or .mp3 output is the sound alone)",
+                |a| {
+                    if a.positional.len() < 2 {
+                        bail!("Give the movie file and the output video.");
+                    }
+                    let options = RenderOptions {
+                        draft: a.is_true("draft"),
+                        sheet: a.flag_string("sheet"),
+                        codec: a.flag_string("codec"),
+                        size: a.flag_string("size"),
+                        fps: a.number("fps")?,
+                        quality: a.number("quality")?,
+                        audio_bitrate: a.number("audio-bitrate")?,
+                    };
+                    render_movie(a.arg(0), a.arg(1), &options)
+                },
+            ),
         ),
         (
             "validate",
@@ -3247,26 +3231,24 @@ pub fn commands() -> Commands {
         (
             "templates",
             Command::new("templates  → the starting points you can copy", |_| {
-                let list: Vec<Value> = templates().iter().map(|(name, t)| json!({ "name": name, "description": t.description })).collect();
+                let list: Vec<Value> = templates().iter().map(|(name, description, _)| json!({ "name": name, "description": description })).collect();
                 answer(json!({ "templates": list }))
             }),
         ),
         (
             "template",
-            Command::new(format!("template <{}> <movie.json>  (writes a starting movie file)", TEMPLATE_NAMES.join("|")), |a| {
+            Command::new(format!("template <{}> <movie.json>  (writes a starting movie file)", templates().map(|(name, _, _)| name).join("|")), |a| {
                 let (name, output) = (a.arg(0), a.arg(1));
-                let Some(template) = templates().get(name) else {
-                    bail!("Unknown template \"{name}\". Templates: {}", templates().keys().copied().collect::<Vec<_>>().join(", "));
+                let Some((_, _, movie)) = templates().into_iter().find(|(n, _, _)| *n == name) else {
+                    bail!("Unknown template \"{name}\". Templates: {}", templates().map(|(name, _, _)| name).join(", "));
                 };
                 if output.is_empty() {
                     bail!("Give the movie file to write, e.g. movie.json.");
                 }
-                // The template as written above (the same keys in the same order as the typed movie holds).
-                let file = template_list().into_iter().find(|(n, _, _)| *n == name).map_or_else(|| json!(template.movie), |(_, _, movie)| movie);
-                std::fs::write(output, json_pretty(&file) + "\n")?;
+                std::fs::write(output, json_pretty(&movie) + "\n")?;
                 let mut made = answer(json!({ "output": output }))?;
-                if let Some(notes) = &template.movie.notes {
-                    made.insert("notes".into(), json!(notes));
+                if let Some(notes) = movie.get("notes") {
+                    made.insert("notes".into(), notes.clone());
                 }
                 Ok(made)
             }),
