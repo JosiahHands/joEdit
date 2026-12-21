@@ -10,6 +10,7 @@
 
 use crate::areas::{listen, video};
 use crate::core::shared::*;
+use base64::prelude::{BASE64_STANDARD, Engine};
 use image::RgbaImage;
 use image::imageops::FilterType;
 use ort::session::{Session, SessionInputValue};
@@ -570,7 +571,7 @@ fn picture_vectors_or_failed(pictures: &[String], cache_file: Option<&str>) -> R
         && let Some(saved) = fs::read(cache).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) // a broken cache is made again
         && saved["names"] == json!(names)
         && let (Some(size), Some(text)) = (saved["size"].as_u64().filter(|s| *s > 0), saved["vectors"].as_str())
-        && let Some(bytes) = base64_decode(text)
+        && let Ok(bytes) = BASE64_STANDARD.decode(text)
     {
         let all: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         if all.len() == names.len() * size as usize {
@@ -612,7 +613,7 @@ fn picture_vectors_or_failed(pictures: &[String], cache_file: Option<&str>) -> R
         && let Some(first) = vectors.first()
     {
         let bytes: Vec<u8> = vectors.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-        fs::write(cache, json_text(&json!({ "names": names, "size": first.len(), "vectors": base64_encode(&bytes) })))?;
+        fs::write(cache, json_text(&json!({ "names": names, "size": first.len(), "vectors": BASE64_STANDARD.encode(&bytes) })))?;
     }
     Ok((vectors, failed))
 }
@@ -1954,43 +1955,6 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
     let sound = if details.has_audio { format!(" For its sound: {CLI} listen hear {}", json_text(&input)) } else { String::new() };
     out["next"] = json!(format!("Read the sheet and the strips.{sound}"));
     answer(out)
-}
-
-// ---------- Base64 (the find cache stores vectors as text) ----------
-
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = u32::from(chunk[0]) << 16 | u32::from(*chunk.get(1).unwrap_or(&0)) << 8 | u32::from(*chunk.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() { BASE64[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
-        }
-    }
-    out
-}
-
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let mut values = [255u8; 256];
-    for (n, c) in BASE64.iter().enumerate() {
-        values[*c as usize] = n as u8;
-    }
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let (mut n, mut bits) = (0u32, 0);
-    for c in text.bytes().take_while(|c| *c != b'=') {
-        let value = values[c as usize];
-        if value == 255 {
-            return None;
-        }
-        n = (n << 6 | u32::from(value)) & 0xFF_FFFF;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((n >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 // ---------- Commands ----------
