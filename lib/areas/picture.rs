@@ -1274,27 +1274,6 @@ pub fn cutout(input: &str, output: &str, mask: bool) -> Result<Answer> {
     answer(result)
 }
 
-// Grow or shrink a grid of numbers smoothly (bilinear, pixel centres lined up, like PyTorch's interpolate).
-fn bilinear(values: &[f32], width: u32, height: u32, new_width: u32, new_height: u32) -> Vec<f32> {
-    let sample = |n: u32, from: u32, to: u32| {
-        let at = ((n as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, (from - 1) as f32);
-        let low = at.floor() as usize;
-        (low, (low + 1).min(from as usize - 1), at - low as f32)
-    };
-    let mut out = Vec::with_capacity((new_width * new_height) as usize);
-    for y in 0..new_height {
-        let (y0, y1, fy) = sample(y, height, new_height);
-        for x in 0..new_width {
-            let (x0, x1, fx) = sample(x, width, new_width);
-            let at = |xx: usize, yy: usize| values[yy * width as usize + xx];
-            let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
-            let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
-            out.push(top * (1.0 - fy) + bottom * fy);
-        }
-    }
-    out
-}
-
 /// Depth map (Depth Anything V2): near = white, far = black. Useful for parallax, fog, focus effects and masks.
 /// Answers { width, height }.
 pub fn depth(input: &str, output: &str) -> Result<Answer> {
@@ -1320,16 +1299,24 @@ pub fn depth(input: &str, output: &str) -> Result<Answer> {
             pixels[c * plane + i] = (f32::from(pixel.0[c]) / 255.0 - MEAN[c]) / SPREAD[c];
         }
     }
-    let predicted = run_model("depth", pixels, model_w, model_h)?;
+    let mut predicted = run_model("depth", pixels, model_w, model_h)?;
     if predicted.len() < plane {
         bail!("The depth model gave a wrong-sized answer.");
     }
-    // Sized back to the picture, then stretched so the nearest point is white and the farthest black.
-    let map = bilinear(&predicted[..plane], model_w, model_h, width, height);
-    let low = map.iter().copied().fold(f32::INFINITY, f32::min);
-    let high = map.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    // Sized back to the picture (image's resize, bilinear), stretched so the nearest point is white and the
+    // farthest black. Stretched before too, as image's resize keeps float pictures within 0..1.
+    let stretch = |values: &mut [f32]| {
+        let low = values.iter().copied().fold(f32::INFINITY, f32::min);
+        let high = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        values.iter_mut().for_each(|v| *v = (*v - low) / (high - low).max(1e-6));
+    };
+    predicted.truncate(plane);
+    stretch(&mut predicted);
+    let map = image::ImageBuffer::<image::Luma<f32>, Vec<f32>>::from_raw(model_w, model_h, predicted).context("depth map size")?;
+    let mut map = imageops::resize(&map, width, height, FilterType::Triangle);
+    stretch(&mut map);
     let picture = RgbaImage::from_fn(width, height, |x, y| {
-        let v = ((map[(y * width + x) as usize] - low) / (high - low).max(1e-6) * 255.0).clamp(0.0, 255.0) as u8;
+        let v = (map.get_pixel(x, y).0[0] * 255.0) as u8;
         image::Rgba([v, v, v, 255])
     });
     save_picture(&picture, output, 0)?;
