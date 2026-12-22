@@ -5385,8 +5385,8 @@ fn master_mix(mix: &[Vec<f32>], output: &str, master: &Master, folder: &Path) ->
     eq(&mut glued, &[("lowshelf", 100.0, 0.7, master.low), ("highshelf", 8000.0, 0.7, master.high)]);
     master_compress(&mut glued, master.threshold, master.ratio);
     // What the limited sound must measure: the master's loudness, true peaks under -1 dB. An encode (.mp3, .m4a ...)
-    // changes both a little (an mp3 is about 0.4 LU quieter), so the encoded file is measured and the aim moves by what
-    // it missed.
+    // changes both a little (an mp3 is about 0.4 LU quieter), so the encoded file is measured; only a miss of 0.5 LU or
+    // a true peak over -1 dB is encoded again, since each encode takes seconds.
     let (mut aim, mut start) = ((master.lufs, -1.0), (master.lufs - lufs(&glued), -0.4));
     for _ in 0..3 {
         let (limited, gain, ceiling) = settle(&glued, aim, start)?;
@@ -5398,7 +5398,7 @@ fn master_mix(mix: &[Vec<f32>], output: &str, master: &Master, folder: &Path) ->
         ffmpeg(&strings!["-i", wav, output])?;
         let heard = meter(&sound::decode(output, 0.0, None)?, Mode::I | Mode::TRUE_PEAK)?;
         let (off, over) = (master.lufs - heard.loudness_global()?, true_peak(&heard)? + 1.0);
-        if off.abs() < 0.1 && over <= 0.0 {
+        if off.abs() < 0.5 && over <= 0.0 {
             break;
         }
         aim = (aim.0 + off, if over > 0.0 { aim.1 - over - 0.05 } else { aim.1 });

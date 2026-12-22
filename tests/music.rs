@@ -163,7 +163,8 @@ fn master_every_preset_lands_on_its_loudness_with_peaks_under_minus_1_db_a_riser
         ok(&["music", "compose", &file("master.json"), &file(out), "--stems", &file("master-stems")]);
         let level = ok_json(&["listen", "loudness", &file(out)]);
         let (measured, peak) = (level["lufs"].as_f64().unwrap(), level["peak"].as_f64().unwrap());
-        assert!((measured - lufs).abs() <= 0.2 && peak <= -1.0, "{master} {out}: {measured} LUFS, peak {peak}");
+        let within = if out.ends_with(".wav") { 0.2 } else { 0.5 }; // an encode is measured once and kept within 0.5 LU
+        assert!((measured - lufs).abs() <= within && peak <= -1.0, "{master} {out}: {measured} LUFS, peak {peak}");
     }
     let riser = sound::decode(&file("master-stems/riser.wav"), 0.0, None).unwrap().remove(0);
     let at = |s: f64| riser[(s * 48000.0).round() as usize..((s + 0.2) * 48000.0).round() as usize].iter().fold(0f32, |m, v| m.max(v.abs()));

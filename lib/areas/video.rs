@@ -373,7 +373,8 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
             }
             // Same sound format, and exactly as long as the clip's picture, so picture and sound stay together.
             parts.push(format!(
-                "[{source}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=end={},asetpts=PTS-STARTPTS[a{n}]",
+                "[{source}]aresample=48000,{},aformat=sample_fmts=fltp,apad,atrim=end={},asetpts=PTS-STARTPTS[a{n}]",
+                sound::STEREO,
                 clip.duration
             ));
             joined += &format!("[a{n}]");

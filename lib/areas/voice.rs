@@ -1146,7 +1146,7 @@ pub fn stems(input: &str, folder: &str, only: &str, model: &str) -> Result<Answe
     let started = std::time::Instant::now();
     onnx_model("stems", "htdemucs_fp16weights.onnx")?;
     let load_seconds = started.elapsed().as_secs_f64();
-    let bytes = run_bytes("ffmpeg", &strings!["-hide_banner", "-loglevel", "error", "-i", input, "-vn", "-ac", "2", "-ar", STEMS_RATE, "-f", "f32le", "-"])?;
+    let bytes = run_bytes("ffmpeg", &strings!["-hide_banner", "-loglevel", "error", "-i", input, "-vn", "-af", crate::areas::sound::STEREO, "-ar", STEMS_RATE, "-f", "f32le", "-"])?;
     let mut music = vec![Vec::new(), Vec::new()];
     for frame in bytes.chunks_exact(8) {
         music[0].push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
