@@ -1409,12 +1409,6 @@ fn movie_uses_gpu(movie: &Movie) -> bool {
         || movie.scenes.iter().any(|scene| scene.fx.is_some() || made_on_gpu(scene) || transition_of(scene).is_some_and(|t| is_gpu_transition(&t.kind)))
 }
 
-// Start the GPU on this thread before any text is drawn on it: on macOS, raylib's window cannot open on a thread
-// that has already loaded fonts (Skia's FontMgr); the program would abort.
-fn start_gpu() -> Result<()> {
-    fx::prepare_effects(&["invert".to_string()], &IndexMap::new(), None).map(|_| ())
-}
-
 // Work for the GPU thread, sent by the threads that render scenes.
 type GpuWork<'a> = Box<dyn FnOnce() + Send + 'a>;
 
@@ -1439,13 +1433,6 @@ struct SceneSource {
     source: Source,
     sound: String,
     made: Option<String>, // a working copy made by a generator (title, canvas, html, parallax)
-}
-
-// Read a picture's camera move (`picture animate`) as an input and a filter, to run inside the scene's own graph.
-fn animate_source(args: &[String]) -> Option<(String, String)> {
-    let input = args.get(args.iter().position(|a| a == "-i")? + 1)?.clone();
-    let filter = args.get(args.iter().position(|a| a == "-vf")? + 1)?.clone();
-    (args.iter().filter(|a| *a == "-i").count() == 1).then_some((input, filter))
 }
 
 // The scene's picture and sound, before text, look, layers and fx.
@@ -1511,16 +1498,8 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
             fps: Some(fps),
             amount: None,
         };
-        let args = picture::animate_args(&path_from(&ctx.base, image), &made, &options)?.args;
-        // The camera move runs inside the scene's own graph: no working copy to encode and read back.
-        if let Some((input, filter)) = animate_source(&args) {
-            return Ok(SceneSource {
-                source: Source { inputs: [strings!["-i", input], silence()].concat(), graphs: vec![format!("[0:v]{filter},{fit}[v]")], cwd: None },
-                sound: format!("[1:a]{AUDIO_FORMAT}[a]"),
-                made: None,
-            });
-        }
-        ffmpeg(&args)?;
+        // picture animate makes the camera move as the working copy (it is fast and final: a plain scene copies it).
+        picture::animate(&path_from(&ctx.base, image), &made, &options)?;
         return Ok(made_source(made));
     }
     if let Some(title) = &scene.title {
@@ -2907,8 +2886,10 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
     let cache = path_string(Path::new(&base).join(".joedit-cache"));
     fs::create_dir_all(&cache)?;
 
+    // Start the GPU on this thread before any text is drawn on it: on macOS, raylib's window cannot open on a thread
+    // that has already loaded fonts (Skia's FontMgr); the program would abort.
     if movie_uses_gpu(&movie) {
-        start_gpu()?;
+        fx::start_gpu()?;
     }
     with_temp_dir(|temp| {
         let brand = load_brand(movie.brand.as_ref().map(|b| path_from(&base, b)).as_deref())?;

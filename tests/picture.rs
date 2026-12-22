@@ -194,23 +194,32 @@ fn animate_turns_a_picture_into_a_video_with_a_camera_move() {
 }
 
 #[test]
-fn animate_args_merge_a_gif_palette_into_the_camera_filter() {
+fn animate_glides_from_edge_to_edge_and_makes_gifs() {
     setup();
-    let options = picture::AnimateOptions { duration: Some(1.0), fps: Some(10.0), width: Some(160.0), height: Some(90.0), ..Default::default() };
-    let gif = picture::animate_args(&file("in.png"), &file("kb.gif"), &options).unwrap();
-    assert_eq!(gif.frames, 10);
-    let filter = &gif.args[3];
-    assert!(filter.starts_with("scale=640:360:") && filter.contains("zoompan=z='1+0.15*(0.5-0.5*cos(PI*on/9))'") && filter.ends_with("paletteuse"), "{filter}");
-    assert_eq!(gif.args.iter().filter(|a| *a == "-vf").count(), 1);
-    // The same arguments the TypeScript animateArgs gave.
-    let pan = picture::AnimateOptions { motion: Some("pan-right".into()), amount: Some(0.5), width: Some(320.0), height: Some(180.0), duration: Some(2.0), ..Default::default() };
-    let input = file("in.png");
-    let expected = [
-        "-i", &input, "-vf",
-        "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1,zoompan=z='1.5':x='(iw-iw/zoom)*(0.5-0.5*cos(PI*on/59))':y='(ih-ih/zoom)/2':d=60:s=320x180:fps=30,format=yuv420p",
-        "-frames:v", "60", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "faster", "-crf", "17", "-movflags", "+faststart", "x.mp4",
-    ];
-    assert_eq!(picture::animate_args(&input, "x.mp4", &pan).unwrap().args, expected);
+    // A gray ramp, black on the left and white on the right: the gray of a pixel says where the view is.
+    let ramp = file("ramp.png");
+    paint(&ramp, 640, 360, |x, _| {
+        let v = (x * 255 / 639) as u8;
+        [v, v, v, 255]
+    });
+    let options = picture::AnimateOptions { motion: Some("pan-right".into()), amount: Some(0.5), width: Some(320.0), height: Some(180.0), duration: Some(1.0), fps: Some(10.0) };
+    assert_eq!(picture::animate(&ramp, &file("ramp.mp4"), &options).unwrap().frames, 10);
+    // Zoomed in 1.5x, the view is 2/3 of the picture: it starts at the left edge and ends at the right one, and the
+    // middle of the frame moves on every frame (sub-pixel steps: no frame stands still).
+    let gray = |n: u32, x: u32| {
+        let still = file(&format!("ramp-{n}.png"));
+        frame_at(&file("ramp.mp4"), f64::from(n) / 10.0, &still);
+        channels(&pixel(&still, x, 90))[0]
+    };
+    let middles: Vec<f64> = (0..10).map(|n| gray(n, 160)).collect();
+    near(middles[0], 85.0, 4.0);
+    near(middles[9], 170.0, 4.0);
+    assert!(middles.windows(2).all(|pair| pair[1] > pair[0]), "{middles:?}");
+    near(gray(0, 0), 0.0, 4.0);
+    near(gray(9, 319), 255.0, 4.0);
+    // A .gif gets its own palette.
+    assert_eq!(picture::animate(&ramp, &file("ramp.gif"), &options).unwrap().frames, 10);
+    assert_eq!(info(&file("ramp.gif")), picture_info(320, 180, "GIF"));
 }
 
 #[test]

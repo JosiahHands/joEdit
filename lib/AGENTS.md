@@ -119,6 +119,7 @@ parallax <in> <out.mp4> [--motion dolly|orbit|pan-left|pan-right|rise|fall] [--d
 - `upscale` (`install upscaler`) restores detail when enlarging: old photos, small web pictures, generated pictures before printing. `--style art` is tuned for drawings, anime and graphics.
 - `cutout` (`install cutout`) keeps hair and fine edges. Put the subject on a new background with `compose`, or use `--mask` to grade or blur only the subject or the background. The result has `coverage` (how much of the picture is subject, 0..1) and `subject` (false when the model found no clear subject, so little or nothing was kept). Parts already see-through stay see-through. The model needs about 9 GB of memory while it runs, for any picture size (its 1024x1024 input is fixed in the model); on a computer with less than 12 GB the result warns that it may be slow, so run one cutout at a time there.
 - `depth` (`install depth`) is the base for parallax, fake depth of field, fog, and near/far masks.
+- `animate` glides in steps smaller than a pixel (no jumps, however slow the move), in the picture's own colors (phone photos turned upright, Display P3 photos converted). 5 s at 1080p takes about a second.
 - `parallax` (`install depth`) brings a still to life far more than `animate`: a slow `dolly` push in, an `orbit` sway, or a sideways pan. `--amount` above 1 moves more but starts to stretch the edges of near objects; check a frame. `--depth` reuses a map you already made.
 
 **video** (FFmpeg)

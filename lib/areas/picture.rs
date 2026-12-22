@@ -9,6 +9,7 @@ use crate::areas::{fx, video};
 use crate::core::shared::*;
 use image::imageops::{self, FilterType};
 use image::RgbaImage;
+use rayon::prelude::*;
 use skia_safe::{BlendMode, Canvas, ClipOp, Color, Paint, Point, RRect, Rect, SamplingOptions, TileMode, color_filters, image_filters};
 use std::path::Path;
 
@@ -1043,7 +1044,7 @@ pub fn batch_names(files: &[String], format: Option<&str>) -> Vec<(String, Optio
 /// Camera moves over a still picture.
 pub const MOTIONS: &[&str] = &["zoom-in", "zoom-out", "pan-left", "pan-right", "pan-up", "pan-down", "none"];
 
-/// Options for `animate` and `animate_args`. Defaults: 5 s, zoom-in, 1920x1080, 30 fps, amount 0.15.
+/// Options for `animate`. Defaults: 5 s, zoom-in, 1920x1080, 30 fps, amount 0.15.
 #[derive(Debug, Clone, Default)]
 pub struct AnimateOptions {
     pub duration: Option<f64>,
@@ -1060,54 +1061,70 @@ pub struct Frames {
     pub frames: u32,
 }
 
-/// Turn a still picture into a video with a slow camera move (the "Ken Burns" effect).
-/// amount: how far it zooms or pans (0.15 = 15%). The picture is cropped to fill width x height.
+/// Turn a still picture into a video with a slow camera move (the "Ken Burns" effect); movie's picture scenes are
+/// made with it too. amount: how far it zooms or pans (0.15 = 15%). The picture is cropped to fill width x height.
+/// Every frame is cut from the picture at sub-pixel positions (so the slow move has no 1-pixel steps) and resized by
+/// fast_image_resize (SIMD), many frames at once on every core (rayon), while ffmpeg encodes the frames before them.
 pub fn animate(input: &str, output: &str, options: &AnimateOptions) -> Result<Frames> {
-    let AnimateArgs { args, frames } = animate_args(input, output, options)?;
-    ffmpeg(&args)?;
-    Ok(Frames { frames })
-}
-
-/// The ffmpeg arguments `animate` runs (movie runs them itself, in the background, several scenes at once).
-#[derive(Debug, Clone, PartialEq)]
-pub struct AnimateArgs {
-    pub args: Vec<String>,
-    pub frames: u32,
-}
-
-pub fn animate_args(input: &str, output: &str, options: &AnimateOptions) -> Result<AnimateArgs> {
     require_file(input)?;
     let duration = options.duration.unwrap_or(5.0);
     let motion = options.motion.as_deref().unwrap_or("zoom-in");
     let (width, height, _) = even_video_size(options.width.unwrap_or(1920.0), options.height.unwrap_or(1080.0))?;
     let (fps, amount) = (options.fps.unwrap_or(30.0), options.amount.unwrap_or(0.15));
     check_timing(fps, duration)?;
+    if !MOTIONS.contains(&motion) {
+        bail!("Unknown motion \"{motion}\". Motions: {}", MOTIONS.join(", "));
+    }
     let frames = js_round(duration * fps).max(1.0) as u32;
-    // p goes from 0 to 1, starting and ending gently (ease in and out).
-    let p = format!("(0.5-0.5*cos(PI*on/{}))", frames.saturating_sub(1).max(1));
-    let zoomed = format!("{}", 1.0 + amount);
-    let (centre_x, centre_y) = ("(iw-iw/zoom)/2".to_string(), "(ih-ih/zoom)/2".to_string());
-    let (z, x, y) = match motion {
-        "zoom-in" => (format!("1+{amount}*{p}"), centre_x, centre_y),
-        "zoom-out" => (format!("1+{amount}*(1-{p})"), centre_x, centre_y),
-        "pan-left" => (zoomed, format!("(iw-iw/zoom)*(1-{p})"), centre_y),
-        "pan-right" => (zoomed, format!("(iw-iw/zoom)*{p}"), centre_y),
-        "pan-up" => (zoomed, centre_x, format!("(ih-ih/zoom)*(1-{p})")),
-        "pan-down" => (zoomed, centre_x, format!("(ih-ih/zoom)*{p}")),
-        "none" => ("1".to_string(), "0".to_string(), "0".to_string()),
-        _ => bail!("Unknown motion \"{motion}\". Motions: {}", MOTIONS.join(", ")),
+    let (w, h) = (f64::from(width), f64::from(height));
+    let closest = (1.0 + amount).clamp(1.0, 10.0); // the most it zooms in
+    // A picture bigger than the closest view needs is made that size once, so each frame is a small resize.
+    let mut picture = open_picture(input)?;
+    let cover = (f64::from(picture.width()) / w).min(f64::from(picture.height()) / h); // picture pixels per frame pixel
+    if cover > closest {
+        let scale = closest / cover;
+        let mut smaller = RgbaImage::new(js_round(f64::from(picture.width()) * scale) as u32, js_round(f64::from(picture.height()) * scale) as u32);
+        fast_image_resize::Resizer::new().resize(&picture, &mut smaller, None)?;
+        picture = smaller;
+    }
+    // The part of the picture the frame shows at zoom 1: its middle, at the frame's shape.
+    let (pw, ph) = (f64::from(picture.width()), f64::from(picture.height()));
+    let cover = (pw / w).min(ph / h);
+    let (fw, fh) = ((w * cover).min(pw), (h * cover).min(ph));
+    // One frame: the view at frame n, resized to the frame's size.
+    let frame = |n: u32| -> Result<Vec<u8>> {
+        // p goes from 0 to 1, starting and ending gently (ease in and out).
+        let p = 0.5 - 0.5 * (std::f64::consts::PI * f64::from(n) / f64::from(frames.saturating_sub(1).max(1))).cos();
+        // How far it is zoomed in, and where the view is across and down the room it has (0 = left/top, 1 = right/bottom).
+        let (zoom, across, down) = match motion {
+            "zoom-in" => (1.0 + amount * p, 0.5, 0.5),
+            "zoom-out" => (1.0 + amount * (1.0 - p), 0.5, 0.5),
+            "pan-left" => (closest, 1.0 - p, 0.5),
+            "pan-right" => (closest, p, 0.5),
+            "pan-up" => (closest, 0.5, 1.0 - p),
+            "pan-down" => (closest, 0.5, p),
+            _ => (1.0, 0.5, 0.5), // none
+        };
+        let (cw, ch) = (fw / zoom.clamp(1.0, 10.0), fh / zoom.clamp(1.0, 10.0));
+        let (left, top) = ((pw - fw) / 2.0 + (fw - cw) * across, (ph - fh) / 2.0 + (fh - ch) * down);
+        // The video has no see-through parts, so colors are resized as they are (no work on alpha).
+        let view = fast_image_resize::ResizeOptions::new().crop(left, top, cw, ch).use_alpha(false);
+        let mut pixels = RgbaImage::new(width, height);
+        fast_image_resize::Resizer::new().resize(&picture, &mut pixels, &view)?;
+        Ok(pixels.into_raw())
     };
-    // Work at 4x size so the slow movement is smooth (no 1-pixel jumps).
-    let (big_w, big_h) = (width * 4, height * 4);
-    let big = format!("scale={big_w}:{big_h}:force_original_aspect_ratio=increase,crop={big_w}:{big_h},setsar=1");
-    let zoompan = format!("zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={width}x{height}:fps={fps}");
-    // A .gif's encoder brings its own filter (the palette): it joins the camera move's filter, as one -vf.
-    let mut encoder = video_encoder(output, false, false);
-    let own = if encoder.first().map(String::as_str) == Some("-vf") { encoder.drain(0..2).nth(1).unwrap_or_default() } else { "format=yuv420p".to_string() };
-    let mut args = strings!["-i", input, "-vf", format!("{big},{zoompan},{own}"), "-frames:v", frames];
-    args.extend(encoder);
-    args.push(output.to_string());
-    Ok(AnimateArgs { args, frames })
+    // A few frames at a time, each on its own processor core (rayon), while ffmpeg encodes the ones before. 8 at
+    // once make frames faster than ffmpeg encodes them, and keep the memory small (8 frames: 66 MB at 1080p).
+    let batch = rayon::current_num_threads().min(8) as u32;
+    let mut writer = write_video(output, &VideoOptions { width, height, fps, ..Default::default() })?.behind(2);
+    for first in (0..frames).step_by(batch as usize) {
+        let made: Vec<Result<Vec<u8>>> = (first..(first + batch).min(frames)).into_par_iter().map(frame).collect();
+        for pixels in made {
+            writer.write(pixels?)?;
+        }
+    }
+    writer.finish()?;
+    Ok(Frames { frames })
 }
 
 // ---------- AI: make, enlarge, cut out, measure depth ----------
