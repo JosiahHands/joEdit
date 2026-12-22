@@ -386,16 +386,9 @@ fn not_installed(program: &str, error: std::io::Error) -> Error {
     }
 }
 
-/// True if a program is in a folder on the PATH (and, on macOS and Linux, may be run).
+/// True if a program is in a folder on the PATH and may be run (on Windows also as .cmd, .bat ... from PATHEXT).
 pub fn has_program(program: &str) -> bool {
-    let runs = |meta: fs::Metadata| {
-        #[cfg(unix)]
-        let may_run = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
-        #[cfg(not(unix))]
-        let may_run = true;
-        meta.is_file() && may_run
-    };
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|folder| fs::metadata(folder.join(exe_name(program))).is_ok_and(runs))
+    which::which(program).is_ok()
 }
 
 /// Run ffmpeg quietly, always overwriting the output.
@@ -1035,6 +1028,10 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
         (None, Some(_)) => (js_round(f64::from(video.height) * f64::from(width) / f64::from(video.width) / 2.0) * 2.0) as u32,
         (None, None) => video.height,
     };
+    // A frame of 0 bytes would never use up ffmpeg's output: the reader would give empty frames forever.
+    if width == 0 || height == 0 {
+        bail!("Frames of {width}x{height} pixels from \"{input}\" hold no picture: ask for at least 2 pixels each way.");
+    }
     let fps = options.fps.unwrap_or_else(|| {
         let fps = video.fps();
         if fps > 0.0 { fps } else { 30.0 }
@@ -2049,8 +2046,30 @@ pub fn draw_text(canvas: &Canvas, text: &str, x: f64, y: f64, style: &TextStyle)
 /// "rgba(…)", "hsl(…)", "transparent" and the rest of CSS Color 4.
 pub fn color_rgba(text: &str) -> Result<[u8; 4]> {
     let text = text.trim().to_lowercase();
-    let color = csscolorparser::parse(&text).map_err(|_| anyhow!("Unknown color \"{text}\". Use a name (white), #RRGGBB, #RRGGBBAA or rgba(r, g, b, a)."))?;
+    let bad = || anyhow!("Unknown color \"{text}\". Use a name (white), #RRGGBB, #RRGGBBAA or rgba(r, g, b, a).");
+    // Hex needs its "#" (as in CSS): "bad", "cafe" and "123" are not colors.
+    if text.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let color = csscolorparser::parse(&hsl_fractions(&text).unwrap_or_else(|| text.clone())).map_err(|_| bad())?;
     Ok(color.to_rgba8())
+}
+
+// joEdit reads hsl()'s plain saturation and lightness from 0 to 1 ("hsl(0, 1, 0.5)" is red), as before 3.2; CSS
+// reads them from 0 to 100. So plain values from 0 to 1 become percents.
+fn hsl_fractions(text: &str) -> Option<String> {
+    let (name, inside) = text.split_once('(')?;
+    if !matches!(name.trim(), "hsl" | "hsla") {
+        return None;
+    }
+    let mut parts: Vec<String> = inside.trim_end_matches(')').split([',', ' ', '/']).filter(|p| !p.is_empty()).map(String::from).collect();
+    for part in parts.iter_mut().skip(1).take(2) {
+        if let Some(fraction) = part.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)) {
+            *part = format!("{}%", fraction * 100.0);
+        }
+    }
+    let alpha = parts.get(3).map(|a| format!(" / {a}")).unwrap_or_default();
+    Some(format!("hsl({}{alpha})", parts.get(..3)?.join(" ")))
 }
 
 /// A CSS color as a Skia color (see `color_rgba`).

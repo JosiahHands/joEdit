@@ -67,6 +67,8 @@ ureq = "3.5.2"
 web-audio-api = { version = "1.8.0", default-features = false }
 # .webp pictures: libwebp, built from source with its SIMD code (far faster than the bundled ffmpeg's).
 webp = { version = "0.3.1", default-features = false }
+# has_program: finds programs on the PATH like the shell does (Windows: PATHEXT, app aliases; Unix: may this user run it).
+which = "8.0.7"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]
