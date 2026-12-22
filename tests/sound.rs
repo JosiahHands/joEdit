@@ -227,6 +227,10 @@ fn a_mono_sound_decodes_and_joins_at_full_level_in_both_channels() {
     // concat joins it with a stereo sound at that level too.
     ok(&["sound", "concat", &file("mono.wav"), &file("mono-copy.wav"), &file("mono-joined.wav")]);
     near(level(&file("mono-joined.wav"), 0.2, 0.6, "anull"), level(&file("mono-joined.wav"), 1.2, 0.6, "anull"), 0.1);
+    // write_wav keeps one channel mono (hound marks it front left), so it stays at full level and AAC takes it.
+    sound::write_wav(&file("mono-written.wav"), &mono[..1], sound::RATE).unwrap();
+    assert_eq!(sound::decode(&file("mono-written.wav"), 0.0, None).unwrap(), mono);
+    ok(&["sound", "convert", &file("mono-written.wav"), &file("mono-written.m4a")]);
 }
 
 #[test]

@@ -1336,6 +1336,7 @@ dependencies = [
  "fancy-regex",
  "flate2",
  "hex",
+ "hound",
  "image",
  "indexmap",
  "libc",

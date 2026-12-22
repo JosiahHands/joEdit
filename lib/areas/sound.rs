@@ -92,38 +92,30 @@ pub fn write_wav_16(output: &str, channels: &[Vec<f32>], rate: u32) -> Result<()
     write_wav_slices(output, &refs, rate, true)
 }
 
-// write_wav for borrowed channels (a rendered Web Audio buffer). sixteen: 16-bit whole numbers, not 32-bit floats.
+// write_wav for borrowed channels (a rendered Web Audio buffer), with hound. sixteen: 16-bit whole numbers, not 32-bit floats.
 fn write_wav_slices(output: &str, channels: &[&[f32]], rate: u32, sixteen: bool) -> Result<()> {
-    use std::io::Write;
-    let frames = channels.first().map_or(0, |c| c.len());
-    let count = channels.len() as u32;
-    let bytes: u32 = if sixteen { 2 } else { 4 };
-    let size = frames as u32 * count * bytes;
-    let mut data = std::io::BufWriter::new(fs::File::create(output)?);
-    data.write_all(b"RIFF")?;
-    data.write_all(&(36 + size).to_le_bytes())?;
-    data.write_all(b"WAVEfmt ")?;
-    data.write_all(&16u32.to_le_bytes())?;
-    data.write_all(&(if sixteen { 1u16 } else { 3u16 }).to_le_bytes())?; // 1 = whole numbers, 3 = float numbers
-    data.write_all(&(count as u16).to_le_bytes())?;
-    data.write_all(&rate.to_le_bytes())?;
-    data.write_all(&(rate * count * bytes).to_le_bytes())?;
-    data.write_all(&((count * bytes) as u16).to_le_bytes())?;
-    data.write_all(&(bytes as u16 * 8).to_le_bytes())?;
-    data.write_all(b"data")?;
-    data.write_all(&size.to_le_bytes())?;
+    let (bits_per_sample, sample_format) = if sixteen { (16, hound::SampleFormat::Int) } else { (32, hound::SampleFormat::Float) };
+    let mut wav = hound::WavWriter::create(output, hound::WavSpec { channels: channels.len() as u16, sample_rate: rate, bits_per_sample, sample_format })?;
     // Channels interleaved: left, right, left, right ...
-    for i in 0..frames {
+    for i in 0..channels.first().map_or(0, |c| c.len()) {
         for channel in channels {
             let sample = channel.get(i).copied().unwrap_or(0.0);
             if sixteen {
-                data.write_all(&((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())?;
+                wav.write_sample((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)?;
             } else {
-                data.write_all(&sample.to_le_bytes())?;
+                wav.write_sample(sample)?;
             }
         }
     }
-    data.flush()?;
+    wav.finalize()?;
+    // hound marks one float channel "front left" (FFmpeg then mixes it 3 dB down and will not encode it as AAC):
+    // mark it mono (front centre) in the channel mask, bytes 40-43 of its header.
+    if channels.len() == 1 && !sixteen {
+        use std::io::{Seek, Write};
+        let mut file = fs::OpenOptions::new().write(true).open(output)?;
+        file.seek(std::io::SeekFrom::Start(40))?;
+        file.write_all(&4u32.to_le_bytes())?;
+    }
     Ok(())
 }
 
