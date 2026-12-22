@@ -189,6 +189,25 @@ fn an_unknown_master_is_explained() {
 }
 
 #[test]
+fn a_silent_or_very_short_score_is_mastered_without_a_crash() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
+    // Parts at volume 0 and notes that never sound: nothing to measure, so a silent file (the meter read -inf).
+    for (name, track) in [("muted", json!({ "instrument": "piano", "chords": "C G", "volume": 0 })), ("unplayed", json!({ "instrument": "piano", "notes": [[60, 0, 1, 0]] }))] {
+        write_json(&format!("{name}.json"), &json!({ "tempo": 120, "bars": 2, "tracks": [track] }));
+        ok(&["music", "compose", &file(&format!("{name}.json")), &file(&format!("{name}.wav"))]);
+        assert!(ok_json(&["listen", "loudness", &file(&format!("{name}.wav"))])["lufs"].as_f64().unwrap() <= -60.0, "{name} is silent");
+    }
+    // A one-beat sting at 180 BPM with no tail (0.33 s, under EBU R128's 0.4 s block) is still leveled and limited.
+    write_json("sting.json", &json!({ "tempo": 180, "beatsPerBar": 1, "tail": 0, "tracks": [{ "instrument": "piano", "notes": [[60, 0, 1, 110], [64, 0, 1, 110]] }] }));
+    ok(&["music", "compose", &file("sting.json"), &file("sting.wav")]);
+    let level = ok_json(&["listen", "loudness", &file("sting.wav")]);
+    let peak = level["peak"].as_f64().unwrap();
+    assert!(peak <= -1.0 && peak > -12.0, "{level}");
+}
+
+#[test]
 fn feel_swing_moves_the_off_beats_natural_playing_drifts_a_few_ms_the_same_seed_plays_the_same() {
     let groove = json!({ "tempo": 120, "bars": 2, "drums": { "style": "rock" }, "tracks": [{ "instrument": "piano", "chords": "C G", "rhythm": "pulse" }] });
     let exact = onsets(&midi_of(with(&groove, json!({ "feel": "exact" }))).midi, 0, None);

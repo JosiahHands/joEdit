@@ -4513,7 +4513,14 @@ fn eq(channels: &mut [Vec<f32>], chain: &[(&str, f64, f64, f64)]) {
 /// Loudness in LUFS (ITU-R BS.1770: K-weighted, 400 ms blocks, gated; the ebur128 crate), the way streaming services
 /// measure it. Silence is left out, so a part that plays only in the chorus is measured where it plays.
 fn lufs(channels: &[Vec<f32>]) -> f64 {
-    meter(channels, Mode::I).and_then(|m| Ok(m.loudness_global()?)).ok().filter(|l| l.is_finite()).unwrap_or(-120.0)
+    meter(channels, Mode::I).and_then(|m| loudness_of(&m, channels[0].len())).ok().filter(|l| l.is_finite()).unwrap_or(-120.0)
+}
+
+// The loudness a meter heard (LUFS, -inf for silence). EBU R128 measures 400 ms blocks, so a shorter sound (a sting)
+// gets the loudness of what is there: the momentary reading (400 ms, the rest silence) brought up to its own length.
+fn loudness_of(heard: &EbuR128, frames: usize) -> Result<f64> {
+    let block = 0.4 * f64::from(RATE);
+    Ok(if (frames as f64) < block { heard.loudness_momentary()? + 10.0 * (block / frames.max(1) as f64).log10() } else { heard.loudness_global()? })
 }
 
 // An EBU R128 meter that has heard the sound (its first two channels).
@@ -5393,17 +5400,30 @@ fn master_mix(mix: &[Vec<f32>], output: &str, master: &Master, folder: &Path) ->
     // What the limited sound must measure: the master's loudness, true peaks under -1 dB. An encode (.mp3, .m4a ...)
     // changes both a little (an mp3 is about 0.4 LU quieter), so the encoded file is measured; only a miss of 0.5 LU or
     // a true peak over -1 dB is encoded again, since each encode takes seconds.
-    let (mut aim, mut start) = ((master.lufs, -1.0), (master.lufs - lufs(&glued), -0.4));
-    for _ in 0..3 {
-        let (limited, gain, ceiling) = settle(&glued, aim, start)?;
+    let write = |sound: &[Vec<f32>]| -> Result<bool> {
         if has_extension(output, &["wav"]) {
-            return sound::write_wav_16(output, &limited, RATE);
+            sound::write_wav_16(output, sound, RATE)?;
+            return Ok(false);
         }
         let wav = file_in(folder, "mastered.wav");
-        sound::write_wav(&wav, &limited, RATE)?;
+        sound::write_wav(&wav, sound, RATE)?;
         ffmpeg(&strings!["-i", wav, output])?;
-        let heard = meter(&sound::decode(output, 0.0, None)?, Mode::I | Mode::TRUE_PEAK)?;
-        let (off, over) = (master.lufs - heard.loudness_global()?, true_peak(&heard)? + 1.0);
+        Ok(true)
+    };
+    // Silence (parts at volume 0, notes that never sound) has no loudness to aim at: it is written as it is.
+    let level = lufs(&glued);
+    if level <= -90.0 {
+        return write(&glued).map(|_| ());
+    }
+    let (mut aim, mut start) = ((master.lufs, -1.0), (master.lufs - level, -0.4));
+    for _ in 0..3 {
+        let (limited, gain, ceiling) = settle(&glued, aim, start)?;
+        if !write(&limited)? {
+            return Ok(());
+        }
+        let decoded = sound::decode(output, 0.0, None)?;
+        let heard = meter(&decoded, Mode::I | Mode::TRUE_PEAK)?;
+        let (off, over) = (master.lufs - loudness_of(&heard, decoded[0].len())?, true_peak(&heard)? + 1.0);
         if off.abs() < 0.5 && over <= 0.0 {
             break;
         }
@@ -5423,7 +5443,10 @@ fn settle(glued: &[Vec<f32>], (lufs, peak): (f64, f64), start: (f64, f64)) -> Re
         tries += 1;
         let limited = limit(glued, gain, ceiling)?;
         let heard = meter(&limited, Mode::I | Mode::TRUE_PEAK)?;
-        let (off, over) = (lufs - heard.loudness_global()?, true_peak(&heard)? - peak);
+        let (off, over) = (lufs - loudness_of(&heard, limited[0].len())?, true_peak(&heard)? - peak);
+        if !off.is_finite() || !over.is_finite() {
+            bail!("The master could not measure the mix (loudness off by {off} LU, true peak {over} dB over).");
+        }
         if (off.abs() < 0.1 && over <= 0.0) || tries == 5 {
             return Ok((limited, gain, ceiling));
         }
