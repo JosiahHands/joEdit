@@ -599,9 +599,9 @@ fn a_cancelled_stem_separation_stops_and_writes_nothing() {
     let folder = file("stems-cancelled");
     let _ = fs::remove_dir_all(&folder);
     let id = ok_json(&["voice", "stems", &file("stems-in.wav"), &folder, "--background"])["job"].as_str().unwrap().to_string();
-    let record = jobs_folder().join(format!("{id}.json"));
-    let separating = wait_until(120.0, || fs::read_to_string(&record).unwrap_or_default().contains("separating piece"));
-    assert!(separating, "{}", fs::read_to_string(&record).unwrap_or_default());
+    // Progress is read from the job's log and shown by `jobs list`.
+    let separating = wait_until(120.0, || ok_json(&["jobs", "list"]).to_string().contains("separating piece"));
+    assert!(separating, "{}", ok_json(&["jobs", "list"]));
     let cancelled = ok_json(&["jobs", "cancel", &id])["job"].clone();
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
     let written: Vec<String> = fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
