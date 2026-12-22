@@ -5108,6 +5108,10 @@ fn duck_under(music: &mut [Vec<f32>], kicks: &[f64], db: f64, tempo: f64) {
     }
 }
 
+/// Changes whenever compose makes a different sound from the same score, so movies do not reuse music they cached
+/// before (2: the master in memory instead of FFmpeg's).
+pub const COMPOSE_VERSION: u32 = 2;
+
 /// Play a score.json into a sound (.wav/.mp3) or write its .mid. stems: also save each part in this folder.
 /// Answers what was made: `beats`, `seconds` (the music) and `duration` (with the tail), each stem's measured
 /// `balance` (its loudness in the mix against the drums, over the song and per section), how wet the `space` sits,

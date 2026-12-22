@@ -301,6 +301,10 @@ fn a_movie_can_use_composed_music_and_cut_on_its_beat() {
         return skip("instruments asset missing");
     }
     write_json("score.json", &score());
+    // A silent file where an older joEdit cached this score's music (its key was the score alone): it is not reused.
+    let old_key = &joedit::core::shared::sha256_of(std::path::Path::new(&file("score.json"))).unwrap()[..16];
+    fs::create_dir_all(file(".joedit-cache")).unwrap();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "10", &file(&format!(".joedit-cache/score-{old_key}.wav"))]);
     write_json(
         "music-movie.json",
         &json!({
@@ -312,6 +316,7 @@ fn a_movie_can_use_composed_music_and_cut_on_its_beat() {
     );
     ok(&["movie", "render", &file("music-movie.json"), &file("music-movie.mp4")]);
     assert!(joedit::areas::video::info(&file("music-movie.mp4")).unwrap().has_audio);
+    assert!(loudness(&file("music-movie.mp4"), 0.0) > -40.0, "the music is heard, not the old cached file");
     let cuts = ok_json(&["look", "scenes", &file("music-movie.mp4")])["cuts"].as_array().unwrap().clone();
     assert_eq!(cuts.len(), 2);
     for cut in cuts {
