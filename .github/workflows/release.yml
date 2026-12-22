@@ -4,6 +4,7 @@
 # program, AGENTS.md, LICENSE, packs/joedit_pack.py and an empty libs/. Add-ons are separate files of the same
 # release that `joedit install <name>` downloads: raylib-<system>.zip and three.zip (made from lib/libs, checked file
 # by file against the SHA-256 built into the program). FFmpeg comes from jellyfin-ffmpeg (`joedit setup`).
+# SHA256SUMS lists the SHA-256 of every zip, so a program that installs one exact joEdit can check its download.
 name: Release
 
 on:
@@ -53,7 +54,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.97.1 # the same as rust-toolchain.toml
-          components: clippy
       - name: Build
         # The dist profile (lib/Cargo.toml): link-time optimized and stripped, for a smaller program.
         run: cargo build --profile dist --manifest-path lib/Cargo.toml
@@ -102,4 +102,5 @@ jobs:
           tag=${{ needs.version.outputs.tag }}
           # The commit message body, without the co-author line, becomes the release notes.
           git log -1 --format=%b | grep -v '^Co-Authored-By:' > notes.md
-          gh release create "$tag" dist/*.zip --target "$GITHUB_SHA" --title "joEdit ${tag#v}" --notes-file notes.md --latest
+          (cd dist && sha256sum *.zip > SHA256SUMS)
+          gh release create "$tag" dist/*.zip dist/SHA256SUMS --target "$GITHUB_SHA" --title "joEdit ${tag#v}" --notes-file notes.md --latest

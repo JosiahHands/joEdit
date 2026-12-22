@@ -5,7 +5,7 @@
 //! CLI:     joedit video <command> <input> <output> [--flags]
 //! Library: joedit::areas::video::trim(...)
 
-use crate::areas::{graphics, listen, look};
+use crate::areas::{graphics, listen, look, sound};
 use crate::core::shared::*;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -373,7 +373,8 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
             }
             // Same sound format, and exactly as long as the clip's picture, so picture and sound stay together.
             parts.push(format!(
-                "[{source}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=end={},asetpts=PTS-STARTPTS[a{n}]",
+                "[{source}]aresample=48000,{},aformat=sample_fmts=fltp,apad,atrim=end={},asetpts=PTS-STARTPTS[a{n}]",
+                sound::STEREO,
                 clip.duration
             ));
             joined += &format!("[a{n}]");
@@ -683,20 +684,21 @@ fn apply_graph(input: &str, output: &str, graph: &str) -> Result<()> {
     ffmpeg(&args)
 }
 
-/// The filter graph for a color grade, from label `from` to label `to` (used by grade and by movie).
-pub fn grade_graph(look_name: &str, strength: f64, from: &str, to: &str) -> Result<String> {
+/// The filter graph for a color grade, from label `from` to label `to` (used by grade and by movie). `tag` ends
+/// the graph's inner labels, so several graphs can share one ffmpeg run ("" when there is only one).
+pub fn grade_graph(look_name: &str, strength: f64, from: &str, to: &str, tag: &str) -> Result<String> {
     let Some(filter) = look(look_name) else { bail!("Unknown look \"{look_name}\". Looks: {}", look_names().join(", ")) };
     let amount = strength.clamp(0.0, 1.0);
     Ok(if amount >= 1.0 {
         format!("[{from}]{filter}[{to}]")
     } else {
-        format!("[{from}]format=gbrp,split[ga][gb];[gb]{filter},format=gbrp[gg];[ga][gg]blend=all_mode=normal:all_opacity={amount}[{to}]")
+        format!("[{from}]format=gbrp,split[ga{tag}][gb{tag}];[gb{tag}]{filter},format=gbrp[gg{tag}];[ga{tag}][gg{tag}]blend=all_mode=normal:all_opacity={amount}[{to}]")
     })
 }
 
 /// Apply a color grade. strength 0..1 mixes it with the original.
 pub fn grade(input: &str, output: &str, look_name: &str, strength: f64) -> Result<()> {
-    apply_graph(input, output, &grade_graph(look_name, strength, "src", "done")?)
+    apply_graph(input, output, &grade_graph(look_name, strength, "src", "done", "")?)
 }
 
 /// Film effects; each is only applied if given.
@@ -716,21 +718,22 @@ pub struct Effects {
     pub sharpen: Option<f64>, // 0..1
 }
 
-/// The filter graph for film effects, from label `from` to label `to` (used by effects and by movie).
-pub fn effects_graph(chosen: &Effects, from: &str, to: &str) -> Result<String> {
+/// The filter graph for film effects, from label `from` to label `to` (used by effects and by movie). `tag` ends
+/// the graph's inner labels, as in grade_graph.
+pub fn effects_graph(chosen: &Effects, from: &str, to: &str, tag: &str) -> Result<String> {
     let given = |value: Option<f64>| value.filter(|v| *v != 0.0 && !v.is_nan());
     let mut steps: Vec<String> = Vec::new();
     let mut label = from.to_string();
     let mut n = 0;
-    // Each step reads the last label and writes e0, e1, ...
+    // Each step reads the last label and writes e0, e1, ... (then the tag)
     let mut add = |filter: String| {
-        steps.push(format!("[{label}]{filter}[e{n}]"));
-        label = format!("e{n}");
+        steps.push(format!("[{label}]{filter}[e{n}{tag}]"));
+        label = format!("e{n}{tag}");
         n += 1;
     };
     if let Some(glow) = given(chosen.glow) {
         // The glow is always the first step (e0).
-        add(format!("format=gbrp,split[ga0][gb0];[gb0]gblur=sigma=18[gc0];[ga0][gc0]blend=all_mode=screen:all_opacity={glow}"));
+        add(format!("format=gbrp,split[ga0{tag}][gb0{tag}];[gb0{tag}]gblur=sigma=18[gc0{tag}];[ga0{tag}][gc0{tag}]blend=all_mode=screen:all_opacity={glow}"));
     }
     if let Some(chromatic) = given(chosen.chromatic) {
         let px = js_round(chromatic);
@@ -758,7 +761,7 @@ pub fn effects_graph(chosen: &Effects, from: &str, to: &str) -> Result<String> {
 
 /// Add film effects. Each effect is only applied if given.
 pub fn effects(input: &str, output: &str, chosen: &Effects) -> Result<()> {
-    apply_graph(input, output, &effects_graph(chosen, "src", "done")?)
+    apply_graph(input, output, &effects_graph(chosen, "src", "done", "")?)
 }
 
 // ---------- Captions ----------
@@ -870,11 +873,7 @@ fn transcript_words(input: &str, folder: &Path, transcript: Option<&str>, model:
         }
     };
     let json = read_json(&transcript)?;
-    let words = match json.get("words") {
-        None | Some(Value::Null) => vec![],
-        Some(words) => serde_json::from_value(words.clone()).map_err(|error| anyhow!("{transcript}: {error}"))?,
-    };
-    Ok(Heard { words, duration: json.get("duration").and_then(Value::as_f64), language: json.get("language").and_then(Value::as_str).map(String::from) })
+    Ok(Heard { words: listen::transcript_words(&json, &transcript)?, duration: json.get("duration").and_then(Value::as_f64), language: json.get("language").and_then(Value::as_str).map(String::from) })
 }
 
 /// The words of a transcript moved to where they are after a cut that kept only `ranges` (seconds of the original,
@@ -999,9 +998,9 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
             // The sound as raw numbers, cut in Rust (reading and writing a little at a time, so memory stays small).
             let channels = probe(input)?.audio().and_then(|a| a.channels).unwrap_or(2).clamp(1, 8);
             let (raw, cut) = (file_in(folder, "sound.f32"), file_in(folder, "cut.f32"));
-            ffmpeg(&strings!["-i", input, "-map", "0:a:0", "-vn", "-ac", channels, "-ar", SOUND_RATE, "-f", "f32le", raw])?;
+            ffmpeg(&strings!["-i", input, "-map", "0:a:0", "-vn", "-ac", channels, "-ar", sound::RATE, "-f", "f32le", raw])?;
             cut_sound(&raw, &cut, channels as usize, &ranges, source.duration)?;
-            args.extend(strings!["-f", "f32le", "-ar", SOUND_RATE, "-ac", channels, "-i", cut]);
+            args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", channels, "-i", cut]);
         }
         if has_picture {
             // A steady frame rate first (phone footage changes it), then every frame whose time is inside a range.
@@ -1025,9 +1024,6 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
     Ok((probe(output)?.duration(), ranges))
 }
 
-// Sounds are cut at this rate.
-const SOUND_RATE: u32 = 48000;
-
 // Edit ranges inside 0..duration, moved to the frame grid (step = one frame, 0 = no picture), joined where they touch.
 fn snap_ranges(keep: &[[f64; 2]], duration: f64, step: f64) -> Vec<[f64; 2]> {
     let snap = |t: f64| {
@@ -1048,7 +1044,7 @@ fn snap_ranges(keep: &[[f64; 2]], duration: f64, step: f64) -> Vec<[f64; 2]> {
     ranges
 }
 
-// Copy the [start, end] ranges of a raw f32 sound (SOUND_RATE, `channels` interleaved) into `cut`, one after
+// Copy the [start, end] ranges of a raw f32 sound (sound::RATE, `channels` interleaved) into `cut`, one after
 // another, with a 5 ms fade out and in at every cut (not at the very start or end of the sound).
 fn cut_sound(raw: &str, cut: &str, channels: usize, ranges: &[[f64; 2]], duration: f64) -> Result<()> {
     use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -1056,8 +1052,8 @@ fn cut_sound(raw: &str, cut: &str, channels: usize, ranges: &[[f64; 2]], duratio
     let total = (fs::metadata(raw)?.len() as usize / frame) as i64;
     let mut reader = BufReader::new(fs::File::open(raw)?);
     let mut writer = BufWriter::new(fs::File::create(cut)?);
-    let fade = (f64::from(SOUND_RATE) * 0.005) as i64;
-    let at = |t: f64| (t * f64::from(SOUND_RATE)).round() as i64;
+    let fade = (f64::from(sound::RATE) * 0.005) as i64;
+    let at = |t: f64| (t * f64::from(sound::RATE)).round() as i64;
     const BLOCK: i64 = 4096; // sound frames read at a time
     let mut buffer = vec![0u8; BLOCK as usize * frame];
     for [a, b] in ranges {
@@ -1869,8 +1865,8 @@ fn run_with_progress(program: &str, args: &[String], folder: &Path, total: usize
                 let made = fs::read_dir(folder).map(|d| d.count()).unwrap_or(0).min(total);
                 let left = if made > 0 { format!(", about {} s left", js_round(started.elapsed().as_secs_f64() * (total - made) as f64 / made as f64)) } else { String::new() };
                 let text = format!("{what}: {made} of {total} frames{left}");
-                eprintln!("{text}");
-                job_progress(&text);
+                // In a background job job_progress writes the line (once); otherwise it goes to stderr here.
+                if std::env::var_os("JOEDIT_JOB").is_some() { job_progress(&text) } else { eprintln!("{text}") }
             }
         });
         let result = run(program, args);

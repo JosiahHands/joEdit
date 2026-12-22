@@ -7,6 +7,7 @@ use common::*;
 use joedit::core::shared::{json, probe};
 use regex::Regex;
 use std::fs;
+use std::path::Path;
 
 #[test]
 fn subtitles_turns_a_transcript_into_srt_and_vtt_files() {
@@ -391,4 +392,92 @@ fn loudness_of_short_sounds_bands_of_silence_and_energy_of_long_sounds() {
     // 5 minutes at the default 0.1 s would be 3000 numbers per list: at most 1200.
     let energy = ok_json(&["listen", "energy", &file("long-quiet.wav")]);
     assert!(energy["full"].as_array().unwrap().len() <= 1200 && energy["note"].is_string(), "{}", energy["every"]);
+}
+
+#[test]
+fn hear_describes_a_sound_stretch_by_stretch() {
+    setup();
+    let folder = file("heard");
+    let result = ok_json(&["listen", "hear", &file("gap.wav"), "--output", &folder]);
+    assert!(Path::new(result["wave"].as_str().unwrap()).exists());
+    assert_eq!(result["silences"][0]["start"], 2);
+    assert!(result["loudness"]["lufs"].as_f64().unwrap() < 0.0, "{result}");
+    assert!(result["beats"].is_object(), "{result}");
+    // 2 s of tone, the silence, then tone again: the silence is its own stretch, between two that sound.
+    let stretches = result["sounds"].as_array().unwrap();
+    assert_eq!(stretches.len(), 3, "{result}");
+    assert_eq!((&stretches[1]["start"], &stretches[1]["end"], &stretches[1]["kind"]), (&serde_json::json!(2), &serde_json::json!(4), &serde_json::json!("silence")), "{result}");
+    assert_ne!(stretches[0]["kind"], "silence");
+    near(result["shares"]["silence"].as_f64().unwrap(), 0.29, 0.01);
+    if !has_model("sounds") {
+        assert_eq!(stretches[0]["kind"], "sound");
+        assert!(result["notUsed"].as_str().unwrap().contains("sounds"), "{result}");
+    }
+    // A video's sound too; a picture has none.
+    let video = ok_json(&["listen", "hear", &file("in.mp4"), "--output", &file("heard-video"), "--window", "1"]);
+    assert_eq!(video["every"], 1);
+    let picture = cli(&["listen", "hear", &file("in.png")]);
+    assert_eq!(picture.code, 1);
+    assert!(picture.stderr.contains("look watch"), "{}", picture.stderr);
+}
+
+#[test]
+fn hear_writes_down_the_speech_and_names_it() {
+    if !has_whisper() || !has_model("sounds") || !cfg!(target_os = "macos") {
+        return skip("whisper or sounds model not installed (or not macOS)");
+    }
+    let speech = spoken("hear-talk", 1);
+    let result = ok_json(&["listen", "hear", &speech, "--output", &file("heard-talk")]);
+    assert_eq!(result["sounds"][0]["kind"], "speech", "{result}");
+    assert!(result["shares"]["speech"].as_f64().unwrap() > 0.5, "{result}");
+    let transcript = &result["transcript"];
+    assert_eq!(transcript["language"], "en", "{result}");
+    assert!(transcript["segments"][0]["text"].as_str().unwrap().to_lowercase().contains("welcome"), "{result}");
+    assert!(Path::new(transcript["file"].as_str().unwrap()).exists());
+}
+
+#[test]
+fn hear_covers_short_sounds_sound_that_ends_early_and_refuses_tiny_windows() {
+    setup();
+    // A file ffprobe cannot read says so; it is not "no sound".
+    fs::write(file("broken.wav"), "not a sound").unwrap();
+    let broken = cli(&["listen", "hear", &file("broken.wav")]);
+    assert_eq!(broken.code, 1);
+    assert!(!broken.stderr.contains("has no sound") && broken.stderr.contains("Cannot read"), "{}", broken.stderr);
+    for window in ["0", "0.1"] {
+        let run = cli(&["listen", "hear", &file("gap.wav"), "--window", window]);
+        assert_eq!(run.code, 1);
+        assert!(run.stderr.contains("--window"), "{}", run.stderr);
+    }
+    // 30 ms of sound is one stretch.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.03", &file("hear-blip.wav")]);
+    let blip = ok_json(&["listen", "hear", &file("hear-blip.wav"), "--output", &file("heard-blip")]);
+    assert_eq!(blip["sounds"].as_array().unwrap().len(), 1, "{blip}");
+    // 4 s of picture with 2 s of sound: the rest is silence, and the shares add up to all of it.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:d=4", "-f", "lavfi", "-i", "sine=frequency=300:duration=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("sound-ends.mp4"),
+    ]);
+    let ends = ok_json(&["listen", "hear", &file("sound-ends.mp4"), "--output", &file("heard-ends"), "--window", "1"]);
+    let stretches = ends["sounds"].as_array().unwrap();
+    let last = &stretches[stretches.len() - 1];
+    assert_eq!((&last["kind"], &last["end"]), (&serde_json::json!("silence"), &ends["duration"]), "{ends}");
+    near(last["start"].as_f64().unwrap(), 2.0, 0.1);
+    let total: f64 = ends["shares"].as_object().unwrap().values().map(|s| s.as_f64().unwrap()).sum();
+    near(total, 1.0, 0.03);
+}
+
+#[test]
+fn hear_names_long_windows_the_same_every_time() {
+    if !has_model("sounds") {
+        return skip("sounds model not installed");
+    }
+    setup();
+    // 24 s of a tone and noise taking turns, heard 12 s at a time (CLAP hears 10 s).
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=3:seed=1",
+        "-filter_complex", "[0][1][0][1][0][1][0][1]concat=n=8:v=0:a=1", &file("tone-and-noise.wav"),
+    ]);
+    let hear = || ok_json(&["listen", "hear", &file("tone-and-noise.wav"), "--output", &file("heard-long"), "--window", "12"])["sounds"].clone();
+    assert_eq!(hear(), hear());
 }

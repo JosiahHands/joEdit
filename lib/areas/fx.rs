@@ -4,9 +4,10 @@
 //! gl-transitions (libs/gl-transitions) plus joEdit's own transitions, a gallery and a live preview.
 //! The agent can also write its own effect: a .glsl file with `vec4 effect(vec2 uv)`.
 //! CLI:     joedit fx <command> ...
-//! Library: fx::effect_frame, fx::transition_frame, fx::shader_frame
+//! Library: fx::effect_frame, fx::transition_frame, fx::shader_frame, fx::start_gpu
 //!
-//! OpenGL is used from one thread (the GPU context lives there): the first thread that draws owns the GPU.
+//! OpenGL is used from one thread (the GPU context lives there): the first thread that draws owns the GPU. On macOS
+//! that must be the main thread (GLFW opens windows only there).
 
 use crate::areas::look::{self, Tile};
 use crate::areas::video;
@@ -189,7 +190,7 @@ unsafe fn gl_function<T: Copy>(library: &Library, name: &str) -> Result<T> {
     unsafe { symbol(library, name) }
 }
 
-fn start_gpu() -> Result<Gpu> {
+fn load_gpu() -> Result<Gpu> {
     require_add_on("raylib")?;
     let file = raylib_file(platform(), arch());
     let gl_file = match platform() {
@@ -287,9 +288,16 @@ fn engine() -> Result<&'static Gpu> {
         }
         return Ok(found);
     }
-    let started: &'static Gpu = Box::leak(Box::new(start_gpu()?));
+    let started: &'static Gpu = Box::leak(Box::new(load_gpu()?));
     *gpu = Some((here, started));
     Ok(started)
+}
+
+/// Start the GPU now, on this thread, which then owns it (else the first effect starts it). On macOS call it from the
+/// program's main thread: raylib's window (GLFW) opens only there. A program that also draws text should start it
+/// first: on macOS raylib's window cannot open on a thread that has loaded fonts (Skia).
+pub fn start_gpu() -> Result<()> {
+    engine().map(|_| ())
 }
 
 // What is on the GPU already (only the GPU's thread uses it).
@@ -375,24 +383,24 @@ fn upload(slot: &str, pixels: &[u8], width: u32, height: u32) -> Result<Texture>
     // Pictures handed to shader_frame (a parallax's photo and depth map) are often the same every frame:
     // those are only sent to the GPU when they changed.
     let still = slot.starts_with("picture:");
-    if let Some(texture) = CACHE.with_borrow(|cache| cache.textures.get(&key).copied()) {
-        if still && CACHE.with_borrow(|cache| cache.sent.get(&key).is_some_and(|sent| sent.as_slice() == pixels)) {
-            return Ok(texture);
+    let texture = match CACHE.with_borrow(|cache| cache.textures.get(&key).copied()) {
+        Some(texture) if still && CACHE.with_borrow(|cache| cache.sent.get(&key).is_some_and(|sent| sent.as_slice() == pixels)) => return Ok(texture),
+        Some(texture) => {
+            unsafe { (gpu.ray.update_texture)(texture, pixels.as_ptr().cast()) };
+            texture
         }
-        unsafe { (gpu.ray.update_texture)(texture, pixels.as_ptr().cast()) };
-        if still {
-            CACHE.with_borrow_mut(|cache| cache.sent.insert(key, pixels.to_vec()));
+        None => {
+            // 7 = RGBA, 8 bits each
+            let image = Image { data: pixels.as_ptr().cast(), width: width as i32, height: height as i32, mipmaps: 1, format: 7 };
+            let texture = unsafe { (gpu.ray.load_texture_from_image)(image) };
+            smooth(gpu, texture);
+            CACHE.with_borrow_mut(|cache| cache.textures.insert(key.clone(), texture));
+            texture
         }
-        return Ok(texture);
-    }
+    };
     if still {
-        CACHE.with_borrow_mut(|cache| cache.sent.insert(key.clone(), pixels.to_vec()));
+        CACHE.with_borrow_mut(|cache| cache.sent.insert(key, pixels.to_vec()));
     }
-    // 7 = RGBA, 8 bits each
-    let image = Image { data: pixels.as_ptr().cast(), width: width as i32, height: height as i32, mipmaps: 1, format: 7 };
-    let texture = unsafe { (gpu.ray.load_texture_from_image)(image) };
-    smooth(gpu, texture);
-    CACHE.with_borrow_mut(|cache| cache.textures.insert(key, texture));
     Ok(texture)
 }
 
@@ -1881,39 +1889,32 @@ pub fn apply(input: &str, output: &str, options: &ApplyOptions) -> Result<Answer
     // A see-through picture or video stays see-through in a .mov (ProRes 4444) or .webm (VP9 with alpha).
     let transparent = see_through && has_extension(output, &["mov", "webm"]);
     let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, transparent, ..Default::default() })?.behind(3);
-    let size = ClipSize { width, height, fps };
+    let moment = |time: f64| Moment { time, progress: (time / duration).min(1.0), amount: Some(amount) };
+    let mut readback = Readback::new(width, height)?;
     let mut frames = 0;
+    let mut show = |done: Target| -> Result<()> {
+        if let Some(pixels) = readback.read(done)? {
+            writer.write(pixels)?;
+        }
+        frames += 1;
+        Ok(())
+    };
     if is_picture(input) {
         // A still: on the GPU once, then only the effects run for each frame.
         let still = picture_frame(input, Some((width, height)))?;
         let source = upload("still", &still.pixels, width, height)?;
-        let count = js_round(duration * fps).max(1.0) as u64;
-        let mut readback = Readback::new(width, height)?;
-        for n in 0..count {
-            let time = n as f64 / fps;
-            let moment = Moment { time, progress: (time / duration).min(1.0), amount: Some(amount) };
-            if let Some(pixels) = readback.read(run_effects_on(source, width, height, &steps, moment)?)? {
-                writer.write(pixels)?;
-            }
-            frames += 1;
-        }
-        if let Some(pixels) = readback.last()? {
-            writer.write(pixels)?;
+        for n in 0..js_round(duration * fps).max(1.0) as u64 {
+            show(run_effects_on(source, width, height, &steps, moment(n as f64 / fps))?)?;
         }
     } else {
         // A video: decoded ahead on one thread and encoded on another, while the GPU does the effects.
-        let mut readback = Readback::new(width, height)?;
-        for frame in read_ahead(input, size, None, None) {
+        for frame in read_ahead(input, ClipSize { width, height, fps }, None, None) {
             let frame = frame?;
-            let moment = Moment { time: frame.time, progress: (frame.time / duration).min(1.0), amount: Some(amount) };
-            if let Some(pixels) = readback.read(run_effects(&frame.pixels, width, height, &steps, moment)?)? {
-                writer.write(pixels)?;
-            }
-            frames += 1;
+            show(run_effects(&frame.pixels, width, height, &steps, moment(frame.time))?)?;
         }
-        if let Some(pixels) = readback.last()? {
-            writer.write(pixels)?;
-        }
+    }
+    if let Some(pixels) = readback.last()? {
+        writer.write(pixels)?;
     }
     writer.finish()?;
     answer(json!({ "effects": options.effects, "frames": frames }))

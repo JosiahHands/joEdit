@@ -98,6 +98,45 @@ fn frames_go_out_of_and_back_into_a_video() {
 }
 
 #[test]
+fn frames_of_no_pixels_are_refused_instead_of_read_forever() {
+    // 512x2 read 64 wide is 0 pixels high: such a frame never uses up ffmpeg's output.
+    let mut out = write_video(&file("flat.mp4"), &VideoOptions { width: 512, height: 2, fps: 10.0, ..Default::default() }).unwrap();
+    out.write(&vec![128; 512 * 2 * 4]).unwrap();
+    out.finish().unwrap();
+    let error = read_frames(&file("flat.mp4"), &FrameOptions { width: Some(64), ..Default::default() }).err().expect("refused");
+    assert!(error.to_string().contains("64x0"), "{error}");
+}
+
+#[test]
+fn programs_are_found_on_the_path_like_the_shell_finds_them() {
+    // has_program reads this process's PATH, so the checks run in a copy of this test with its own PATH.
+    if std::env::var_os("JOEDIT_TEST_PATH").is_some() {
+        assert!(has_program("tool"), "a runnable program (on Windows a .cmd, through PATHEXT)");
+        assert!(!has_program("plain"), "a file that may not be run");
+        assert!(!has_program("folder"), "a folder");
+        // Unix: run bits for others but not for this user (root may run it all the same).
+        assert!(cfg!(windows) || std::env::var("USER").is_ok_and(|u| u == "root") || !has_program("theirs"), "a program only others may run");
+        return;
+    }
+    let bin = DIR.join("path-bin");
+    fs::create_dir_all(bin.join("folder")).unwrap();
+    #[cfg(windows)]
+    for (name, text) in [("tool.cmd", "@echo off"), ("plain", "")] {
+        fs::write(bin.join(name), text).unwrap();
+    }
+    #[cfg(unix)]
+    for (name, mode) in [("tool", 0o755), ("plain", 0o644), ("theirs", 0o655)] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let name = "programs_are_found_on_the_path_like_the_shell_finds_them";
+    let run = Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env("PATH", &bin).env("JOEDIT_TEST_PATH", "1").output().unwrap();
+    let said = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
 fn colours_survive_frame_passes_tagged_bt709_so_players_show_them_the_same() {
     // Six bars of strong colours, 64 pixels wide, written as a video and passed through frames once more.
     let colours: [[u8; 3]; 6] = [[230, 40, 40], [40, 200, 60], [40, 60, 220], [240, 220, 50], [200, 60, 200], [128, 128, 128]];
@@ -419,6 +458,22 @@ fn css_colors_are_understood() {
     assert_eq!(color_rgba("white").unwrap(), [255, 255, 255, 255]);
     assert_eq!(color_rgba("hsl(120, 100%, 50%)").unwrap(), [0, 255, 0, 255]);
     assert!(color_rgba("not-a-color").is_err());
+}
+
+#[test]
+fn colors_read_as_they_did_in_3_1() {
+    // hsl()'s plain saturation and lightness go from 0 to 1, as in joEdit 3.1 (CSS reads them from 0 to 100).
+    assert_eq!(color_rgba("hsl(0, 1, 0.5)").unwrap(), [255, 0, 0, 255]);
+    assert_eq!(color_rgba("hsl(120,1,0.25)").unwrap(), [0, 128, 0, 255]);
+    assert_eq!(color_rgba("hsla(120, 1, 0.5, 0.5)").unwrap(), [0, 255, 0, 128]);
+    assert_eq!(color_rgba("hsl(0, 0, 1)").unwrap(), [255, 255, 255, 255]);
+    assert_eq!(color_rgba("hsl(0deg 100% 50% / 0.5)").unwrap(), [255, 0, 0, 128]);
+    assert_eq!(color_rgba("hsl(0 100 50)").unwrap(), [255, 0, 0, 255]);
+    // Hex needs its "#", as in 3.1 and browsers.
+    for word in ["bad", "add", "cafe", "123", "ff0000", ""] {
+        assert!(color_rgba(word).is_err(), "{word}");
+    }
+    assert_eq!(color_rgba("#cafe").unwrap(), [204, 170, 255, 238]);
 }
 
 #[test]

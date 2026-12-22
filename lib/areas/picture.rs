@@ -8,7 +8,8 @@
 use crate::areas::{fx, video};
 use crate::core::shared::*;
 use image::imageops::{self, FilterType};
-use image::{RgbImage, RgbaImage};
+use image::RgbaImage;
+use rayon::prelude::*;
 use skia_safe::{BlendMode, Canvas, ClipOp, Color, Paint, Point, RRect, Rect, SamplingOptions, TileMode, color_filters, image_filters};
 use std::path::Path;
 
@@ -478,8 +479,7 @@ pub struct Layer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub angle: Option<f64>, // the gradient's direction in degrees: 90 = top to bottom (default), 0 = left to right
 }
-// Note: TypeScript's Layer also had `color` (a rectangle's fill); it is TextStyle's `color` here (the same JSON field).
-// A shape's outline uses the text style's `stroke` (color) and `strokeWidth`.
+// A shape's fill is the text style's `color`, its outline the text style's `stroke` (color) and `strokeWidth`.
 
 /// A design.json: a canvas size, a background and layers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -542,20 +542,14 @@ pub fn load_picture(path: &str) -> Result<skia_safe::Image> {
     load_image(&require_file(path)?)
 }
 
-// Paint that draws a soft canvas-style shadow under what it draws (canvas blur ≈ 2 × sigma).
-fn shadow_paint(color: Color, blur: f64, offset_y: f64) -> Paint {
+// Paint that draws a soft canvas-style shadow (canvas blur ≈ 2 × sigma) under what it draws, or with `only` the
+// shadow alone: for shadows and glows under a picture drawn once on top (so its see-through parts stay see-through).
+fn shadow_paint(color: Color, blur: f64, offset_y: f64, only: bool) -> Paint {
+    let (offset, sigma) = ((0.0, offset_y as f32), ((blur / 2.0) as f32, (blur / 2.0) as f32));
+    let shadow = if only { image_filters::drop_shadow_only } else { image_filters::drop_shadow };
     let mut paint = Paint::default();
     paint.set_anti_alias(true);
-    paint.set_image_filter(image_filters::drop_shadow((0.0, offset_y as f32), ((blur / 2.0) as f32, (blur / 2.0) as f32), color, None, None, None));
-    paint
-}
-
-// Paint that draws only the soft shadow of what it draws (not the thing itself), for shadows and glows
-// under a picture that is drawn once on top (so see-through parts of the picture stay see-through).
-fn shadow_only_paint(color: Color, blur: f64, offset_y: f64) -> Paint {
-    let mut paint = Paint::default();
-    paint.set_anti_alias(true);
-    paint.set_image_filter(image_filters::drop_shadow_only((0.0, offset_y as f32), ((blur / 2.0) as f32, (blur / 2.0) as f32), color, None, None, None));
+    paint.set_image_filter(shadow(offset, sigma, color, None, None, None));
     paint
 }
 
@@ -690,7 +684,7 @@ fn draw_shape(canvas: &Canvas, layer: &Layer, style: &TextStyle, (x, y, width, h
         bail!("Unknown shape \"{shape}\". Shapes: rect, ellipse.");
     }
     let mut paint = match layer.style.shadow.filter(|s| *s > 0.0) {
-        Some(shadow) => shadow_paint(parse_color(&branded(layer.style.shadow_color.as_deref(), brand).unwrap_or("rgba(0,0,0,0.5)".into()))?, shadow, shadow / 4.0),
+        Some(shadow) => shadow_paint(parse_color(&branded(layer.style.shadow_color.as_deref(), brand).unwrap_or("rgba(0,0,0,0.5)".into()))?, shadow, shadow / 4.0, false),
         None => Paint::default(),
     };
     paint.set_anti_alias(true);
@@ -748,11 +742,11 @@ fn draw_picture_layer(canvas: &Canvas, layer: &Layer, picture: &skia_safe::Image
     let at = (x as f32, y as f32);
     let color_of = |value: &Option<String>, fallback: &str| parse_color(&branded(value.as_deref(), brand).unwrap_or(fallback.to_string()));
     if let Some(shadow) = layer.style.shadow.filter(|s| *s > 0.0) {
-        canvas.draw_image(&sprite, at, Some(&shadow_only_paint(color_of(&layer.style.shadow_color, "rgba(0,0,0,0.5)")?, shadow, shadow / 4.0)));
+        canvas.draw_image(&sprite, at, Some(&shadow_paint(color_of(&layer.style.shadow_color, "rgba(0,0,0,0.5)")?, shadow, shadow / 4.0, true)));
     }
     if let Some(glow) = layer.glow.filter(|g| *g > 0.0) {
         // Two passes make the glow visible around thin shapes too.
-        let paint = shadow_only_paint(color_of(&layer.glow_color, "#FFFFFF")?, glow, 0.0);
+        let paint = shadow_paint(color_of(&layer.glow_color, "#FFFFFF")?, glow, 0.0, true);
         canvas.draw_image(&sprite, at, Some(&paint));
         canvas.draw_image(&sprite, at, Some(&paint));
     }
@@ -1050,7 +1044,7 @@ pub fn batch_names(files: &[String], format: Option<&str>) -> Vec<(String, Optio
 /// Camera moves over a still picture.
 pub const MOTIONS: &[&str] = &["zoom-in", "zoom-out", "pan-left", "pan-right", "pan-up", "pan-down", "none"];
 
-/// Options for `animate` and `animate_args`. Defaults: 5 s, zoom-in, 1920x1080, 30 fps, amount 0.15.
+/// Options for `animate`. Defaults: 5 s, zoom-in, 1920x1080, 30 fps, amount 0.15.
 #[derive(Debug, Clone, Default)]
 pub struct AnimateOptions {
     pub duration: Option<f64>,
@@ -1067,54 +1061,74 @@ pub struct Frames {
     pub frames: u32,
 }
 
-/// Turn a still picture into a video with a slow camera move (the "Ken Burns" effect).
-/// amount: how far it zooms or pans (0.15 = 15%). The picture is cropped to fill width x height.
+/// Turn a still picture into a video with a slow camera move (the "Ken Burns" effect); movie's picture scenes are
+/// made with it too. amount: how far it zooms or pans (0.15 = 15%). The picture is cropped to fill width x height.
+/// Every frame is cut from the picture at sub-pixel positions (so the slow move has no 1-pixel steps) and resized by
+/// fast_image_resize (SIMD), many frames at once on every core (rayon), while ffmpeg encodes the frames before them.
 pub fn animate(input: &str, output: &str, options: &AnimateOptions) -> Result<Frames> {
-    let AnimateArgs { args, frames } = animate_args(input, output, options)?;
-    ffmpeg(&args)?;
-    Ok(Frames { frames })
-}
-
-/// The ffmpeg arguments `animate` runs (movie runs them itself, in the background, several scenes at once).
-#[derive(Debug, Clone, PartialEq)]
-pub struct AnimateArgs {
-    pub args: Vec<String>,
-    pub frames: u32,
-}
-
-pub fn animate_args(input: &str, output: &str, options: &AnimateOptions) -> Result<AnimateArgs> {
     require_file(input)?;
     let duration = options.duration.unwrap_or(5.0);
     let motion = options.motion.as_deref().unwrap_or("zoom-in");
     let (width, height, _) = even_video_size(options.width.unwrap_or(1920.0), options.height.unwrap_or(1080.0))?;
     let (fps, amount) = (options.fps.unwrap_or(30.0), options.amount.unwrap_or(0.15));
     check_timing(fps, duration)?;
+    if !MOTIONS.contains(&motion) {
+        bail!("Unknown motion \"{motion}\". Motions: {}", MOTIONS.join(", "));
+    }
     let frames = js_round(duration * fps).max(1.0) as u32;
-    // p goes from 0 to 1, starting and ending gently (ease in and out).
-    let p = format!("(0.5-0.5*cos(PI*on/{}))", frames.saturating_sub(1).max(1));
-    let zoomed = format!("{}", 1.0 + amount);
-    let (centre_x, centre_y) = ("(iw-iw/zoom)/2".to_string(), "(ih-ih/zoom)/2".to_string());
-    let (z, x, y) = match motion {
-        "zoom-in" => (format!("1+{amount}*{p}"), centre_x, centre_y),
-        "zoom-out" => (format!("1+{amount}*(1-{p})"), centre_x, centre_y),
-        "pan-left" => (zoomed, format!("(iw-iw/zoom)*(1-{p})"), centre_y),
-        "pan-right" => (zoomed, format!("(iw-iw/zoom)*{p}"), centre_y),
-        "pan-up" => (zoomed, centre_x, format!("(ih-ih/zoom)*(1-{p})")),
-        "pan-down" => (zoomed, centre_x, format!("(ih-ih/zoom)*{p}")),
-        "none" => ("1".to_string(), "0".to_string(), "0".to_string()),
-        _ => bail!("Unknown motion \"{motion}\". Motions: {}", MOTIONS.join(", ")),
+    let (w, h) = (f64::from(width), f64::from(height));
+    let closest = (1.0 + amount).clamp(1.0, 10.0); // the most it zooms in
+    // A picture bigger than the closest view needs is made that size once, so each frame is a small resize.
+    let mut picture = open_picture(input)?;
+    let cover = (f64::from(picture.width()) / w).min(f64::from(picture.height()) / h); // picture pixels per frame pixel
+    if cover > closest {
+        let scale = closest / cover;
+        let mut smaller = RgbaImage::new(js_round(f64::from(picture.width()) * scale) as u32, js_round(f64::from(picture.height()) * scale) as u32);
+        fast_image_resize::Resizer::new().resize(&picture, &mut smaller, None)?;
+        picture = smaller;
+    }
+    // The part of the picture the frame shows at zoom 1: its middle, at the frame's shape.
+    let (pw, ph) = (f64::from(picture.width()), f64::from(picture.height()));
+    let cover = (pw / w).min(ph / h);
+    let (fw, fh) = ((w * cover).min(pw), (h * cover).min(ph));
+    // One frame: the view at frame n, resized to the frame's size into `pixels` (memory of one frame).
+    let frame = |(n, pixels): (u32, Vec<u8>)| -> Result<Vec<u8>> {
+        // p goes from 0 to 1, starting and ending gently (ease in and out).
+        let p = 0.5 - 0.5 * (std::f64::consts::PI * f64::from(n) / f64::from(frames.saturating_sub(1).max(1))).cos();
+        // How far it is zoomed in, and where the view is across and down the room it has (0 = left/top, 1 = right/bottom).
+        let (zoom, across, down) = match motion {
+            "zoom-in" => (1.0 + amount * p, 0.5, 0.5),
+            "zoom-out" => (1.0 + amount * (1.0 - p), 0.5, 0.5),
+            "pan-left" => (closest, 1.0 - p, 0.5),
+            "pan-right" => (closest, p, 0.5),
+            "pan-up" => (closest, 0.5, 1.0 - p),
+            "pan-down" => (closest, 0.5, p),
+            _ => (1.0, 0.5, 0.5), // none
+        };
+        let (cw, ch) = (fw / zoom.clamp(1.0, 10.0), fh / zoom.clamp(1.0, 10.0));
+        let (left, top) = ((pw - fw) / 2.0 + (fw - cw) * across, (ph - fh) / 2.0 + (fh - ch) * down);
+        // The video has no see-through parts, so colors are resized as they are (no work on alpha).
+        let view = fast_image_resize::ResizeOptions::new().crop(left, top, cw, ch).use_alpha(false);
+        let mut pixels = RgbaImage::from_raw(width, height, pixels).context("A frame's memory is the wrong size.")?;
+        fast_image_resize::Resizer::new().resize(&picture, &mut pixels, &view)?;
+        Ok(pixels.into_raw())
     };
-    // Work at 4x size so the slow movement is smooth (no 1-pixel jumps).
-    let (big_w, big_h) = (width * 4, height * 4);
-    let big = format!("scale={big_w}:{big_h}:force_original_aspect_ratio=increase,crop={big_w}:{big_h},setsar=1");
-    let zoompan = format!("zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={width}x{height}:fps={fps}");
-    // A .gif's encoder brings its own filter (the palette): it joins the camera move's filter, as one -vf.
-    let mut encoder = video_encoder(output, false, false);
-    let own = if encoder.first().map(String::as_str) == Some("-vf") { encoder.drain(0..2).nth(1).unwrap_or_default() } else { "format=yuv420p".to_string() };
-    let mut args = strings!["-i", input, "-vf", format!("{big},{zoompan},{own}"), "-frames:v", frames];
-    args.extend(encoder);
-    args.push(output.to_string());
-    Ok(AnimateArgs { args, frames })
+    // A few frames at a time, each on its own processor core (rayon), while ffmpeg encodes the ones before. 8 at
+    // once make frames faster than ffmpeg encodes them (66 MB at 1080p); bigger frames go fewer at a time, so a
+    // batch stays under 64 MiB (one at a time at 8K), and each frame reuses the memory of one already written.
+    let frame_bytes = width as usize * height as usize * 4;
+    let batch = rayon::current_num_threads().min(8).min((64 << 20) / frame_bytes).max(1) as u32;
+    let mut writer = write_video(output, &VideoOptions { width, height, fps, ..Default::default() })?.behind(2);
+    for first in (0..frames).step_by(batch as usize) {
+        let numbers = first..(first + batch).min(frames);
+        let memory: Vec<Vec<u8>> = numbers.clone().map(|_| writer.spare(frame_bytes)).collect();
+        let made: Vec<Result<Vec<u8>>> = numbers.into_par_iter().zip(memory).map(frame).collect();
+        for pixels in made {
+            writer.write(pixels?)?;
+        }
+    }
+    writer.finish()?;
+    Ok(Frames { frames })
 }
 
 // ---------- AI: make, enlarge, cut out, measure depth ----------
@@ -1194,11 +1208,6 @@ pub fn upscale(input: &str, output: &str, scale: f64, style: &str) -> Result<Ans
     answer(json!({ "width": width, "height": height, "model": model }))
 }
 
-// A picture's pixels, upright, as RGB (see-through parts keep their color; alpha is dropped).
-fn rgb_pixels(input: &str) -> Result<RgbImage> {
-    Ok(image::DynamicImage::ImageRgba8(open_picture(&require_file(input)?)?).to_rgb8())
-}
-
 // Run an ONNX model with one picture-shaped input (1 x 3 x height x width); answers its first output's numbers.
 fn run_model(name: &str, pixels: Vec<f32>, width: u32, height: u32) -> Result<Vec<f32>> {
     let model = onnx_model(name, "onnx/model.onnx")?;
@@ -1214,26 +1223,13 @@ fn run_model(name: &str, pixels: Vec<f32>, width: u32, height: u32) -> Result<Ve
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const SPREAD: [f32; 3] = [0.229, 0.224, 0.225];
 
-/// The subject's mask (cutout model): one byte per pixel, 255 = subject, 0 = background, soft in between.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Mask {
-    pub mask: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// Where the subject is. Uses BiRefNet (the cutout model), prepared the same way rembg does it.
-pub fn subject_mask(input: &str) -> Result<Mask> {
-    let picture = open_picture(&require_file(input)?)?;
-    Ok(picture_mask(&picture)?.0)
-}
-
 /// About how much memory (GB) the cutout model takes while it runs (measured: 9.2 GB for any picture size).
 pub const CUTOUT_RAM_GB: f64 = 9.0;
 
-// The subject's mask of a picture in memory, and how sure the model is that there is a subject (0..1: the most
-// certain pixel). See-through parts of the picture are never subject.
-fn picture_mask(picture: &RgbaImage) -> Result<(Mask, f32)> {
+// Where the subject is (BiRefNet, the cutout model, prepared the same way rembg does it): one byte per pixel,
+// 255 = subject, 0 = background, soft in between; and how sure the model is that there is a subject (0..1: the
+// most certain pixel). See-through parts of the picture are never subject.
+fn picture_mask(picture: &RgbaImage) -> Result<(Vec<u8>, f32)> {
     const SIZE: u32 = 1024;
     let (width, height) = picture.dimensions();
     require_model("cutout")?;
@@ -1270,7 +1266,7 @@ fn picture_mask(picture: &RgbaImage) -> Result<(Mask, f32)> {
     for (value, pixel) in mask.iter_mut().zip(picture.pixels()) {
         *value = ((u32::from(*value) * u32::from(pixel.0[3]) + 127) / 255) as u8;
     }
-    Ok((Mask { mask, width, height }, high))
+    Ok((mask, high))
 }
 
 /// Remove the background. Output is a PNG with a see-through background, or with mask = true a black and white
@@ -1282,7 +1278,8 @@ pub fn cutout(input: &str, output: &str, mask: bool) -> Result<Answer> {
         bail!("Use a .png (or .webp) output so the background can be see-through.");
     }
     let mut picture = open_picture(input)?;
-    let (Mask { mask: alpha, width, height }, certainty) = picture_mask(&picture)?;
+    let (width, height) = picture.dimensions();
+    let (alpha, certainty) = picture_mask(&picture)?;
     let coverage = alpha.iter().map(|a| f64::from(*a)).sum::<f64>() / 255.0 / alpha.len().max(1) as f64;
     // The picture is changed in place (one copy of a big photo in memory, not three).
     for (pixel, a) in picture.pixels_mut().zip(&alpha) {
@@ -1298,32 +1295,12 @@ pub fn cutout(input: &str, output: &str, mask: bool) -> Result<Answer> {
     answer(result)
 }
 
-// Grow or shrink a grid of numbers smoothly (bilinear, pixel centres lined up, like PyTorch's interpolate).
-fn bilinear(values: &[f32], width: u32, height: u32, new_width: u32, new_height: u32) -> Vec<f32> {
-    let sample = |n: u32, from: u32, to: u32| {
-        let at = ((n as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, (from - 1) as f32);
-        let low = at.floor() as usize;
-        (low, (low + 1).min(from as usize - 1), at - low as f32)
-    };
-    let mut out = Vec::with_capacity((new_width * new_height) as usize);
-    for y in 0..new_height {
-        let (y0, y1, fy) = sample(y, height, new_height);
-        for x in 0..new_width {
-            let (x0, x1, fx) = sample(x, width, new_width);
-            let at = |xx: usize, yy: usize| values[yy * width as usize + xx];
-            let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
-            let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
-            out.push(top * (1.0 - fy) + bottom * fy);
-        }
-    }
-    out
-}
-
 /// Depth map (Depth Anything V2): near = white, far = black. Useful for parallax, fog, focus effects and masks.
 /// Answers { width, height }.
 pub fn depth(input: &str, output: &str) -> Result<Answer> {
     require_model("depth")?;
-    let picture = rgb_pixels(input)?;
+    // Upright, as RGB (see-through parts keep their color; alpha is dropped).
+    let picture = image::DynamicImage::ImageRgba8(open_picture(&require_file(input)?)?).to_rgb8();
     let (width, height) = picture.dimensions();
     // Prepared like the model's processor (DPT): the side closest to 518 px decides the scale, both sides
     // a multiple of 14, bicubic, then 0..1 minus the ImageNet averages.
@@ -1343,16 +1320,24 @@ pub fn depth(input: &str, output: &str) -> Result<Answer> {
             pixels[c * plane + i] = (f32::from(pixel.0[c]) / 255.0 - MEAN[c]) / SPREAD[c];
         }
     }
-    let predicted = run_model("depth", pixels, model_w, model_h)?;
+    let mut predicted = run_model("depth", pixels, model_w, model_h)?;
     if predicted.len() < plane {
         bail!("The depth model gave a wrong-sized answer.");
     }
-    // Sized back to the picture, then stretched so the nearest point is white and the farthest black.
-    let map = bilinear(&predicted[..plane], model_w, model_h, width, height);
-    let low = map.iter().copied().fold(f32::INFINITY, f32::min);
-    let high = map.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    // Sized back to the picture (image's resize, bilinear), stretched so the nearest point is white and the
+    // farthest black. Stretched before too, as image's resize keeps float pictures within 0..1.
+    let stretch = |values: &mut [f32]| {
+        let low = values.iter().copied().fold(f32::INFINITY, f32::min);
+        let high = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        values.iter_mut().for_each(|v| *v = (*v - low) / (high - low).max(1e-6));
+    };
+    predicted.truncate(plane);
+    stretch(&mut predicted);
+    let map = image::ImageBuffer::<image::Luma<f32>, Vec<f32>>::from_raw(model_w, model_h, predicted).context("depth map size")?;
+    let mut map = imageops::resize(&map, width, height, FilterType::Triangle);
+    stretch(&mut map);
     let picture = RgbaImage::from_fn(width, height, |x, y| {
-        let v = ((map[(y * width + x) as usize] - low) / (high - low).max(1e-6) * 255.0).clamp(0.0, 255.0) as u8;
+        let v = (map.get_pixel(x, y).0[0] * 255.0) as u8;
         image::Rgba([v, v, v, 255])
     });
     save_picture(&picture, output, 0)?;
@@ -1467,7 +1452,7 @@ void main() {
 /// See-through parts stay see-through, and any picture joEdit reads works (SVG, HEIC, phone photos turned upright).
 pub fn grade(input: &str, output: &str, look: &str, strength: f64) -> Result<()> {
     if strength <= 0.0 {
-        video::grade_graph(look, 1.0, "0:v", "out")?; // still refuse an unknown look
+        video::grade_graph(look, 1.0, "0:v", "out", "")?; // still refuse an unknown look
         return convert(input, output, 0);
     }
     through_ffmpeg(input, output, None, |from, to| video::grade(from, to, look, strength))
@@ -1475,7 +1460,7 @@ pub fn grade(input: &str, output: &str, look: &str, strength: f64) -> Result<()>
 
 /// Film effects on a picture (see video::effects). See-through parts stay see-through; letterbox bars are solid black.
 pub fn effects(input: &str, output: &str, chosen: &video::Effects) -> Result<()> {
-    video::effects_graph(chosen, "0:v", "out")?; // refuse "no effect given" before any work
+    video::effects_graph(chosen, "0:v", "out", "")?; // refuse "no effect given" before any work
     through_ffmpeg(input, output, chosen.letterbox.filter(|l| *l > 0.0), |from, to| video::effects(from, to, chosen))
 }
 

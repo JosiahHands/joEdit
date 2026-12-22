@@ -10,20 +10,17 @@ use std::path::Path;
 /// `root` is a parameter so tests can point it at a made-up folder; the usual one is `default_blender_root()`.
 pub fn windows_blenders(root: &str) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    // The version numbers in a name, without trailing zeros (4.5 and 4.5.0 are the same version).
     let version = |name: &str| -> Vec<u64> {
         let digits: String = name.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-        let digits = if digits.is_empty() { "0".to_string() } else { digits };
-        digits.split('.').map(|part| part.parse().unwrap_or(0)).collect()
+        let mut parts: Vec<u64> = digits.split('.').map(|part| part.parse().unwrap_or(0)).collect();
+        while parts.last() == Some(&0) {
+            parts.pop();
+        }
+        parts
     };
     let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with("Blender")).collect();
-    // Newer first: compare the version numbers part by part (a missing part counts as 0).
-    names.sort_by(|a, b| {
-        let (mut x, mut y) = (version(a), version(b));
-        let length = x.len().max(y.len());
-        x.resize(length, 0);
-        y.resize(length, 0);
-        y.cmp(&x)
-    });
+    names.sort_by_key(|name| std::cmp::Reverse(version(name))); // newest first
     names.into_iter().map(|name| Path::new(root).join(name).join("blender.exe")).filter(|file| file.exists()).map(path_string).collect()
 }
 
@@ -226,8 +223,7 @@ fn render_with_view(script: &str, output: &str, options: &RenderOptions, view: &
         let run_py = write_pack_files("blender")?.join("run.py");
         let mut command = std::process::Command::new(find_blender()?);
         command.args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"]).arg(&run_py).arg("--").arg(&settings).stdin(std::process::Stdio::null());
-        let blender = output_safely(&mut command)
-            .map_err(|error| anyhow!("Blender could not start: {error}"))?;
+        let blender = output_safely(&mut command).map_err(|error| anyhow!("Blender could not start: {error}"))?;
         // What the scene script printed (its print() calls), so the agent can debug with it.
         let printed = std::fs::read_to_string(&printed_file).map(|text| text.trim().to_string()).unwrap_or_default();
         if !blender.status.success() {
@@ -283,12 +279,17 @@ fn python_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_default()
 }
 
+// A color (a name, rgb() or hex, as brand files and flags allow) as the "#RRGGBB" Python string Blender's kit reads.
+fn python_color(value: &str) -> Result<String> {
+    let [r, g, b, _] = color_rgba(value)?;
+    Ok(python_string(&format!("#{r:02X}{g:02X}{b:02X}")))
+}
+
 /// A model (.glb, .obj, .fbx, .stl) turning on a stand. background default "#0B0B0F" (the brand background, like
 /// the 3D title), turns default 1. For products, characters, generated models.
 pub fn turntable(model: &str, output: &str, options: &RenderOptions, background: Option<&str>, turns: f64) -> Result<Answer> {
     require_file(model)?;
-    let [r, g, b, _] = color_rgba(background.unwrap_or(&default_brand().colors.background))?;
-    let background = python_string(&format!("#{r:02X}{g:02X}{b:02X}"));
+    let background = python_color(background.unwrap_or(&default_brand().colors.background))?;
     let model = python_string(&path_string(std::path::absolute(model)?));
     let degrees = 360.0 * turns;
     let code = format!(
@@ -323,14 +324,9 @@ pub fn title(output: &str, options: &RenderOptions, title: &TitleOptions) -> Res
         bail!("Give the title with --text \"...\".");
     }
     let brand = crate::areas::graphics::checked_brand(title.brand.as_deref())?;
-    // Colors as hex (brand files and flags may use names or rgb(); Blender's kit reads "#RRGGBB").
-    let hex = |value: &str| -> Result<String> {
-        let [r, g, b, _] = color_rgba(value)?;
-        Ok(python_string(&format!("#{r:02X}{g:02X}{b:02X}")))
-    };
-    let color = hex(title.color.as_deref().unwrap_or(&brand.colors.primary))?;
-    let background = hex(title.background.as_deref().unwrap_or(&brand.colors.background))?;
-    let sub_color = hex(&brand.colors.text)?;
+    let color = python_color(title.color.as_deref().unwrap_or(&brand.colors.primary))?;
+    let background = python_color(title.background.as_deref().unwrap_or(&brand.colors.background))?;
+    let sub_color = python_color(&brand.colors.text)?;
     // Fonts: --font, else the brand's heading font (Bebas Neue when it has none, or one joEdit cannot find).
     // The subtitle uses the brand's body font. An unknown --font is refused; text the font has no letters for too.
     let mut warnings = Vec::new();

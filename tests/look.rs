@@ -388,3 +388,101 @@ fn faces_finds_faces_and_blur_faces_hides_them_in_a_moving_video() {
     };
     assert!(detail(&file("blurred.mp4"), "60:80:150:90") < detail(&file("people.mp4"), "60:80:150:90") * 0.5, "face not blurred");
 }
+
+#[test]
+fn watch_gives_shots_motion_and_pictures_of_one_video() {
+    setup();
+    // 3 s still black, then 3 s of one moving test picture, then a hard cut to 3 s of another, with sound.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=320x240:d=3:r=30", "-f", "lavfi", "-i", "testsrc=size=320x240:d=3:r=30",
+        "-f", "lavfi", "-i", "testsrc2=size=320x240:d=3:r=30", "-f", "lavfi", "-i", "sine=frequency=300:duration=9",
+        "-filter_complex", "[0][1][2]concat=n=3:v=1:a=0[v]", "-map", "[v]", "-map", "3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("shots.mp4"),
+    ]);
+    let folder = file("watched");
+    let result = ok_json(&["look", "watch", &file("shots.mp4"), "--output", &folder, "--count", "6"]);
+    assert_eq!(result["folder"], folder.as_str());
+    assert_eq!(result["sheetTimes"].as_array().unwrap().len(), 6);
+    assert!(Path::new(result["sheet"].as_str().unwrap()).exists());
+    assert_eq!(result["scenes"], serde_json::json!([{ "start": 0, "end": 3 }, { "start": 3, "end": 6 }, { "start": 6, "end": 9 }]), "{result}");
+    // One value a second; the black start stands still, the test pictures move.
+    let motion = &result["motion"];
+    assert_eq!(motion["values"].as_array().unwrap().len(), 9, "{motion}");
+    assert_eq!(motion["still"], serde_json::json!([[0, 3]]), "{motion}");
+    let busiest = result["busiest"].as_array().unwrap();
+    assert!(!busiest.is_empty() && busiest.len() <= 3, "{result}");
+    for moment in busiest {
+        assert!(moment["start"].as_f64().unwrap() >= 3.0, "the still start is not busy: {moment}");
+        assert!(Path::new(moment["strip"].as_str().unwrap()).exists());
+    }
+    assert_eq!(result["colors"].as_array().unwrap().len(), 5, "{result}");
+    assert!(result["next"].as_str().unwrap().contains("listen hear"), "{result}");
+    if !has_model("read") {
+        assert!(result["notUsed"].as_str().unwrap().contains("read"), "{result}");
+    }
+    // Without --output it makes a new folder of its own in the temporary folder.
+    let own = ok_json(&["look", "watch", &file("silent.mp4"), "--count", "2"]);
+    let own_folder = own["folder"].as_str().unwrap();
+    assert!(own_folder.contains("joedit-watch") && Path::new(own_folder).join("sheet.png").exists(), "{own}");
+    assert!(!own["next"].as_str().unwrap().contains("listen hear"), "a silent video has no sound to hear: {own}");
+    let sound = cli(&["look", "watch", &file("sound.mp3")]);
+    assert_eq!(sound.code, 1);
+    assert!(sound.stderr.contains("listen hear"), "{}", sound.stderr);
+}
+
+#[test]
+fn watch_handles_odd_files_and_flags() {
+    setup();
+    // A .ts video is a video (colors come back), and a strip of picture 0 px tall at 64 wide still gives motion.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x8:rate=30", "-t", "1.2", "-c:v", "libx264", "-g", "5", "-pix_fmt", "yuv420p", "-f", "mpegts", &file("thin.ts")]);
+    let thin = ok_json(&["look", "watch", &file("thin.ts"), "--output", &file("watched-thin"), "--count", "2"]);
+    assert!(thin["colors"].as_array().is_some_and(|c| !c.is_empty()), "{thin}");
+    assert_eq!(thin["motion"]["values"].as_array().unwrap().len(), 2, "{thin}");
+    // A still clip shorter than 2 s has no still stretch of 2 s.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=gray:s=160x120:d=1.2:r=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", &file("short-still.mp4")]);
+    let still = ok_json(&["look", "watch", &file("short-still.mp4"), "--output", &file("watched-still"), "--count", "2"]);
+    assert_eq!(still["motion"]["still"], serde_json::json!([]), "{still}");
+    // A song's cover art is no picture to watch.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=1", "-i", &file("in.png"), "-map", "0", "-map", "1",
+        "-c:a", "libmp3lame", "-c:v", "png", "-disposition:v:0", "attached_pic", &file("cover.mp3"),
+    ]);
+    let cover = cli(&["look", "watch", &file("cover.mp3")]);
+    assert_eq!(cover.code, 1);
+    assert!(cover.stderr.contains("listen hear"), "{}", cover.stderr);
+    for every in ["0", "-1"] {
+        let run = cli(&["look", "watch", &file("silent.mp4"), "--every", every]);
+        assert_eq!(run.code, 1);
+        assert!(run.stderr.contains("--every"), "{}", run.stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_clears_only_its_own_old_runs_and_never_through_a_link() {
+    setup();
+    let temp = Path::new(&file("own-temp")).to_path_buf();
+    let runs = temp.join("joedit-watch");
+    let watch = |input: &str| cli_in(&lib(), &temp, &["look", "watch", input, "--count", "2"], &[("TMPDIR", temp.to_str().unwrap())]);
+    for name in ["old-run", "not-joedits"] {
+        fs::create_dir_all(runs.join(name)).unwrap();
+    }
+    fs::write(runs.join("old-run").join(".joedit-run"), "").unwrap();
+    for name in ["old-run", "not-joedits"] {
+        let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600);
+        fs::File::open(runs.join(name)).unwrap().set_modified(two_days_ago).unwrap();
+    }
+    // A long file name still fits in a folder name (at most 255 bytes).
+    let long = file(&format!("{}.mp4", "é".repeat(120)));
+    fs::copy(file("silent.mp4"), &long).unwrap();
+    let run = watch(&long);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let made: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap();
+    assert!(Path::new(made["folder"].as_str().unwrap()).join(".joedit-run").exists(), "{made}");
+    assert!(!runs.join("old-run").exists() && runs.join("not-joedits").exists());
+    // A link in place of its folder is refused.
+    fs::remove_dir_all(&runs).unwrap();
+    std::os::unix::fs::symlink(temp.join("elsewhere"), &runs).unwrap();
+    let linked = watch(&file("silent.mp4"));
+    assert_eq!(linked.code, 1);
+    assert!(linked.stderr.contains("link"), "{}", linked.stderr);
+}

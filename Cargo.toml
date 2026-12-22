@@ -35,4 +35,4 @@ skia-safe = { version = "0.158.0", features = ["textlayout"] }
 # Test archives: .tar.gz add-ons, release and asset zips (the same versions as lib/Cargo.toml).
 flate2 = "1.1.11"
 tar = { version = "0.4.46", default-features = false }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }

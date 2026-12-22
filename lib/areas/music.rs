@@ -10,6 +10,9 @@
 
 use crate::areas::{listen, sound};
 use crate::core::shared::*;
+use biquad::{Biquad as _, Coefficients, DirectForm2Transposed, Type as FilterType};
+use ebur128::{EbuR128, Mode};
+use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -537,6 +540,16 @@ fn js(n: f64) -> String {
     if n == 0.0 { "0".to_string() } else { n.to_string() }
 }
 
+// The names of a (name, value) table, in order.
+fn names<T>(table: &[(&'static str, T)]) -> Vec<&'static str> {
+    table.iter().map(|(name, _)| *name).collect()
+}
+
+// The value a (name, value) table has for a name.
+fn lookup<'a, T>(table: &'a [(&str, T)], name: &str) -> Option<&'a T> {
+    table.iter().find(|(n, _)| *n == name).map(|(_, value)| value)
+}
+
 // A JSON value the way JavaScript's `${value}` writes it (a string without quotes).
 fn js_value(value: &Value) -> String {
     match value {
@@ -746,7 +759,7 @@ fn parse_chord(name: &str) -> Result<Chord> {
     let explain = || anyhow!("\"{name}\" is not a chord I know. Examples: C, Am, G7, Fmaj7, Dm9, Bm7b5, E7b9, Cdim7, G13, Esus4, C7sus, Cadd9, Cmadd9, C6/9, C/E, N.C. (no chord). See: {CLI} music instruments");
     let found = CHORD.captures(chord).ok_or_else(explain)?;
     let suffix = chord_suffix(&found[3]);
-    let tones = CHORD_SHAPES.iter().find(|(n, _)| *n == suffix).map(|(_, t)| t.to_vec()).ok_or_else(explain)?;
+    let tones = lookup(CHORD_SHAPES, &suffix).ok_or_else(explain)?.to_vec();
     let bass = bass.and_then(|b| BASS.captures(b)).map(|b| pitch_class(&b[1], &b[2]));
     Ok(Chord { root: pitch_class(&found[1], &found[2]), tones, bass, name: name.to_string() })
 }
@@ -796,7 +809,7 @@ fn parse_key(text: &str) -> Result<Key> {
         "m" | "min" | "minor" => "minor".to_string(),
         other => other.to_string(),
     };
-    let scale = MODES.iter().find(|(name, _)| *name == mode).map(|(_, s)| s.to_vec()).ok_or_else(explain)?;
+    let scale = lookup(MODES, &mode).ok_or_else(explain)?.to_vec();
     Ok(Key { tonic: pitch_class(&found[1], &found[2]), scale })
 }
 
@@ -1024,7 +1037,7 @@ fn instrument_source(instrument: Option<&NameOrNumber>) -> Result<Source> {
             None => bail!("Unknown synth \"{kind}\". Synths: {}", SYNTHS.iter().map(|(n, _)| format!("synth:{n}")).collect::<Vec<_>>().join(", ")),
         };
     }
-    if let Some((_, program)) = INSTRUMENT_ALIASES.iter().find(|(alias, _)| *alias == lower) {
+    if let Some(program) = lookup(INSTRUMENT_ALIASES, &lower) {
         return Ok(Source::Program(*program));
     }
     if let Some(index) = INSTRUMENTS.iter().position(|n| *n == lower) {
@@ -1130,8 +1143,7 @@ fn instrument_range(source: &Source) -> (f64, f64) {
             70 => (34.0, 72.0),
             71 => (50.0, 94.0),
             72 => (74.0, 108.0),
-            73 => (60.0, 96.0),
-            74..=79 => (60.0, 96.0),
+            73..=79 => (60.0, 96.0),
             105 => (48.0, 84.0),
             _ => (21.0, 108.0),
         },
@@ -1167,9 +1179,7 @@ fn first_rhythm(part: &Part) -> Option<&str> {
 // A part's role: as written, or from what it plays.
 fn role_of(part: &Part, source: &Source) -> Result<Role> {
     if let Some(name) = part.role.as_deref() {
-        return ROLES.iter().find(|(n, _)| *n == name).map(|(_, r)| *r).ok_or_else(|| {
-            anyhow!("Unknown role \"{name}\". Roles: {}", ROLES.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "))
-        });
+        return lookup(ROLES, name).copied().ok_or_else(|| anyhow!("Unknown role \"{name}\". Roles: {}", names(ROLES).join(", ")));
     }
     let rhythm = first_rhythm(part).unwrap_or("");
     let family = family(source);
@@ -1955,9 +1965,7 @@ fn part_range(plan: &Plan) -> (f64, f64) {
 // The voicing a part uses: as written, or what its role, instrument and pattern suggest.
 fn part_voicing(plan: &Plan, pattern: &str, chord: &Chord) -> Result<Voicing> {
     if let Some(name) = plan.part.voicing.as_deref() {
-        return VOICINGS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v).ok_or_else(|| {
-            anyhow!("Unknown voicing \"{name}\". Voicings: {}", VOICINGS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "))
-        });
+        return lookup(VOICINGS, name).copied().ok_or_else(|| anyhow!("Unknown voicing \"{name}\". Voicings: {}", names(VOICINGS).join(", ")));
     }
     if chord.tones == [0, 7] {
         return Ok(Voicing::Power);
@@ -2448,7 +2456,7 @@ fn walking(c: &Comping, hands: &mut Hands, windows: &[ChordAt], from: f64, to: f
 // ---------- Drums on the grid ----------
 
 fn drum_sound(name: &str) -> Option<f64> {
-    DRUM_SOUNDS.iter().find(|(n, _)| *n == name).map(|(_, note)| f64::from(*note))
+    lookup(DRUM_SOUNDS, name).map(|note| f64::from(*note))
 }
 
 // A drum sound's note number, for the names this file uses.
@@ -2477,22 +2485,16 @@ fn pattern_hits(pattern: &[(String, String)], start: f64, bars: f64, beats_per_b
     let mut events = Vec::new();
     for (name, steps) in pattern {
         let Some(note) = drum_sound(name) else {
-            let names: Vec<&str> = DRUM_SOUNDS.iter().map(|(n, _)| *n).collect();
-            bail!("Unknown drum \"{name}\". Drums: {}", names.join(", "));
+            bail!("Unknown drum \"{name}\". Drums: {}", names(DRUM_SOUNDS).join(", "));
         };
         let steps: Vec<char> = steps.chars().collect();
         if steps.is_empty() {
             continue;
         }
         let total = (bars * beats_per_bar * 4.0).round() as usize;
-        // A pattern of whole 4/4 bars is read bar by bar, like the comping patterns: in 3/4 each bar uses the first 12
-        // steps of each 16, so the downbeat stays on beat 1 instead of walking through the bar.
-        let per_bar = (beats_per_bar * 4.0).round() as usize;
-        let by_bar = steps.len().is_multiple_of(16) && per_bar != 16 && per_bar > 0;
         for step in 0..total {
             let at = start + step as f64 / 4.0;
-            let index = if by_bar { (step / per_bar * 16 + (step % per_bar) % 16) % steps.len() } else { step % steps.len() };
-            let c = steps[index];
+            let c = pattern_char(&steps, at, start, beats_per_bar);
             let base = match c {
                 'x' => 100.0,
                 'X' => 122.0,
@@ -2813,17 +2815,15 @@ fn drum_grid(score: &Score, spans: Option<&[Span]>, total_bars: f64) -> Result<V
 
 
 // The material a part plays in one stretch: melody, exact notes, its own chords, or the song's harmony.
-#[allow(clippy::too_many_arguments)]
-fn arrange_part(score: &Score, plan: &Plan, span: Option<&Span>, from: f64, to: f64, c: &Comping, hands: &mut Hands, windows: &mut Vec<ChordAt>) -> Result<Vec<Event>> {
+fn arrange_part(score: &Score, span: Option<&Span>, from: f64, to: f64, c: &Comping, hands: &mut Hands, windows: &mut Vec<ChordAt>) -> Result<Vec<Event>> {
+    let plan = c.plan;
     let part = &plan.part;
     let beats_per_bar = c.beats_per_bar;
     let section = span.map(|s| s.name.as_str());
     let repeat = if span.is_some() { None } else { Some(part.repeat.unwrap_or(1.0)) };
-    let motifs = score.motifs.clone().unwrap_or_default();
-    let key = span.and_then(|s| s.key.clone()).or(score.key.as_deref().map(parse_key).transpose()?);
     let mut events = Vec::new();
     if let Some(melody) = part.melody.as_ref().and_then(|m| m.get(section)).filter(|m| !m.trim().is_empty()) {
-        let phrase = parse_melody(melody, &motifs, key.as_ref(), 0).with_context(|| format!("track {} melody", plan.index + 1))?;
+        let phrase = parse_melody(melody, score.motifs.as_ref().unwrap_or(&IndexMap::new()), c.key, 0).with_context(|| format!("track {} melody", plan.index + 1))?;
         let pickup = part.pickup.unwrap_or(0.0);
         // Pickup notes before the song starts are left out (check says so), not crowded onto the first downbeat.
         let placed = place_phrase(&phrase, from - pickup, to - pickup, c.origin, beats_per_bar, repeat, plan.family);
@@ -2984,7 +2984,7 @@ fn arrange(score: &Score) -> Result<Arranged> {
                 key: key.as_ref(),
                 after,
             };
-            let here = arrange_part(score, plan, span, from, to, &c, &mut hands, &mut windows)?;
+            let here = arrange_part(score, span, from, to, &c, &mut hands, &mut windows)?;
             events.extend(energy_scale(here, energy));
         }
         if let Some(spans) = &spans {
@@ -3462,9 +3462,8 @@ fn soundfont(sounds: Option<&str>) -> Result<String> {
     if has_extension(sounds, &["sf2", "sf3"]) {
         return require_file(sounds);
     }
-    let Some((_, name)) = SOUND_BANKS.iter().find(|(bank, _)| *bank == sounds) else {
-        let banks: Vec<&str> = SOUND_BANKS.iter().map(|(bank, _)| *bank).collect();
-        bail!("Unknown sounds \"{sounds}\". Use {}, or the path of a .sf2/.sf3 file.", banks.join(" or "));
+    let Some(name) = lookup(SOUND_BANKS, sounds) else {
+        bail!("Unknown sounds \"{sounds}\". Use {}, or the path of a .sf2/.sf3 file.", names(SOUND_BANKS).join(" or "));
     };
     let file = ASSETS.join("instruments").join(name);
     if !file.exists() {
@@ -3739,14 +3738,6 @@ pub struct Midi {
     pub beats: f64,
 }
 
-/// Options for `score_to_midi`. first_part: unused (kept for older callers; each part keeps its own performance).
-/// drums: false leaves the drums out (default true).
-#[derive(Debug, Clone, Default)]
-pub struct MidiOptions {
-    pub first_part: Option<usize>,
-    pub drums: Option<bool>,
-}
-
 // The tempo track and the file around a list of tracks.
 fn midi_file(score: &Score, tracks: Vec<Vec<u8>>) -> Vec<u8> {
     let tempo = score.tempo.unwrap_or(120.0);
@@ -3856,8 +3847,8 @@ fn kit_name(score: &Score) -> Result<String> {
             if drums.pattern.is_some() { "standard".to_string() } else { style(style_name).map(|s| s.1.to_string()).unwrap_or_else(|_| "standard".to_string()) }
         }
     };
-    if !KITS.iter().any(|(n, _)| *n == name) {
-        bail!("Unknown kit \"{name}\". Kits: {}", KITS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
+    if lookup(KITS, &name).is_none() {
+        bail!("Unknown kit \"{name}\". Kits: {}", names(KITS).join(", "));
     }
     Ok(name)
 }
@@ -3865,7 +3856,7 @@ fn kit_name(score: &Score) -> Result<String> {
 // The drum kit's General MIDI program (a synthesized kit names its nearest GM kit in a .mid file).
 fn kit_number(score: &Score) -> Result<u8> {
     let name = kit_name(score)?;
-    Ok(KITS.iter().find(|(n, _)| *n == name).map_or(0, |(_, k)| *k))
+    Ok(lookup(KITS, &name).copied().unwrap_or(0))
 }
 
 // The key's root (pitch class) for sounds tuned to the key (the 808 kick): the score's key, else its first chord.
@@ -3909,11 +3900,14 @@ fn perform_drums(score: &Score, grid: &[Event]) -> Result<Vec<Event>> {
 }
 
 /// Build a complete MIDI file from a score: every part (with its feel, swells, vibrato and pedal) and the drums.
-pub fn score_to_midi(score: &Score, options: &MidiOptions) -> Result<Midi> {
-    let arranged = arrange(score)?;
+pub fn score_to_midi(score: &Score) -> Result<Midi> {
+    midi_of(score, &arrange(score)?)
+}
+
+fn midi_of(score: &Score, arranged: &Arranged) -> Result<Midi> {
     let beats_per_bar = score.beats_per_bar.unwrap_or(4.0);
     let beats = (arranged.bars * beats_per_bar).max(arranged.beats);
-    let drums = if options.drums == Some(false) { Vec::new() } else { perform_drums(score, &arranged.drums)? };
+    let drums = perform_drums(score, &arranged.drums)?;
     if arranged.parts.iter().all(|p| p.events.is_empty()) && drums.is_empty() {
         bail!("The score has no notes. Add \"tracks\" (notes, melody or chords) or \"drums\".");
     }
@@ -4262,8 +4256,8 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
     let metal = |t: f64, scale: f64| METAL.iter().map(|f| if (t * f * scale).fract() < 0.5 { 1.0 } else { -1.0 }).sum::<f64>() / 6.0;
     // Sounds through a two-pole highpass (or lowpass) made fresh for each hit.
     let filtered = |samples: Vec<f64>, kind: &str, hz: f64| -> Vec<f64> {
-        let mut a = Biquad::new(kind, hz, 0.7, 0.0);
-        let mut b = Biquad::new(kind, hz, 0.7, 0.0);
+        let mut a = biquad_filter(kind, hz, 0.7, 0.0);
+        let mut b = biquad_filter(kind, hz, 0.7, 0.0);
         samples.into_iter().map(|x| b.run(a.run(x))).collect()
     };
     let bright = 0.6 + 0.4 * velocity; // harder hits are brighter
@@ -4442,8 +4436,8 @@ fn synth_kit(events: &[Event], tempo: f64, seconds: f64, seed: f64, eight_o_eigh
         let start = at(e.beat);
         let choke = if *name == "openhat" { closed.iter().find(|c| **c > start).map(|c| c - start) } else { None };
         let (samples, pan, level) = machine_hit(name, (e.velocity / 127.0).clamp(0.0, 1.0), eight_o_eight, kick_hz, &mut noise, choke);
-        let angle = ((pan + 1.0) * std::f64::consts::PI) / 4.0;
-        let (left, right) = (angle.cos() * std::f64::consts::SQRT_2 * level, angle.sin() * std::f64::consts::SQRT_2 * level);
+        let (left, right) = pan_gains(pan);
+        let (left, right) = (left * level, right * level);
         let fade = (0.002 * rate) as usize;
         let count = samples.len();
         for (i, v) in samples.into_iter().enumerate() {
@@ -4459,7 +4453,13 @@ fn synth_kit(events: &[Event], tempo: f64, seconds: f64, seed: f64, eight_o_eigh
     out
 }
 
-// A mono sound placed left or right (equal loudness wherever it is).
+// The left and right gains that place a sound at `pan` (-1 left .. 1 right) with equal loudness wherever it is.
+fn pan_gains(pan: f64) -> (f64, f64) {
+    let angle = ((pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::PI) / 4.0;
+    (angle.cos() * std::f64::consts::SQRT_2, angle.sin() * std::f64::consts::SQRT_2)
+}
+
+// A mono sound placed left or right (pan_gains in f32).
 fn placed(mono: &[f32], pan: f64) -> sound::Channels {
     let angle = ((pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::PI) / 4.0;
     let (left, right) = (angle.cos() as f32 * std::f32::consts::SQRT_2, angle.sin() as f32 * std::f32::consts::SQRT_2);
@@ -4483,46 +4483,24 @@ fn scale(channels: &mut [Vec<f32>], gain: f64) {
 
 // ---------- Mixing: filters, loudness and dynamics ----------
 
-// A biquad filter (the audio EQ cookbook).
-#[derive(Clone, Copy)]
-struct Biquad {
-    b: [f64; 3],
-    a: [f64; 2],
-    z: [f64; 2],
-}
-
-impl Biquad {
-    fn new(kind: &str, frequency: f64, q: f64, gain: f64) -> Biquad {
-        let w = 2.0 * std::f64::consts::PI * frequency / f64::from(RATE);
-        let (sin, cos) = w.sin_cos();
-        let alpha = sin / (2.0 * q);
-        let a = 10f64.powf(gain / 40.0);
-        let (b0, b1, b2, a0, a1, a2) = match kind {
-            "highpass" => ((1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
-            "lowpass" => ((1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
-            "highshelf" => {
-                let s = 2.0 * a.sqrt() * alpha;
-                (a * ((a + 1.0) + (a - 1.0) * cos + s), -2.0 * a * ((a - 1.0) + (a + 1.0) * cos), a * ((a + 1.0) + (a - 1.0) * cos - s), (a + 1.0) - (a - 1.0) * cos + s, 2.0 * ((a - 1.0) - (a + 1.0) * cos), (a + 1.0) - (a - 1.0) * cos - s)
-            }
-            _ => (1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a), // peaking
-        };
-        Biquad { b: [b0 / a0, b1 / a0, b2 / a0], a: [a1 / a0, a2 / a0], z: [0.0, 0.0] }
-    }
-    fn coefficients(b: [f64; 3], a: [f64; 2]) -> Biquad {
-        Biquad { b, a, z: [0.0, 0.0] }
-    }
-    fn run(&mut self, x: f64) -> f64 {
-        let y = self.b[0] * x + self.z[0];
-        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
-        self.z[1] = self.b[2] * x - self.a[1] * y;
-        y
-    }
+// A biquad filter (the audio EQ cookbook, by the biquad crate): "highpass", "lowpass", "lowshelf", "highshelf" or
+// "peaking" (gain in dB for the shelves and peaking).
+fn biquad_filter(kind: &str, frequency: f64, q: f64, gain: f64) -> DirectForm2Transposed<f64> {
+    let kind = match kind {
+        "highpass" => FilterType::HighPass,
+        "lowpass" => FilterType::LowPass,
+        "lowshelf" => FilterType::LowShelf(gain),
+        "highshelf" => FilterType::HighShelf(gain),
+        _ => FilterType::PeakingEQ(gain),
+    };
+    let coefficients = Coefficients::<f64>::from_normalized_params(kind, 2.0 * frequency / f64::from(RATE), q).expect("filters are set under 24 kHz");
+    DirectForm2Transposed::<f64>::new(coefficients)
 }
 
 // Run each channel through a chain of filters: (type, Hz, Q, gain dB).
 fn eq(channels: &mut [Vec<f32>], chain: &[(&str, f64, f64, f64)]) {
     for channel in channels.iter_mut() {
-        let mut filters: Vec<Biquad> = chain.iter().map(|(kind, f, q, g)| Biquad::new(kind, *f, *q, *g)).collect();
+        let mut filters: Vec<_> = chain.iter().map(|(kind, f, q, g)| biquad_filter(kind, *f, *q, *g)).collect();
         for v in channel.iter_mut() {
             let mut x = f64::from(*v);
             for f in filters.iter_mut() {
@@ -4533,36 +4511,25 @@ fn eq(channels: &mut [Vec<f32>], chain: &[(&str, f64, f64, f64)]) {
     }
 }
 
-/// Loudness in LUFS (ITU-R BS.1770: K-weighted, 400 ms blocks, gated), the way streaming services measure it.
-/// Silence is left out, so a part that plays only in the chorus is measured where it plays.
-fn lufs(channels: &[Vec<f32>]) -> f64 {
-    let size = channels.first().map_or(0, Vec::len);
-    let block = (0.4 * f64::from(RATE)) as usize;
-    let hop = block / 4;
-    if size < block {
-        return -120.0;
-    }
-    let mut sums = vec![0f64; size + 1];
-    for channel in channels.iter().take(2) {
-        // K-weighting at 48 kHz: a high shelf (the head) and a high-pass (the low end counts less).
-        let mut shelf = Biquad::coefficients([1.535_124_859_586_97, -2.691_696_189_406_38, 1.198_392_810_852_85], [-1.690_659_293_182_41, 0.732_480_774_215_85]);
-        let mut high = Biquad::coefficients([1.0, -2.0, 1.0], [-1.990_047_454_833_98, 0.990_072_250_366_21]);
-        let mut total = 0.0;
-        for (i, v) in channel.iter().enumerate() {
-            let y = high.run(shelf.run(f64::from(*v)));
-            total += y * y;
-            sums[i + 1] += total;
-        }
-    }
-    let powers: Vec<f64> = (0..=(size - block) / hop).map(|k| (sums[k * hop + block] - sums[k * hop]) / block as f64).collect();
-    let loud = |p: f64| -0.691 + 10.0 * p.max(1e-20).log10();
-    let above: Vec<f64> = powers.iter().copied().filter(|p| loud(*p) > -70.0).collect();
-    if above.is_empty() {
-        return -120.0;
-    }
-    let gate = loud(above.iter().sum::<f64>() / above.len() as f64) - 10.0;
-    let kept: Vec<f64> = above.into_iter().filter(|p| loud(*p) > gate).collect();
-    loud(kept.iter().sum::<f64>() / kept.len().max(1) as f64)
+/// Loudness in LUFS (ITU-R BS.1770: K-weighted, 400 ms blocks, gated; the ebur128 crate), the way streaming services
+/// measure it. Silence is left out, so a part that plays only in the chorus is measured where it plays.
+fn lufs(channels: &[impl AsRef<[f32]>]) -> f64 {
+    meter(channels, Mode::I).and_then(|m| loudness_of(&m, channels[0].as_ref().len())).ok().filter(|l| l.is_finite()).unwrap_or(-120.0)
+}
+
+// The loudness a meter heard (LUFS, -inf for silence). EBU R128 measures 400 ms blocks, so a shorter sound (a sting)
+// gets the loudness of what is there: the momentary reading (400 ms, the rest silence) brought up to its own length.
+fn loudness_of(heard: &EbuR128, frames: usize) -> Result<f64> {
+    let block = 0.4 * f64::from(RATE);
+    Ok(if (frames as f64) < block { heard.loudness_momentary()? + 10.0 * (block / frames.max(1) as f64).log10() } else { heard.loudness_global()? })
+}
+
+// An EBU R128 meter that has heard the sound (its first two channels).
+fn meter(channels: &[impl AsRef<[f32]>], mode: Mode) -> Result<EbuR128> {
+    let channels: Vec<&[f32]> = channels.iter().take(2).map(AsRef::as_ref).collect();
+    let mut meter = EbuR128::new(channels.len() as u32, RATE, mode)?;
+    meter.add_frames_planar_f32(&channels)?;
+    Ok(meter)
 }
 
 // A gentle compressor (both channels together): `ratio` above `threshold` (linear), with makeup off.
@@ -4714,10 +4681,6 @@ fn part_fx(fx: &PartFxSetting) -> PartFx {
     }
 }
 
-fn amp_names() -> String {
-    AMPS.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ")
-}
-
 // Add an effect to the end of a chain of Web Audio nodes.
 fn link(chain: &mut Vec<Box<dyn AudioNode>>, node: Box<dyn AudioNode>) {
     if let Some(last) = chain.last() {
@@ -4754,19 +4717,14 @@ fn distort(ctx: &OfflineAudioContext, chain: &mut Vec<Box<dyn AudioNode>>, drive
 fn part_effects(channels: &[Vec<f32>], fx: &PartFxSetting, seconds: f64, seed: f64) -> Result<sound::Channels> {
     let effects = part_fx(fx);
     let amp = match effects.amp.as_deref() {
-        Some(name) => Some(&AMPS.iter().find(|(n, _)| *n == name).ok_or_else(|| anyhow!("Unknown amp \"{name}\". Amps: {}", amp_names()))?.1),
+        Some(name) => Some(lookup(AMPS, name).ok_or_else(|| anyhow!("Unknown amp \"{name}\". Amps: {}", names(AMPS).join(", ")))?),
         None => None,
     };
-    if let Some(eq) = &effects.eq {
-        for (band, gain) in [("low", eq.low), ("mid", eq.mid), ("high", eq.high)] {
-            if let Some(gain) = gain.filter(|g| g.abs() > 24.0) {
-                bail!("fx.eq takes \"low\", \"mid\" and \"high\" in dB, from -24 to 24 (got {band}: {}).", js(gain));
-            }
-        }
-    }
-    if let Some(reverb) = effects.reverb.as_deref().filter(|r| sound::room(r).is_none()) {
-        bail!("Unknown reverb \"{reverb}\". Rooms: {}", sound::room_names().join(", "));
-    }
+    // (fx.eq was checked with the score: check_eq.)
+    let room = match effects.reverb.as_deref() {
+        Some(name) => Some(sound::room(name).ok_or_else(|| anyhow!("Unknown reverb \"{name}\". Rooms: {}", sound::room_names().join(", ")))?),
+        None => None,
+    };
     let extra = effects.drive.unwrap_or(0.0).clamp(0.0, 1.0);
     let mut result = sound::render_audio(seconds, |ctx| {
         let mut source = ctx.create_buffer_source();
@@ -4791,13 +4749,13 @@ fn part_effects(channels: &[Vec<f32>], fx: &PartFxSetting, seconds: f64, seed: f
         let destination = ctx.destination();
         let last = chain.last().expect("the sound");
         last.connect(&destination);
-        if let Some(reverb) = effects.reverb.as_deref() {
-            let mut room = ctx.create_convolver();
-            room.set_buffer(sound::audio_buffer(ctx, &space_echo(sound::room(reverb).ok_or_else(|| anyhow!("Unknown reverb \"{reverb}\""))?, seed)));
+        if let Some(room) = room {
+            let mut echo = ctx.create_convolver();
+            echo.set_buffer(sound::audio_buffer(ctx, &space_echo(room, seed)));
             let wet = ctx.create_gain();
             wet.gain().set_value(effects.mix.unwrap_or(0.2) as f32);
-            last.connect(&room);
-            room.connect(&wet);
+            last.connect(&echo);
+            echo.connect(&wet);
             wet.connect(&destination);
         }
         Ok(())
@@ -4856,8 +4814,7 @@ fn part_sound(score: &Score, played: &Played, pan: f64, seconds: f64, palm_mute:
             Source::Synth(kind) => {
                 // A synth keeps its stereo (unison voices spread): the pan moves its balance.
                 let mut stereo = synth(kind, &events, tempo, seconds, seed);
-                let angle = ((side.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::PI) / 4.0;
-                let (left, right) = (angle.cos() * std::f64::consts::SQRT_2, angle.sin() * std::f64::consts::SQRT_2);
+                let (left, right) = pan_gains(side);
                 stereo[0].iter_mut().for_each(|v| *v *= left as f32);
                 stereo[1].iter_mut().for_each(|v| *v *= right as f32);
                 stereo
@@ -4931,10 +4888,14 @@ fn regions(arranged: &Arranged, tempo: f64, size: usize) -> Vec<(usize, usize)> 
     }
 }
 
-// The loudness (LUFS) of a stretch of a sound.
-fn lufs_between(channels: &[Vec<f32>], from: usize, to: usize) -> f64 {
-    let part: Vec<Vec<f32>> = channels.iter().map(|c| c[from.min(c.len())..to.min(c.len())].to_vec()).collect();
-    lufs(&part)
+// Samples from..to of a sound.
+fn stretch(channels: &[Vec<f32>], from: usize, to: usize) -> sound::Channels {
+    channels.iter().map(|c| c[from.min(c.len())..to.min(c.len())].to_vec()).collect()
+}
+
+// Left and right as one channel.
+fn mono_mix(channels: &[Vec<f32>]) -> Vec<f32> {
+    channels[0].iter().zip(&channels[1]).map(|(l, r)| (l + r) / 2.0).collect()
 }
 
 // A gain per section, gliding over 80 ms at each change (as section_dynamics does).
@@ -4979,8 +4940,7 @@ fn lift_melodies(stems: &mut [Stem], score: &Score, arranged: &Arranged, tempo: 
 // How far a melody sits over (+) or under (-) the band in a stretch, the way review --stems hears it: the median,
 // over the 400 ms blocks where the melody plays, of its level against the band's. None where it does not play.
 fn melody_gap(lead: &[Vec<f32>], band: &[Vec<f32>], from: usize, to: usize) -> Option<f64> {
-    let slice = |c: &[Vec<f32>]| -> Vec<Vec<f32>> { c.iter().map(|ch| ch[from.min(ch.len())..to.min(ch.len())].to_vec()).collect() };
-    let (lead, band) = (block_levels(&slice(lead)), block_levels(&slice(band)));
+    let (lead, band) = (block_levels(&stretch(lead, from, to)), block_levels(&stretch(band, from, to)));
     let top = lead.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     if top < -100.0 {
         return None;
@@ -5148,6 +5108,10 @@ fn duck_under(music: &mut [Vec<f32>], kicks: &[f64], db: f64, tempo: f64) {
     }
 }
 
+/// Changes whenever compose makes a different sound from the same score, so movies do not reuse music they cached
+/// before (2: the master in memory instead of FFmpeg's).
+pub const COMPOSE_VERSION: u32 = 2;
+
 /// Play a score.json into a sound (.wav/.mp3) or write its .mid. stems: also save each part in this folder.
 /// Answers what was made: `beats`, `seconds` (the music) and `duration` (with the tail), each stem's measured
 /// `balance` (its loudness in the mix against the drums, over the song and per section), how wet the `space` sits,
@@ -5156,7 +5120,7 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
     let stems = stems.filter(|folder| !folder.is_empty());
     let mut raw = read_json(score_file)?;
     let lint = lint_keys(&raw);
-    let midi_only = Regex::new(r"(?i)\.midi?$")?.is_match(output);
+    let midi_only = has_extension(output, &["mid", "midi"]);
     if midi_only {
         // A .mid file is just the notes: the master and the part effects are not used, so they are not checked
         // (an amp still says which guitar program a plucked part is).
@@ -5184,7 +5148,7 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
         result["advice"] = json!(advice);
     }
     if midi_only {
-        std::fs::write(output, score_to_midi(&score, &MidiOptions::default())?.midi)?;
+        std::fs::write(output, midi_of(&score, &arranged)?.midi)?;
         return answer(result);
     }
     // The musical length plus the tail, where the final chord and the space ring out, then mastered.
@@ -5245,19 +5209,24 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
             *v *= s;
         }
     }
-    // The balance as heard: each stem's loudness after the dynamics, the ducking and the ending, where it plays.
-    let levels: Vec<(String, f64)> = parts.iter().map(|s| (s.name.clone(), lufs(&s.channels))).collect();
+    // The balance as heard: each stem's loudness after the dynamics, the ducking and the ending, where it plays, in
+    // the song and in each section (the stems measured side by side on rayon's threads, one per core).
+    let sections = if arranged.spans.is_some() { regions(&arranged, tempo, size) } else { Vec::new() };
+    let measured: Vec<(f64, Vec<f64>)> = parts
+        .par_iter()
+        .map(|stem| (lufs(&stem.channels), sections.iter().map(|&(from, to)| lufs(&stem.channels.iter().map(|c| &c[from.min(c.len())..to.min(c.len())]).collect::<Vec<_>>())).collect()))
+        .collect();
+    let levels: Vec<(String, f64)> = parts.iter().zip(&measured).map(|(s, (level, _))| (s.name.clone(), *level)).collect();
     let reference = levels.iter().find(|(name, _)| name == "drums").map(|(_, l)| *l).unwrap_or_else(|| levels.iter().map(|(_, l)| *l).fold(-120.0, f64::max));
     let balance: Map<String, Value> = levels.iter().filter(|(_, l)| *l > -70.0).map(|(name, l)| (name.clone(), json!(round_to(l - reference, 1)))).collect();
     result["balance"] = json!(balance);
     if let Some(spans) = &arranged.spans {
         let mut by_section = Map::new();
-        for (span, (from, to)) in spans.iter().zip(regions(&arranged, tempo, size)) {
+        for (k, span) in spans.iter().enumerate() {
             let mut here = Map::new();
-            for stem in &parts {
-                let level = lufs_between(&stem.channels, from, to);
-                if level > -70.0 {
-                    here.insert(stem.name.clone(), json!(round_to(level - reference, 1)));
+            for (stem, (_, in_sections)) in parts.iter().zip(&measured) {
+                if in_sections[k] > -70.0 {
+                    here.insert(stem.name.clone(), json!(round_to(in_sections[k] - reference, 1)));
                 }
             }
             let mut name = span.name.clone();
@@ -5281,12 +5250,12 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
     let level = lufs(&channels);
     let gain = if level > -90.0 { 10f64.powf((-20.0 - level) / 20.0) } else { 1.0 };
     scale(&mut channels, gain);
-    with_temp_dir(|folder| {
-        let raw = file_in(folder, "raw.wav");
-        sound::write_wav(&raw, &channels, RATE)?;
-        match &master {
-            Some(master) => master_mix(&raw, output, master, folder),
-            None => sound::normalize(&raw, output).map(|_| ()),
+    with_temp_dir(|folder| match &master {
+        Some(master) => master_mix(&channels, output, master, folder),
+        None => {
+            let raw = file_in(folder, "raw.wav");
+            sound::write_wav(&raw, &channels, RATE)?;
+            sound::normalize(&raw, output).map(|_| ())
         }
     })?;
     if let Some(folder) = stems {
@@ -5337,7 +5306,7 @@ fn risers(score: &Score, seconds: f64) -> Result<Option<sound::Channels>> {
         let length = end.min(js_round(bars * beats_per_bar * seconds_per_beat * rate) as usize);
         for channel in out.iter_mut() {
             let (mut low, mut band) = (0.0, 0.0); // a simple resonant filter (state variable), swept from 300 Hz up to 9 kHz
-            let mut high_pass = Biquad::new("highpass", 3500.0, 0.7, 0.0);
+            let mut high_pass = biquad_filter("highpass", 3500.0, 0.7, 0.0);
             for i in 0..length {
                 let t = i as f64 / length as f64;
                 let fade = 1f64.min((length - i) as f64 / (0.005 * rate)); // 5 ms off at the very end, no click
@@ -5367,7 +5336,7 @@ fn risers(score: &Score, seconds: f64) -> Result<Option<sound::Channels>> {
 // The score's "master" as written: a preset name, a preset with tweaks ({"preset": "edm", "duck": 8}), or false (none).
 // Checked from the JSON itself, so a wrong tweak is explained rather than refused by the score's types.
 fn check_master(master: &Value) -> Result<()> {
-    let names: Vec<&str> = MASTERS.iter().map(|(name, _)| *name).collect();
+    let presets = names(MASTERS);
     let (preset, tweaks) = match master {
         Value::String(preset) => (Value::String(preset.clone()), Map::new()),
         Value::Object(fields) => {
@@ -5376,12 +5345,18 @@ fn check_master(master: &Value) -> Result<()> {
         }
         _ => return Ok(()), // false (none), or missing (balanced)
     };
-    if !preset.as_str().is_some_and(|p| names.contains(&p)) {
-        bail!("Unknown master \"{}\". Presets: {}, or false for none.", js_value(&preset), names.join(", "));
+    if !preset.as_str().is_some_and(|p| presets.contains(&p)) {
+        bail!("Unknown master \"{}\". Presets: {}, or false for none.", js_value(&preset), presets.join(", "));
     }
     for (key, value) in &tweaks {
         if !["duck", "ratio", "threshold", "low", "high", "lufs"].contains(&key.as_str()) || !value.is_number() {
             bail!("master takes \"preset\" and the numbers duck, ratio, threshold, low, high, lufs (got {key}).");
+        }
+        // FFmpeg's ranges, from when acompressor and loudnorm made the master.
+        if let Some((_, low, high)) = [("ratio", 1.0, 20.0), ("threshold", -60.0, 0.0), ("lufs", -70.0, -5.0)].into_iter().find(|(name, ..)| name == key)
+            && !(low..=high).contains(&value.as_f64().unwrap_or(f64::NAN))
+        {
+            bail!("master {key} is from {low} to {high} (got {}).", js_value(value));
         }
     }
     Ok(())
@@ -5395,9 +5370,8 @@ fn master_settings(master: Option<&MasterSetting>) -> Result<Option<Master>> {
         Some(MasterSetting::Tweaks(tweaks)) => (tweaks.preset.as_deref().unwrap_or("balanced"), tweaks.clone()),
         Some(MasterSetting::Off(true)) | None => ("balanced", MasterTweaks::default()),
     };
-    let Some((_, base)) = MASTERS.iter().find(|(name, _)| *name == preset) else {
-        let names: Vec<&str> = MASTERS.iter().map(|(name, _)| *name).collect();
-        bail!("Unknown master \"{preset}\". Presets: {}, or false for none.", names.join(", "));
+    let Some(base) = lookup(MASTERS, preset) else {
+        bail!("Unknown master \"{preset}\". Presets: {}, or false for none.", names(MASTERS).join(", "));
     };
     Ok(Some(Master {
         duck: tweaks.duck.unwrap_or(base.duck),
@@ -5421,38 +5395,167 @@ fn check_eq(score: &Value) -> Result<()> {
     Ok(())
 }
 
-// Glue, tone and loudness: shelves, a slow compressor, then a limiter that runs at 4× the sample rate
-// (so peaks between samples are caught too) and brings the song to the target loudness.
-fn master_mix(raw: &str, output: &str, master: &Master, folder: &Path) -> Result<()> {
-    let glued = file_in(folder, "glued.wav");
-    let tone = [
-        format!("lowshelf=g={}:f=100:w=0.7", js(master.low)),
-        format!("highshelf=g={}:f=8000:w=0.7", js(master.high)),
-        format!("acompressor=threshold={}:ratio={}:attack=30:release=250:knee=4:detection=rms", 10f64.powf(master.threshold / 20.0), js(master.ratio)),
-    ];
-    ffmpeg(&strings!["-i", raw, "-af", tone.join(","), "-c:a", "pcm_f32le", &glued])?; // 32-bit float: nothing clips before the limiter
-    // The limiter takes off a little loudness when it works, so measure and correct. Its ceiling is a sample peak at
-    // 4x the rate; the true peak of the finished file (after the resample, or an mp3 encode) can still land a little
-    // over -1 dB, so the ceiling comes down until it does not.
-    let mut gain = master.lufs - listen::loudness(&glued)?.lufs;
-    let mut ceiling = -1.2;
-    for _ in 0..4 {
-        let limit = format!("volume={}dB,aresample=192000,alimiter=limit={}:attack=2:release=60:level=false,aresample=48000", to_fixed(gain, 2), 10f64.powf(ceiling / 20.0));
-        ffmpeg(&strings!["-i", &glued, "-af", limit, output])?;
-        let level = listen::loudness(output)?;
-        let off = master.lufs - level.lufs;
-        let over = level.peak + 1.0;
-        if off.abs() < 0.4 && over <= 0.0 {
+// Glue, tone and loudness, in memory: shelves, a slow compressor, then a limiter that runs at 4x the sample rate (so
+// peaks between samples are caught too) and brings the song to the target loudness. FFmpeg only encodes what is not a
+// .wav (.mp3, .m4a ...).
+fn master_mix(mix: &[Vec<f32>], output: &str, master: &Master, folder: &Path) -> Result<()> {
+    let mut glued = mix.to_vec();
+    eq(&mut glued, &[("lowshelf", 100.0, 0.7, master.low), ("highshelf", 8000.0, 0.7, master.high)]);
+    master_compress(&mut glued, master.threshold, master.ratio);
+    // What the limited sound must measure: the master's loudness, true peaks under -1.2 dB on this meter (the ebur128
+    // crate), since FFmpeg's ebur128 (listen loudness) reads them up to 0.2 dB higher and must stay under -1 dB. An
+    // encode (.mp3, .m4a ...) changes both a little (an mp3 is about 0.4 LU quieter), so the encoded file is measured;
+    // only a miss of 0.5 LU or a true peak over the aim is encoded again, since each encode takes seconds.
+    const PEAK: f64 = -1.2;
+    let write = |sound: &[Vec<f32>]| -> Result<bool> {
+        if has_extension(output, &["wav"]) {
+            sound::write_wav_16(output, sound, RATE)?;
+            return Ok(false);
+        }
+        let wav = file_in(folder, "mastered.wav");
+        sound::write_wav(&wav, sound, RATE)?;
+        ffmpeg(&strings!["-i", wav, output])?;
+        Ok(true)
+    };
+    // Silence (parts at volume 0, notes that never sound) has no loudness to aim at: it is written as it is.
+    let level = lufs(&glued);
+    if level <= -90.0 {
+        return write(&glued).map(|_| ());
+    }
+    let (mut aim, mut start) = ((master.lufs, PEAK), (master.lufs - level, PEAK + 0.6));
+    for _ in 0..3 {
+        let (limited, gain, ceiling) = settle(&glued, aim, start)?;
+        if !write(&limited)? {
+            return Ok(());
+        }
+        let decoded = sound::decode(output, 0.0, None)?;
+        let heard = meter(&decoded, Mode::I | Mode::TRUE_PEAK)?;
+        let (off, over) = (master.lufs - loudness_of(&heard, decoded[0].len())?, true_peak(&heard)? - PEAK);
+        if off.abs() < 0.5 && over <= 0.0 {
             break;
         }
-        if over > 0.0 {
-            ceiling -= over + 0.1;
-        }
-        if off.abs() >= 0.4 {
-            gain += off;
-        }
+        aim = (aim.0 + off, if over > 0.0 { aim.1 - over - 0.05 } else { aim.1 });
+        start = (gain, ceiling);
     }
     Ok(())
+}
+
+// Limit the glued mix until it measures `aim` (LUFS within 0.1 LU, true peak under it in dB; at most 5 tries),
+// starting from (gain, ceiling) in dB. The limiter takes off loudness when it works, so the gain is corrected by a
+// secant step (the loudness the last change of gain gave); it keeps 10% (0.8 dB) of headroom under its ceiling, and
+// the true peak after the resample can still land over the aim, so the ceiling comes down until it does not. Out of
+// tries, a sound still over is turned down until it is under. Answers the sound and the gain and ceiling.
+fn settle(glued: &[Vec<f32>], (lufs, peak): (f64, f64), start: (f64, f64)) -> Result<(sound::Channels, f64, f64)> {
+    let ((mut gain, mut ceiling), mut tries, mut slope) = (start, 0, 1.0);
+    let mut last: Option<(f64, f64, f64)> = None; // the last try's gain, ceiling and loudness
+    loop {
+        tries += 1;
+        let mut limited = limit(glued, gain, ceiling)?;
+        let heard = meter(&limited, Mode::I | Mode::TRUE_PEAK)?;
+        let (loudness, over) = (loudness_of(&heard, limited[0].len())?, true_peak(&heard)? - peak);
+        let off = lufs - loudness;
+        if !off.is_finite() || !over.is_finite() {
+            bail!("The master could not measure the mix (loudness off by {off} LU, true peak {over} dB over).");
+        }
+        if (off.abs() < 0.1 && over <= 0.0) || tries == 5 {
+            if over > 0.0 {
+                scale(&mut limited, 10f64.powf(-(over + 0.01) / 20.0)); // a true peak goes down with the gain
+            }
+            return Ok((limited, gain, ceiling));
+        }
+        if let Some((g, c, l)) = last
+            && c == ceiling
+            && g != gain
+        {
+            slope = ((loudness - l) / (gain - g)).clamp(0.2, 1.0);
+        }
+        last = Some((gain, ceiling, loudness));
+        if over > 0.0 {
+            ceiling -= over + 0.05;
+        }
+        if off.abs() >= 0.1 {
+            gain += off / slope;
+        }
+    }
+}
+
+// The true peak (dBTP) a meter heard, the louder channel.
+fn true_peak(heard: &EbuR128) -> Result<f64> {
+    Ok(20.0 * heard.true_peak(0)?.max(heard.true_peak(1)?).log10())
+}
+
+// The master's glue: FFmpeg's acompressor as the master has always used it (RMS of both channels, 30 ms attack,
+// 250 ms release, a soft knee 12 dB wide), `ratio` above `threshold` dB. No maintained crate has this one.
+fn master_compress(channels: &mut [Vec<f32>], threshold: f64, ratio: f64) {
+    let rate = f64::from(RATE);
+    let (attack, release) = (4.0 / (0.03 * rate), 4.0 / (0.25 * rate));
+    let knee = 2.0; // the square root of FFmpeg's knee=4: the knee runs from threshold / 2 to threshold * 2
+    let (threshold, log_threshold) = (10f64.powf(threshold / 20.0), threshold / 20.0 * std::f64::consts::LN_10);
+    let (start, stop) = ((threshold / knee).ln(), (threshold * knee).ln());
+    let squashed_stop = (stop - log_threshold) / ratio + log_threshold;
+    let mut power = 0.0;
+    for i in 0..channels[0].len() {
+        let level = (f64::from(channels[0][i]).abs() + f64::from(channels[1][i]).abs()) / 2.0;
+        power += (level * level - power) * if level * level > power { attack } else { release };
+        if power <= (threshold / knee).powi(2) {
+            continue;
+        }
+        let x = 0.5 * power.ln();
+        let y = if x < stop {
+            // Inside the knee: a Hermite curve from no compression to `ratio`.
+            let (width, t) = (stop - start, (x - start) / (stop - start));
+            let (m0, m1) = (width, width / ratio);
+            (2.0 * start + m0 - 2.0 * squashed_stop + m1) * t.powi(3) + (-3.0 * start - 2.0 * m0 + 3.0 * squashed_stop - m1) * t * t + m0 * t + start
+        } else {
+            (x - log_threshold) / ratio + log_threshold
+        };
+        let gain = (y - x).exp() as f32;
+        channels[0][i] *= gain;
+        channels[1][i] *= gain;
+    }
+}
+
+// Turn a stereo sound up by `gain` dB and hold its peaks under `ceiling` dB: fundsp's look-ahead limiter (2 ms attack,
+// 60 ms release) at 4x the sample rate, where rubato takes it and back. Block by block, so the sound is never all in
+// memory at 192 kHz; the delays are taken off, so it stays in time.
+fn limit(channels: &[Vec<f32>], gain: f64, ceiling: f64) -> Result<sound::Channels> {
+    use fundsp::audionode::AudioNode as _;
+    use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
+    use rubato::{Fft, FixedSync, Resampler};
+    const BLOCK: usize = 1024;
+    let rate = RATE as usize;
+    let mut up = Fft::<f32>::new(rate, 4 * rate, BLOCK, 1, 2, FixedSync::Input)?;
+    let mut down = Fft::<f32>::new(4 * rate, rate, 4 * BLOCK, 1, 2, FixedSync::Input)?;
+    let mut limiter = fundsp::dynamics::Limiter::<fundsp::typenum::U2>::new(4.0 * f64::from(RATE), 0.002, 0.06);
+    let lookahead = (0.002 * 4.0 * f64::from(RATE)).round() as usize;
+    let delay = (up.output_delay() + lookahead) / 4 + down.output_delay();
+    let ceiling = 10f32.powf(ceiling as f32 / 20.0);
+    let gain = 10f32.powf(gain as f32 / 20.0) / ceiling; // the limiter holds peaks under 1
+    let size = channels[0].len();
+    let (mut low, mut high) = (vec![vec![0f32; BLOCK]; 2], vec![vec![0f32; 4 * BLOCK]; 2]);
+    let mut out: sound::Channels = (0..2).map(|_| Vec::with_capacity(size + delay + BLOCK)).collect();
+    for start in (0..size + delay).step_by(BLOCK) {
+        for (block, channel) in low.iter_mut().zip(channels) {
+            for (i, v) in block.iter_mut().enumerate() {
+                *v = channel.get(start + i).map_or(0.0, |x| x * gain);
+            }
+        }
+        up.process_into_buffer(&SequentialSliceOfVecs::new(&low, 2, BLOCK)?, &mut SequentialSliceOfVecs::new_mut(&mut high, 2, 4 * BLOCK)?, None)?;
+        let (left, right) = high.split_at_mut(1);
+        for (l, r) in left[0].iter_mut().zip(right[0].iter_mut()) {
+            let frame = limiter.tick(&[*l, *r].into());
+            (*l, *r) = (frame[0] * ceiling, frame[1] * ceiling);
+        }
+        down.process_into_buffer(&SequentialSliceOfVecs::new(&high, 2, 4 * BLOCK)?, &mut SequentialSliceOfVecs::new_mut(&mut low, 2, BLOCK)?, None)?;
+        for (channel, block) in out.iter_mut().zip(&low) {
+            channel.extend_from_slice(block);
+        }
+    }
+    for channel in out.iter_mut() {
+        channel.drain(..delay);
+        channel.truncate(size);
+    }
+    Ok(out)
 }
 
 
@@ -5486,61 +5589,13 @@ impl Issue {
 }
 
 // The score from its JSON. A value of the wrong type is explained with its path ("sections[0].energy: invalid
-// type: string "high", expected f64"): serde names the type, so the key that fails is found by leaving keys out.
+// type: string "high", expected f64").
 fn score_from(file: &str, raw: Value) -> Result<Score> {
-    match serde_json::from_value::<Score>(raw.clone()) {
-        Ok(score) => Ok(score),
-        Err(error) => {
-            let path = error_path(&raw).map(|p| format!("{p}: ")).unwrap_or_default();
-            bail!("{file}: {path}{error}")
-        }
-    }
-}
-
-// The key whose value a score cannot read: the first one without which it reads (inside tracks, sections and
-// objects, the field).
-fn error_path(raw: &Value) -> Option<String> {
-    let reads = |v: &Value| serde_json::from_value::<Score>(v.clone()).is_ok();
-    let without = |path: &[&str], n: Option<usize>, field: &str| -> Value {
-        let mut copy = raw.clone();
-        let mut at = &mut copy;
-        for key in path {
-            at = &mut at[*key];
-        }
-        if let Some(n) = n {
-            at = &mut at[n];
-        }
-        if let Some(fields) = at.as_object_mut() {
-            fields.shift_remove(field);
-        }
-        copy
-    };
-    for (key, value) in raw.as_object()? {
-        if !reads(&without(&[], None, key)) {
-            continue;
-        }
-        match value {
-            Value::Array(items) => {
-                for (n, item) in items.iter().enumerate() {
-                    for field in item.as_object().into_iter().flatten().map(|(f, _)| f) {
-                        if reads(&without(&[key], Some(n), field)) {
-                            return Some(format!("{key}[{n}].{field}"));
-                        }
-                    }
-                }
-            }
-            Value::Object(fields) => {
-                for field in fields.keys() {
-                    if reads(&without(&[key], None, field)) {
-                        return Some(format!("{key}.{field}"));
-                    }
-                }
-            }
-            _ => {}
-        }
-        return Some(key.clone());
-    }
-    None
+    serde_path_to_error::deserialize(raw).map_err(|error| {
+        let path = error.path().to_string();
+        let path = if path == "." { String::new() } else { format!("{path}: ") };
+        anyhow!("{file}: {path}{}", error.inner())
+    })
 }
 
 // Keys a score does not know (usually a typo: "volum", "melodie"), with their JSON path.
@@ -6382,7 +6437,8 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     let mut music: Vec<(String, String)> = Vec::new();
     let file = serde_json::to_string(input)?;
     let channels = sound::decode(input, 0.0, None)?;
-    let length = channels[0].len() as f64 / f64::from(RATE);
+    let mono = mono_mix(&channels);
+    let length = mono.len() as f64 / f64::from(RATE);
     if length < 3.0 {
         bail!("A review needs at least 3 seconds of sound.");
     }
@@ -6402,7 +6458,7 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     }
 
     // Tonal balance, against the reference (or a typical mix of the genre).
-    let measured_bands = sound::band_levels(&sound::mono_of(input)?, RATE)?;
+    let measured_bands = sound::band_levels(&mono, RATE)?;
     let off = |from: usize, to: usize| (from..=to).map(|k| measured_bands[k] - target[k]).sum::<f64>() / (to - from + 1) as f64;
     // The low end is 63-125 Hz: music without a sub (a piano ballad, a string quartet) is not "thin" for an empty 31 Hz.
     let (low, mud, presence, air) = (off(1, 2), off(3, 4), off(6, 7), off(8, 9));
@@ -6432,22 +6488,20 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     }
 
     // Stereo width: how alike the left and right sides are (1 = the same, mono).
-    if channels.len() > 1 {
-        let (mut both, mut left, mut right) = (0f64, 0f64, 0f64);
-        for i in (0..channels[0].len()).step_by(4) {
-            let (l, r) = (f64::from(channels[0][i]), f64::from(channels[1][i]));
-            both += l * r;
-            left += l * l;
-            right += r * r;
-        }
-        let alike = both / (left * right + 1e-12).sqrt();
-        measured.insert("width".into(), json!(round_to(alike, 2)));
-        if alike > 0.97 {
-            mix.push(("mono: left and right are the same, so it sounds small".into(), "pan parts apart (\"pan\": -0.4 / 0.4), \"double\": true on guitars or keys, or more \"space\"".into()));
-        }
-        if alike < 0.2 {
-            mix.push(("very wide or out of phase: it may sound hollow, and parts vanish on a phone speaker".into(), "pan parts closer to the middle; keep bass and kick centred".into()));
-        }
+    let (mut both, mut left, mut right) = (0f64, 0f64, 0f64);
+    for i in (0..channels[0].len()).step_by(4) {
+        let (l, r) = (f64::from(channels[0][i]), f64::from(channels[1][i]));
+        both += l * r;
+        left += l * l;
+        right += r * r;
+    }
+    let alike = both / (left * right + 1e-12).sqrt();
+    measured.insert("width".into(), json!(round_to(alike, 2)));
+    if alike > 0.97 {
+        mix.push(("mono: left and right are the same, so it sounds small".into(), "pan parts apart (\"pan\": -0.4 / 0.4), \"double\": true on guitars or keys, or more \"space\"".into()));
+    }
+    if alike < 0.2 {
+        mix.push(("very wide or out of phase: it may sound hollow, and parts vanish on a phone speaker".into(), "pan parts closer to the middle; keep bass and kick centred".into()));
     }
 
     // Energy over the song (2-second steps): does it build and drop, or stay the same all the way?
@@ -6480,7 +6534,6 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
     }
 
     // Harmony: the same short progression all the way through (the loop that makes music sound generated).
-    let mono: Vec<f32> = channels[0].iter().zip(channels.get(1).unwrap_or(&channels[0])).map(|(l, r)| (l + r) / 2.0).collect();
     if length >= 30.0
         && let Ok(beats) = listen::beats(input, 4)
         && beats.downbeats.len() >= 16
@@ -6550,8 +6603,8 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
             let size = loaded.iter().map(|(_, c)| c[0].len()).max().unwrap_or(0);
             let mut out = vec![0f32; size];
             for (_, c) in loaded.iter().filter(|(r, _)| roles.contains(&r.as_str())) {
-                for (i, (l, r)) in c[0].iter().zip(c.get(1).unwrap_or(&c[0])).enumerate() {
-                    out[i] += (l + r) / 2.0;
+                for (sum, v) in out.iter_mut().zip(mono_mix(c)) {
+                    *sum += v;
                 }
             }
             out
@@ -6624,7 +6677,7 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
         // Tuning of single-line parts (lead, counter, bass).
         let mut cents = Vec::new();
         for (_, c) in loaded.iter().filter(|(r, _)| ["lead", "counter", "bass"].contains(&r.as_str())) {
-            let mono: Vec<f32> = c[0].iter().zip(&c[1]).map(|(l, r)| (l + r) / 2.0).collect();
+            let mono = mono_mix(c);
             let frame = 4096;
             let mut at = 0;
             while at + frame <= mono.len() {
@@ -6650,9 +6703,9 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
             && !genre.is_some_and(|g| g.0 == "jazz")
         {
             let low = |c: &sound::Channels| -> Vec<f32> {
-                let mut mono = vec![c[0].iter().zip(&c[1]).map(|(l, r)| (l + r) / 2.0).collect::<Vec<f32>>()];
-                eq(&mut mono, &[("lowpass", 150.0, 0.7, 0.0), ("lowpass", 150.0, 0.7, 0.0)]);
-                mono.remove(0)
+                let mut low = vec![mono_mix(c)];
+                eq(&mut low, &[("lowpass", 150.0, 0.7, 0.0), ("lowpass", 150.0, 0.7, 0.0)]);
+                low.remove(0)
             };
             let kicks = onsets_of(&low(d));
             let notes = onsets_of(&low(b));
@@ -6709,18 +6762,18 @@ pub fn instruments() -> Result<Answer> {
     let masters: Map<String, Value> = MASTERS.iter().map(|(name, master)| (name.to_string(), json!(master))).collect();
     let synths: Map<String, Value> = SYNTHS.iter().map(|(name, what)| (format!("synth:{name}"), json!(what))).collect();
     answer(json!({
-        "aliases": INSTRUMENT_ALIASES.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "aliases": names(INSTRUMENT_ALIASES),
         "instruments": instruments,
         "synths": synths,
-        "roles": ROLES.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-        "drums": DRUM_SOUNDS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-        "kits": KITS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "roles": names(ROLES),
+        "drums": names(DRUM_SOUNDS),
+        "kits": names(KITS),
         "drumStyles": DRUM_STYLES.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
         "rhythms": rhythm_names(),
-        "voicings": VOICINGS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "voicings": names(VOICINGS),
         "chords": CHORD_SHAPES.iter().map(|(shape, _)| format!("C{shape}")).collect::<Vec<_>>(),
         "keys": MODES.iter().map(|(name, _)| format!("A {name}")).collect::<Vec<_>>(),
-        "amps": AMPS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "amps": names(AMPS),
         "reverbs": sound::room_names(),
         "feels": FEELS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
         "into": INTOS,
@@ -6987,13 +7040,12 @@ fn splice(original: &str, new: &str, start: f64, end: f64, output: &str) -> Resu
     let fade = 0.25 * rate;
     let (from, to) = ((start * rate) as usize, (end * rate) as usize);
     // Level: compare the two around the edges, where both have the same music.
-    let around = |c: &sound::Channels, a: usize, b: usize| -> f64 { rms(&c.iter().map(|ch| ch[a.min(ch.len())..b.min(ch.len())].to_vec()).collect::<Vec<_>>()) };
     let span = (1.5 * rate) as usize;
     let edges = [(from.saturating_sub(span), from), (to, to + span)];
     let (mut a, mut b) = (0.0, 0.0);
     for (x, y) in edges {
-        a += around(&old, x, y);
-        b += around(&take, x, y);
+        a += rms(&stretch(&old, x, y));
+        b += rms(&stretch(&take, x, y));
     }
     let gain = if b > 1e-9 && a > 1e-9 { (a / b).clamp(0.25, 4.0) } else { 1.0 };
     let mut out = old.clone();
@@ -7092,26 +7144,25 @@ pub fn commands() -> Commands {
         ),
         (
             "starters",
-            Command::new(format!("starters  → a finished starting score for each genre ({})", STARTER_NAMES.join(", ")), |_| {
-                let list: Vec<Value> = starters().iter().map(|(name, s)| json!({ "name": name, "description": s.description })).collect();
+            Command::new(format!("starters  → a finished starting score for each genre ({})", starter_names().join(", ")), |_| {
+                let list: Vec<Value> = STARTER_SCORES.iter().map(|(name, (description, _, score))| json!({ "name": name, "description": starter_description(description, score) })).collect();
                 answer(json!({ "starters": list }))
             }),
         ),
         (
             "starter",
-            Command::new(format!("starter <{}> <score.json>  (writes a starting score to change and compose)", STARTER_NAMES.join("|")), |a| {
+            Command::new(format!("starter <{}> <score.json>  (writes a starting score to change and compose)", starter_names().join("|")), |a| {
                 let (name, output) = (a.arg(0), a.arg(1));
-                let Some(starter) = starters().get(name) else {
-                    bail!("Unknown starter \"{name}\". Starters: {}", starters().keys().copied().collect::<Vec<_>>().join(", "));
+                let Some((description, notes, score)) = STARTER_SCORES.get(name) else {
+                    bail!("Unknown starter \"{name}\". Starters: {}", starter_names().join(", "));
                 };
                 if output.is_empty() {
                     bail!("Give the score file to write, e.g. starter pop score.json");
                 }
-                // The score as written above (its keys in this order), indented by 2 spaces.
-                let score = STARTER_SCORES.get(name).map(|(_, _, score)| score.clone()).unwrap_or_else(|| json!(starter.score));
-                std::fs::write(output, json_pretty(&score))?;
+                // The score as written below (its keys in this order), indented by 2 spaces.
+                std::fs::write(output, json_pretty(score))?;
                 let next = format!("{CLI} music compose {} song.wav", serde_json::to_string(output)?);
-                answer(json!({ "output": output, "description": starter.description, "notes": starter.notes, "next": next }))
+                answer(json!({ "output": output, "description": starter_description(description, score), "notes": notes, "next": next }))
             }),
         ),
         (
@@ -7715,33 +7766,14 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
     ])
 });
 
-/// A starting score for a genre: what it is, what makes it work (notes), and the score.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Starter {
-    pub description: String,
-    pub notes: String,
-    pub score: Score,
+fn starter_names() -> Vec<&'static str> {
+    STARTER_SCORES.keys().copied().collect()
 }
 
-/// The starter names, in order (the usage line lists them).
-pub const STARTER_NAMES: &[&str] = &[
-    "pop", "lofi", "edm", "jazz", "rock", "cinematic", "hiphop", "folk", "orchestral", "ambient", "rnb", "trap", "house", "synthwave", "funk", "ballad",
-    "corporate", "dnb",
-];
-
-/// The starter scores by genre. Each description ends with its real tempo and length.
-pub fn starters() -> &'static IndexMap<&'static str, Starter> {
-    static STARTERS: LazyLock<IndexMap<&'static str, Starter>> = LazyLock::new(|| {
-        STARTER_SCORES
-            .iter()
-            .map(|(name, (description, notes, score))| {
-                let score: Score = serde_json::from_value(score.clone()).expect("a starter score is a score");
-                let tempo = score.tempo.unwrap_or(120.0);
-                let beats: f64 = score.sections.iter().flatten().map(|s| s.bars).sum::<f64>() * score.beats_per_bar.unwrap_or(4.0);
-                let description = format!("{description} ({} BPM, {} s)", js(tempo), js((beats * 60.0 / tempo).round()));
-                (*name, Starter { description, notes: notes.to_string(), score })
-            })
-            .collect()
-    });
-    &STARTERS
+// A starter's description, ending with its real tempo and length.
+fn starter_description(description: &str, score: &Value) -> String {
+    let score: Score = serde_json::from_value(score.clone()).expect("a starter score is a score");
+    let tempo = score.tempo.unwrap_or(120.0);
+    let beats: f64 = score.sections.iter().flatten().map(|s| s.bars).sum::<f64>() * score.beats_per_bar.unwrap_or(4.0);
+    format!("{description} ({} BPM, {} s)", js(tempo), js((beats * 60.0 / tempo).round()))
 }

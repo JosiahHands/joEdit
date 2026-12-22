@@ -1,6 +1,7 @@
 //! joEdit: one entry point for every tool.
 //! Usage: joedit <area> <command> ...   (areas: picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d)
 //!        joedit doctor | setup | check <file> | packs | install <add-on, model, asset or pack> | bench | jobs | update
+//!        joedit --version  (joEdit X.Y.Z)
 //!        joedit            (lists every command)
 //! This file also holds the top-level commands: doctor, setup, check, bench, jobs and update.
 //! It is the program, and also the library's `joedit::cli` module (movie render uses `check`).
@@ -422,6 +423,19 @@ pub fn update(check: bool) -> Result<Answer> {
     if is_source_checkout() {
         bail!("This is a source checkout: update with `git pull` and `cargo build --release`.");
     }
+    // The program's real path (not a link to it), read now: after the swap, Linux names the running (deleted)
+    // program "joedit.old (deleted)".
+    let exe = std::env::current_exe()?;
+    let exe = dunce::canonicalize(&exe).unwrap_or(exe);
+    // A program that installed this joEdit and keeps it at the version it needs says so in managed-by.json next to
+    // it ({"name": "Core Editor", "update": "core-editor update"}): it does the updates.
+    let managed = exe.with_file_name("managed-by.json");
+    if !check && managed.exists() {
+        let host = read_json(&path_string(&managed)).unwrap_or_default();
+        let name = host["name"].as_str().unwrap_or("another program");
+        let how = host["update"].as_str().map(|command| format!("run `{command}`")).unwrap_or_else(|| format!("update it through {name}"));
+        bail!("This joEdit is managed by {name}, which keeps it at the version it needs: to update, {how}.");
+    }
     let latest = latest_release()?;
     let available = is_newer_version(&latest, VERSION);
     if check {
@@ -431,10 +445,6 @@ pub fn update(check: bool) -> Result<Answer> {
         return answer(json!({ "from": VERSION, "to": VERSION, "updated": false, "changedPacks": [], "note": format!("joEdit {VERSION} is the newest release.") }));
     }
     let Some(zip_name) = release_zip() else { bail!("There is no joEdit release for {} {}.", platform(), arch()) };
-    // The program's real path (not a link to it), read now: after the swap, Linux names the running (deleted)
-    // program "joedit.old (deleted)".
-    let exe = std::env::current_exe()?;
-    let exe = dunce::canonicalize(&exe).unwrap_or(exe);
     {
         // One install or update at a time (install.sh and install.ps1 take the same lock), held until the swap is
         // done and let go before setup (which takes it for each add-on it installs).
@@ -485,7 +495,6 @@ fn download_and_swap(latest: &str, zip_name: &str, work: &Path, exe: &Path) -> (
         if !new.join("packs").join("joedit_pack.py").exists() {
             bail!("The download is not a joEdit release (no joEdit/packs/joedit_pack.py inside).");
         }
-        let exe = exe.to_path_buf();
         let program = new.join(exe_name("joedit"));
         if !program.exists() {
             bail!("The download is missing the joedit program: nothing was changed.");
@@ -493,13 +502,13 @@ fn download_and_swap(latest: &str, zip_name: &str, work: &Path, exe: &Path) -> (
         // The new program goes next to the old one first, so a full disk fails here, before anything changed.
         let incoming = exe.with_file_name(exe_name("joedit.new"));
         fs::copy(&program, &incoming)?;
-        Ok((new, exe, incoming))
+        Ok((new, incoming))
     })();
-    let (new, exe, incoming) = match prepared {
+    let (new, incoming) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return (Err(error), true),
     };
-    let (swapped, all_back) = swap_in(&new, work, &exe, &incoming);
+    let (swapped, all_back) = swap_in(&new, work, exe, &incoming);
     if let Err(error) = swapped {
         let _ = fs::remove_file(&incoming);
         if all_back {
@@ -635,6 +644,7 @@ fn help(areas: &[(&str, Commands)], tools: &Commands) {
     for command in tools.values() {
         println!("  {}", command.usage);
     }
+    println!("  --version  → joEdit {VERSION}");
 }
 
 /// Run joEdit with these arguments (without the program name) and return the exit code.
@@ -642,6 +652,10 @@ pub fn run_joedit(argv: &[String]) -> i32 {
     let areas = areas();
     let tools = tools();
     let first = argv.first().map(String::as_str).unwrap_or("");
+    if first == "--version" {
+        println!("joEdit {VERSION}");
+        return 0;
+    }
     let rest = argv.get(1..).unwrap_or_default();
     let area = areas.iter().find(|(name, _)| *name == first);
     // The areas that have a command of this name.

@@ -31,6 +31,51 @@ pub fn ffmpeg_stamp(asset: &str) -> String {
     format!("jellyfin-ffmpeg {FFMPEG_RELEASE} {asset}")
 }
 
+/// True if a folder holds the pinned FFmpeg of a system: ffmpeg, ffprobe and the build's VERSION stamp.
+pub fn ffmpeg_ready(folder: &std::path::Path, os: &str, arch: &str) -> bool {
+    let exe = if os == "windows" { ".exe" } else { "" };
+    ffmpeg_build(os, arch).is_some_and(|(asset, _)| first_line_is(&folder.join("VERSION"), &ffmpeg_stamp(asset)))
+        && ["ffmpeg", "ffprobe"].iter().all(|name| folder.join(format!("{name}{exe}")).exists())
+}
+
+/// Unpack a system's downloaded FFmpeg build (a .zip or .tar.xz, already checked) into a folder: only ffmpeg and
+/// ffprobe are kept, with the VERSION stamp `ffmpeg_ready` looks for.
+pub fn unpack_ffmpeg(archive: &std::path::Path, folder: &std::path::Path, os: &str, arch: &str) -> Result<(), String> {
+    let Some((asset, sha256)) = ffmpeg_build(os, arch) else { return Err(format!("There is no FFmpeg build for {os} {arch}.")) };
+    let failed = |error: String| format!("Unpacking {asset} failed: {error}");
+    let unpack = folder.join("unpack");
+    let file = std::io::BufReader::new(std::fs::File::open(archive).map_err(|e| failed(e.to_string()))?);
+    if asset.ends_with(".zip") {
+        zip::ZipArchive::new(file).and_then(|mut zip| zip.extract(&unpack)).map_err(|e| failed(e.to_string()))?;
+    } else {
+        tar::Archive::new(lzma_rust2::XzReader::new(file, true)).unpack(&unpack).map_err(|e| failed(e.to_string()))?;
+    }
+    let exe = if os == "windows" { ".exe" } else { "" };
+    for name in ["ffmpeg", "ffprobe"] {
+        let file = format!("{name}{exe}");
+        let from = find_file(&unpack, &file).ok_or_else(|| failed(format!("{file} is missing")))?;
+        std::fs::rename(&from, folder.join(&file)).map_err(|e| failed(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(folder.join(&file), std::fs::Permissions::from_mode(0o755)).map_err(|e| failed(e.to_string()))?;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&unpack);
+    let note = format!("{}\n{}\nsha256 {sha256}\nGPL-3.0-or-later: https://github.com/jellyfin/jellyfin-ffmpeg\n", ffmpeg_stamp(asset), ffmpeg_url(asset));
+    std::fs::write(folder.join("VERSION"), note).map_err(|e| e.to_string())
+}
+
+// A file with this name somewhere inside a folder.
+fn find_file(folder: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(folder).ok()?.flatten().find_map(|entry| if entry.path().is_dir() { find_file(&entry.path(), name) } else { (entry.file_name() == name).then(|| entry.path()) })
+}
+
+// True if a file's first line is this text (the VERSION stamps).
+fn first_line_is(file: &std::path::Path, text: &str) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|have| have.lines().next() == Some(text))
+}
+
 // ---------- ONNX Runtime ----------
 
 /// The ONNX Runtime that ort needs: ort 2.0.0-rc.15 is built for its API 31 (ONNX Runtime 1.31).
@@ -50,9 +95,11 @@ pub fn onnxruntime_build(os: &str, arch: &str) -> Option<(&'static str, u64, u64
     })
 }
 
-/// The first line of libs/onnxruntime/VERSION for a build: the folder holds this build when it matches.
-pub fn onnxruntime_stamp(entry: &str) -> String {
-    format!("onnxruntime {ONNXRUNTIME_VERSION} {entry}")
+/// True if a folder holds the pinned ONNX Runtime of a system: its library and the build's VERSION stamp.
+pub fn onnxruntime_ready(folder: &std::path::Path, os: &str, arch: &str) -> bool {
+    onnxruntime_build(os, arch).is_some_and(|(entry, ..)| {
+        folder.join(entry.rsplit('/').next().unwrap_or(entry)).exists() && first_line_is(&folder.join("VERSION"), &format!("onnxruntime {ONNXRUNTIME_VERSION} {entry}"))
+    })
 }
 
 /// Put ONNX Runtime's library (and a VERSION note) in a folder, unless the pinned one is already there.
@@ -62,12 +109,10 @@ pub fn fetch_onnxruntime(folder: &std::path::Path, os: &str, arch: &str) -> Resu
     let Some((entry, start, length, sha256)) = onnxruntime_build(os, arch) else {
         return Err(format!("There is no ONNX Runtime download for {os} {arch}."));
     };
-    let name = entry.rsplit('/').next().unwrap_or(entry);
-    let stamp = folder.join("VERSION");
-    let wanted = onnxruntime_stamp(entry);
-    if folder.join(name).exists() && std::fs::read_to_string(&stamp).is_ok_and(|text| text.lines().next() == Some(wanted.as_str())) {
+    if onnxruntime_ready(folder, os, arch) {
         return Ok(());
     }
+    let name = entry.rsplit('/').next().unwrap_or(entry);
 
     // Download this system's bytes and check them.
     let url = format!("https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/{ONNXRUNTIME_VERSION}/microsoft.ml.onnxruntime.{ONNXRUNTIME_VERSION}.nupkg");
@@ -93,7 +138,6 @@ pub fn fetch_onnxruntime(folder: &std::path::Path, os: &str, arch: &str) -> Resu
     let part = folder.join(format!("{name}.part"));
     std::fs::write(&part, &library).map_err(|e| e.to_string())?;
     std::fs::rename(&part, folder.join(name)).map_err(|e| e.to_string())?;
-    let note = format!("{wanted}\n{url}\nbytes {start}+{length}, sha256 {sha256}\nMIT License, Microsoft: https://onnxruntime.ai\n");
-    std::fs::write(&stamp, note).map_err(|e| e.to_string())?;
-    Ok(())
+    let note = format!("onnxruntime {ONNXRUNTIME_VERSION} {entry}\n{url}\nbytes {start}+{length}, sha256 {sha256}\nMIT License, Microsoft: https://onnxruntime.ai\n");
+    std::fs::write(folder.join("VERSION"), note).map_err(|e| e.to_string())
 }
