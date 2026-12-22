@@ -1991,7 +1991,7 @@ fn back_out(x: f64) -> f64 {
     1.0 + 2.70158 * x.powi(3) + 1.70158 * x.powi(2)
 }
 
-/// What `draw_frames` draws: size, frame rate, length, see-through, and a sound to add.
+/// The frames a canvas or page renders: size, frame rate, length, see-through, and a sound to add.
 #[derive(Debug, Clone, Default)]
 pub struct FrameSize {
     pub width: u32,
@@ -3682,7 +3682,7 @@ impl CaptionStyle {
 /// A word on screen (a transcript word, with the speaker when known).
 pub type CaptionWord = crate::areas::listen::Word;
 
-/// Options for `captions_overlay`. speaker_colors: a color per speaker.
+/// Options for `captions_overlay_with`. speaker_colors: a color per speaker.
 #[derive(Debug, Clone, Default)]
 pub struct CaptionsOverlayOptions {
     pub width: u32,
