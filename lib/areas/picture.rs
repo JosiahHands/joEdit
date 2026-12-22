@@ -1091,8 +1091,8 @@ pub fn animate(input: &str, output: &str, options: &AnimateOptions) -> Result<Fr
     let (pw, ph) = (f64::from(picture.width()), f64::from(picture.height()));
     let cover = (pw / w).min(ph / h);
     let (fw, fh) = ((w * cover).min(pw), (h * cover).min(ph));
-    // One frame: the view at frame n, resized to the frame's size.
-    let frame = |n: u32| -> Result<Vec<u8>> {
+    // One frame: the view at frame n, resized to the frame's size into `pixels` (memory of one frame).
+    let frame = |(n, pixels): (u32, Vec<u8>)| -> Result<Vec<u8>> {
         // p goes from 0 to 1, starting and ending gently (ease in and out).
         let p = 0.5 - 0.5 * (std::f64::consts::PI * f64::from(n) / f64::from(frames.saturating_sub(1).max(1))).cos();
         // How far it is zoomed in, and where the view is across and down the room it has (0 = left/top, 1 = right/bottom).
@@ -1109,16 +1109,20 @@ pub fn animate(input: &str, output: &str, options: &AnimateOptions) -> Result<Fr
         let (left, top) = ((pw - fw) / 2.0 + (fw - cw) * across, (ph - fh) / 2.0 + (fh - ch) * down);
         // The video has no see-through parts, so colors are resized as they are (no work on alpha).
         let view = fast_image_resize::ResizeOptions::new().crop(left, top, cw, ch).use_alpha(false);
-        let mut pixels = RgbaImage::new(width, height);
+        let mut pixels = RgbaImage::from_raw(width, height, pixels).context("A frame's memory is the wrong size.")?;
         fast_image_resize::Resizer::new().resize(&picture, &mut pixels, &view)?;
         Ok(pixels.into_raw())
     };
     // A few frames at a time, each on its own processor core (rayon), while ffmpeg encodes the ones before. 8 at
-    // once make frames faster than ffmpeg encodes them, and keep the memory small (8 frames: 66 MB at 1080p).
-    let batch = rayon::current_num_threads().min(8) as u32;
+    // once make frames faster than ffmpeg encodes them (66 MB at 1080p); bigger frames go fewer at a time, so a
+    // batch stays under 64 MiB (one at a time at 8K), and each frame reuses the memory of one already written.
+    let frame_bytes = width as usize * height as usize * 4;
+    let batch = rayon::current_num_threads().min(8).min((64 << 20) / frame_bytes).max(1) as u32;
     let mut writer = write_video(output, &VideoOptions { width, height, fps, ..Default::default() })?.behind(2);
     for first in (0..frames).step_by(batch as usize) {
-        let made: Vec<Result<Vec<u8>>> = (first..(first + batch).min(frames)).into_par_iter().map(frame).collect();
+        let numbers = first..(first + batch).min(frames);
+        let memory: Vec<Vec<u8>> = numbers.clone().map(|_| writer.spare(frame_bytes)).collect();
+        let made: Vec<Result<Vec<u8>>> = numbers.into_par_iter().zip(memory).map(frame).collect();
         for pixels in made {
             writer.write(pixels?)?;
         }
