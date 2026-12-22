@@ -1274,7 +1274,8 @@ impl Ctx {
     }
 }
 
-const AUDIO_FORMAT: &str = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo";
+// Scene sound: 48000 per second, stereo the way sound::STEREO makes it (a mono sound at full level in both channels).
+const AUDIO_FORMAT: &str = "aresample=48000,aformat=channel_layouts=mono|stereo,pan=stereo|FL=FL+FC|FR=FR+FC,aformat=sample_fmts=fltp";
 fn silence() -> Vec<String> {
     strings!["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
 }

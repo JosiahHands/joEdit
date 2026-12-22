@@ -29,7 +29,11 @@ pub const RATE: u32 = 48000;
 /// Sound as numbers: one Vec per channel ([left, right]), each sample between -1 and 1.
 pub type Channels = Vec<Vec<f32>>;
 
-/// Decode any sound (or a video's sound) into [left, right], from `from` to `to` seconds (None = the end).
+/// FFmpeg filters that make any sound stereo the way a browser plays it: mono at full level in both channels (FFmpeg's
+/// own `-ac 2` puts it 3 dB lower in each), stereo as it is, more channels mixed down by FFmpeg as usual.
+pub const STEREO: &str = "aformat=channel_layouts=mono|stereo,pan=stereo|FL=FL+FC|FR=FR+FC";
+
+/// Decode any sound (or a video's sound) into [left, right] (a mono sound in both at full level), from `from` to `to` seconds (None = the end).
 pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
     let length = info(input)?.duration; // a clear message when the file has no sound (a picture, a silent video)
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
@@ -40,7 +44,7 @@ pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
     if let Some(to) = to {
         args.extend(strings!["-t", (to - from).max(0.01)]);
     }
-    args.extend(strings!["-vn", "-ac", "2", "-ar", RATE, "-f", "f32le", "-"]);
+    args.extend(strings!["-vn", "-af", STEREO, "-ar", RATE, "-f", "f32le", "-"]);
     // Read as it comes (not all bytes first), so a long sound is in memory once, not twice.
     // Started with spawn_safely and messages in a file, so no other program can hold this pipe open.
     let (messages, stderr) = Messages::new()?;
@@ -2190,7 +2194,7 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
         info(&require_file(input)?)?;
     }
     // Give every input the same sample rate (48000, like the rest of joEdit) and channels so they can be joined.
-    let mut parts: Vec<String> = (0..inputs.len()).map(|n| format!("[{n}:a]aresample={RATE},aformat=channel_layouts=stereo[a{n}]")).collect();
+    let mut parts: Vec<String> = (0..inputs.len()).map(|n| format!("[{n}:a]aresample={RATE},{STEREO}[a{n}]")).collect();
     let labels: String = (0..inputs.len()).map(|n| format!("[a{n}]")).collect();
     parts.push(format!("{labels}concat=n={}:v=0:a=1[out]", inputs.len()));
     let mut args: Vec<String> = inputs.iter().flat_map(|file| strings!["-i", file]).collect();
