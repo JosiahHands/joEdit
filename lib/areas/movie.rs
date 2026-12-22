@@ -33,10 +33,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextOverlay {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>, // seconds from the start of the scene
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>, // "lower-third" | "title"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<TemplateLayout>, // align, position, size, animation, maxLines, color, accent
 }
 
@@ -45,12 +50,19 @@ pub struct TextOverlay {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Key {
     pub time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
 }
 
@@ -59,25 +71,45 @@ pub struct Key {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<TextStyle>, // text: size (pixels at full size), font, weight, color, stroke, shadow, box ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>, // video: start time in the clip (layers are silent)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>, // seconds from the start of the scene (default 0)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>, // default: until the scene ends
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>, // centre, 0 = left .. 1 = right (default 0.5; with track: an offset, default 0)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f64>, // centre, 0 = top .. 1 = bottom (default 0.5; with track: an offset, default 0)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>, // image/video: fraction of the frame width (default 0.3)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotate: Option<f64>, // degrees
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>, // 0..1
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blend: Option<String>, // normal, multiply, screen, overlay, add, darken, lighten, soft-light ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<Key>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<String>, // a track.json from `look track` of this scene's video: the layer follows that thing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>, // "top" (default) | "center" | "bottom": which part of the tracked box
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<Crop>,
 }
 
@@ -113,9 +145,13 @@ pub enum FxSet {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Fx {
     pub effect: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<FxSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<Key>>,
 }
 
@@ -133,9 +169,11 @@ pub enum FxSpec {
 pub enum TransitionSpec {
     Name(String),
     Full {
-        #[serde(rename = "type")]
+        #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         duration: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         set: Option<String>,
     },
 }
@@ -144,29 +182,52 @@ pub enum TransitionSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     // What the scene shows (one of these):
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canvas: Option<String>, // a draw.mjs for graphics canvas
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     // Options:
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>, // seconds (videos: defaults to from..to or the whole clip)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>, // video: start time in the clip
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<f64>, // video: end time in the clip
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>, // video: loudness of the clip's own sound (0 = silent)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech: Option<bool>, // video: people speak in it, so music ducks (default: heard from the sound)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit: Option<String>, // video: "cover" (fill, crop) | "contain" (fit inside, blurred background)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>, // video: 2 = twice as fast, 0.5 = slow motion
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reframe: Option<String>, // video: "follow" (crop to the movie's shape, following the subject)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<String>, // image: zoom-in, ..., none, or parallax (3D)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>, // title: smaller second line
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<TemplateLayout>, // title: align, position, size, animation, maxLines, color, accent
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>, // html: window.joedit.data; canvas: info.data
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<String>, // a color grade for this scene only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<TransitionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Vec<TextOverlay>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<Layer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<FxSpec>,
 }
 
@@ -175,17 +236,27 @@ pub struct Scene {
 #[serde(rename_all = "camelCase")]
 pub struct Track {
     pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>, // when it starts in the movie
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>, // start time in the file
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<f64>, // end time in the file
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>, // or how much of the file plays (from + duration = to)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>,
-    #[serde(rename = "loop")]
+    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub repeat: Option<bool>, // repeat until the movie ends
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duck: Option<bool>, // turn down automatically while people speak (for music)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pan: Option<f64>, // -1 (left) .. 1 (right)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb: Option<String>, // a room: room, studio, hall, plate, cathedral
 }
 
@@ -195,7 +266,9 @@ pub struct SfxSpec {
     #[serde(rename = "type")]
     pub kind: String,
     pub at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
 }
 
@@ -204,20 +277,35 @@ pub struct SfxSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptionsSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uppercase: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<CaptionStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speakers: Option<bool>,
 }
 
@@ -234,10 +322,15 @@ pub enum Captions {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Voiceover {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb: Option<String>,
 }
 
@@ -245,9 +338,13 @@ pub struct Voiceover {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SongSpec {
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyrics: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bpm: Option<f64>,
 }
 
@@ -255,14 +352,21 @@ pub struct SongSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MusicSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<String>, // a score file for music compose
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub song: Option<SongSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>, // any sound file
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duck: Option<bool>, // default true: quieter while people speak
-    #[serde(rename = "loop")]
+    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub repeat: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<f64>, // default 2
 }
 
@@ -278,22 +382,38 @@ pub enum BeatSync {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Movie {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>, // "1920x1080", "1080x1920", "1080x1080"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brand: Option<String>, // brand.json
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_strength: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<Effects>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<FxSpec>, // GPU effects over the whole film
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<Layer>>, // drawn over the whole film ("at" = seconds from the start of the film)
     pub scenes: Vec<Scene>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<Vec<Track>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sfx: Option<Vec<SfxSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captions: Option<Captions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voiceover: Option<Voiceover>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub music: Option<MusicSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beat_sync: Option<BeatSync>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master: Option<String>, // "none": the mix as given (no loudness change, limiter or automatic ducking)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>, // free text, ignored when rendering
 }
 
@@ -432,6 +552,7 @@ struct Cut {
     #[serde(rename = "type")]
     kind: String,
     duration: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     set: Option<String>,
 }
 
@@ -707,7 +828,7 @@ impl Checker<'_> {
         let at_hint = "is seconds from the start of the film, 0 or more (to start partway into the file, use \"from\")";
         self.number(place, item, "at", |n| n >= 0.0, at_hint);
         self.number(place, item, "from", |n| n >= 0.0, "is seconds into the file, 0 or more");
-        self.number(place, item, "to", |n| n > item.get("from").and_then(Value::as_f64).unwrap_or(0.0), "must be after \"from\"");
+        self.number(place, item, "to", |n| n >= item.get("from").and_then(Value::as_f64).unwrap_or(0.0) + 0.01, "must be after \"from\" (by 0.01 s or more)");
         self.number(place, item, "volume", |n| (0.0..=10.0).contains(&n), "is 0 (silent) to 1 (as it is), up to 10");
         self.number(place, item, "pan", |n| (-1.0..=1.0).contains(&n), "is -1 (left) to 1 (right)");
         for fade in ["fadeIn", "fadeOut"] {
@@ -883,6 +1004,11 @@ impl Checker<'_> {
         if truthy(scene.get("look")) && scene["look"].as_str().and_then(video::look).is_none() {
             self.error(format!("{place}: unknown look \"{}\". Looks: {}.", shown(scene.get("look")), video::look_names().join(", ")));
         }
+        if let Some(transition) = scene.get("transition").filter(|t| !t.is_null())
+            && serde_json::from_value::<TransitionSpec>(transition.clone()).is_err()
+        {
+            self.error(format!("{place}: transition is a name like \"fade\", or {{\"type\": \"fade\", \"duration\": 0.5}} (it is {}).", shown(Some(transition))));
+        }
         if let Some(Cut { kind, duration, .. }) = transition_of(&timing_of(scene)) {
             if n == 0 {
                 self.error(format!("{place}: the first scene has nothing to transition from. Remove its transition."));
@@ -1015,7 +1141,7 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
             check.error(format!("{place}: unknown reverb \"{}\". Rooms: {}.", shown(track.get("reverb")), sound::room_names().join(", ")));
         }
         check.sound_settings(&place, track);
-        check.number(&place, track, "duration", |d| d > 0.0, "is seconds of the file to play (from \"from\"), more than 0");
+        check.number(&place, track, "duration", |d| d >= 0.01, "is seconds of the file to play (from \"from\"), 0.01 or more");
         if track.get("duration").is_some() && track.get("to").is_some() {
             check.error(format!("{place}: give \"to\" (where to stop in the file) or \"duration\" (how long it plays), not both."));
         }
@@ -1100,6 +1226,7 @@ struct Ctx {
     fps: f64,
     draft: bool,
     unit: f64, // this render's size / the movie's full size (1, or 1/3 for drafts)
+    resized: bool, // --size gave the film another size than the movie's
     brand: Brand,
     cache: String,
     temp: String,
@@ -1166,7 +1293,9 @@ fn encoder(ctx: &Ctx, last: bool) -> Vec<String> {
     };
     let mut args = strings!["-c:v", if hevc { "libx265" } else { "libx264" }, "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"];
     if hevc {
-        args.extend(strings!["-tag:v", "hvc1", "-x265-params", "log-level=error"]);
+        // x265 at CRF 0 still loses detail: --quality 0 asks for its lossless mode.
+        let lossless = if !ctx.draft && ctx.quality == Some(0.0) { ":lossless=1" } else { "" };
+        args.extend(strings!["-tag:v", "hvc1", "-x265-params", format!("log-level=error{lossless}")]);
     }
     args
 }
@@ -1269,10 +1398,14 @@ fn scene_key(scene: &Scene, start: f64, duration: f64, ctx: &Ctx) -> Result<Stri
     };
     // The transition is left out: it happens when scenes are joined, so changing it never re-renders a scene.
     let look = Scene { transition: None, ..scene.clone() };
-    let recipe = json!({
+    let mut recipe = json!({
         "scene": look, "duration": duration, "files": files, "music": music, "width": ctx.width, "height": ctx.height, "fps": ctx.fps,
         "draft": ctx.draft, "brand": ctx.brand, "filmLook": film_look(scene, ctx), "filmEffects": film_effects(scene, ctx), "CACHE_VERSION": CACHE_VERSION,
     });
+    // Render options that 3.1 did not have go in only when used, so a 3.1 movie keeps 3.1's cached files.
+    if ctx.resized {
+        recipe["unit"] = json!(ctx.unit);
+    }
     Ok(fingerprint(json_text(&recipe)))
 }
 
@@ -1402,7 +1535,7 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
         return Ok(made_source(made));
     }
     if let Some(title) = &scene.title {
-        graphics::title_with(&made, &template_options(title, &scene.subtitle, duration, false, ctx), &scene.layout.clone().unwrap_or_default())?;
+        graphics::title_with(&made, &template_options(title, &scene.subtitle, duration, false, ctx), &layout_at(&scene.layout, ctx))?;
         return Ok(made_source(made));
     }
     if let Some(html) = &scene.html {
@@ -1438,6 +1571,12 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
 fn template_options(text: &str, subtitle: &Option<String>, duration: f64, transparent: bool, ctx: &Ctx) -> graphics::TemplateOptions {
     let (width, height, fps) = (Some(ctx.width), Some(ctx.height), Some(ctx.fps));
     graphics::TemplateOptions { text: text.to_string(), subtitle: subtitle.clone(), duration: Some(duration), width, height, fps, transparent, brand: Some(ctx.brand.clone()) }
+}
+
+// A title or lower third's layout at this render's size (its "size" is pixels at the movie's full size).
+fn layout_at(layout: &Option<TemplateLayout>, ctx: &Ctx) -> TemplateLayout {
+    let layout = layout.clone().unwrap_or_default();
+    TemplateLayout { size: layout.size.map(|size| size * ctx.unit), ..layout }
 }
 
 // A generator's working copy that can go into the cache as it is (only silence added): H.264 4:2:0 at the movie's size.
@@ -1482,7 +1621,7 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     for (k, overlay) in scene.text.iter().flatten().enumerate() {
         let file = ctx.temp_file(&format!("text-{n}-{k}.mov"));
         let options = template_options(&overlay.text, &overlay.subtitle, overlay.duration.unwrap_or(DEFAULT_DURATION), true, ctx);
-        let layout = overlay.layout.clone().unwrap_or_default();
+        let layout = layout_at(&overlay.layout, ctx);
         if overlay.style.as_deref() == Some("title") {
             graphics::title_with(&file, &options, &layout)?;
         } else {
@@ -1821,10 +1960,10 @@ fn prepare_layer(layer: &Layer, scene_length: f64, ctx: &Ctx) -> Result<Drawer> 
         style.font = style.font.or_else(|| Some(ctx.brand.fonts.heading.clone()));
         style.weight = style.weight.or(Some(Weight::Number(800.0)));
         style.color = style.color.or_else(|| Some("#FFFFFF".into()));
-        style.shadow = style.shadow.or(Some(12.0 * unit));
+        style.shadow = Some(style.shadow.unwrap_or(12.0) * unit);
         style.size = Some(style.size.unwrap_or(72.0) * unit);
         style.align = Some("center".into());
-        for value in [&mut style.max_width, &mut style.stroke_width, &mut style.padding] {
+        for value in [&mut style.max_width, &mut style.stroke_width, &mut style.padding, &mut style.letter_spacing] {
             *value = value.map(|v| v * unit);
         }
         let text = layer.text.clone().unwrap_or_default();
@@ -1907,7 +2046,7 @@ impl Drawer {
         canvas.translate((x as f32, y as f32));
         canvas.rotate(value_at(keys, "rotate", t, layer.rotate.unwrap_or(0.0)) as f32, None);
         let place = Rect::from_xywh((-width / 2.0) as f32, (-height / 2.0) as f32, width as f32, height as f32);
-        if let Some(c) = layer.crop {
+        if let Some(c) = layer.crop.filter(|c| *c != Crop::default()) {
             let (w, h) = (place.width(), place.height());
             let shown = Rect::new(place.left + w * c.left as f32, place.top + h * c.top as f32, place.right - w * c.right as f32, place.bottom - h * c.bottom as f32);
             canvas.clip_rect(shown, None, true);
@@ -2147,13 +2286,22 @@ fn picture_key(movie: &Movie, segments: &[String], lengths: &[f64], ctx: &Ctx) -
     };
     let scenes: Vec<String> = segments.iter().map(|file| Path::new(file).file_name().map(path_string).unwrap_or_default()).collect();
     let transitions: Vec<Option<Cut>> = movie.scenes.iter().map(transition_of).collect();
-    let recipe = json!({
+    let mut recipe = json!({
         "scenes": scenes, "lengths": lengths, "transitions": transitions,
         "look": movie.look, "lookStrength": movie.look_strength, "effects": movie.effects, "fx": movie.fx, "fxFiles": fx_stamps,
         "layers": movie.layers, "layerFiles": layer_files,
         "captions": captions, "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "draft": ctx.draft, "brand": ctx.brand, "CACHE_VERSION": CACHE_VERSION,
-        "hevc": ctx.hevc, "quality": ctx.quality,
     });
+    // As in scene_key: only the render options that are used, so a 3.1 movie keeps its cached picture.
+    if ctx.resized {
+        recipe["unit"] = json!(ctx.unit);
+    }
+    if ctx.hevc {
+        recipe["hevc"] = json!(true);
+    }
+    if let Some(quality) = ctx.quality {
+        recipe["quality"] = json!(quality);
+    }
     Ok(fingerprint(json_text(&recipe)))
 }
 
@@ -2235,7 +2383,10 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
 // delete older ones: finished pictures and caption overlays are big.
 fn prune_cache(cache: &str, prefix: &str, extension: &str, keep: usize, companions: &[&str]) -> Result<()> {
     let (start, end) = (format!("{prefix}-"), format!(".{extension}"));
-    let ours = |name: &str| name.starts_with(&start) && name.ends_with(&end);
+    let ours = |name: &str| {
+        let key = name.strip_prefix(&start).and_then(|rest| rest.strip_suffix(&end)).unwrap_or("");
+        key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
     let mut found: Vec<(SystemTime, String)> = fs::read_dir(cache)?
         .flatten()
         .filter(|entry| ours(&entry.file_name().to_string_lossy()))
@@ -2258,10 +2409,11 @@ fn touch(file: &str) -> Result<()> {
 }
 
 // How the captions are set (graphics' caption layout), from the movie's caption settings.
-fn caption_layout(options: &CaptionsSpec) -> CaptionLayout {
+// unit: this render's size / the full size ("size" is pixels at full size).
+fn caption_layout(options: &CaptionsSpec, unit: f64) -> CaptionLayout {
     CaptionLayout {
         font: options.font.clone(),
-        size: options.size,
+        size: options.size.map(|size| size * unit),
         color: options.color.clone(),
         highlight: options.highlight.clone(),
         background: options.background.clone(),
@@ -2330,7 +2482,7 @@ fn caption_overlays(movie: &Movie, words: &[CaptionWord], length: f64, lengths: 
 // One see-through overlay video of captions at `position` (cached by its words and look).
 fn caption_overlay(movie: &Movie, words: &[CaptionWord], position: &str, length: f64, ctx: &Ctx) -> Result<String> {
     let options = CaptionsSpec { position: Some(position.to_string()), ..caption_settings(movie) };
-    let layout = caption_layout(&options);
+    let layout = caption_layout(&options, ctx.unit);
     let recipe = json!({
         "words": words, "style": options.style, "position": options.position, "speakers": options.speakers, "layout": layout,
         "length": length, "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "brand": ctx.brand, "CACHE_VERSION": CACHE_VERSION,
@@ -2611,11 +2763,13 @@ fn render_scenes(movie: &Movie, lengths: &[f64], ctx: &Ctx) -> Result<Vec<(Strin
     let results: Mutex<Vec<Option<SceneResult>>> = Mutex::new((0..count).map(|_| None).collect());
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
+    let done = AtomicUsize::new(0);
     let store = |n: usize, result: SceneResult| {
         if result.is_err() {
             failed.store(true, Ordering::Relaxed);
         }
         results.lock().unwrap_or_else(PoisonError::into_inner)[n] = Some(result);
+        job_progress(&format!("movie: {}/{count} scenes ready", done.fetch_add(1, Ordering::Relaxed) + 1));
     };
     let (jobs, work) = mpsc::channel::<GpuWork>();
     std::thread::scope(|scope| -> Result<()> {
@@ -2698,8 +2852,9 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
     if options.quality.is_some_and(|q| !(0.0..=51.0).contains(&q)) {
         bail!("--quality is the encoder's CRF, 0 (lossless) to 51 (lower is sharper; joEdit's default is {FINAL_CRF} for h264, 22 for hevc).");
     }
-    if options.audio_bitrate.is_some_and(|k| !(32.0..=512.0).contains(&k)) {
-        bail!("--audio-bitrate is kbit/s, 32 to 512 (default 192).");
+    let most = if has_extension(output, &["mp3"]) { 320.0 } else { 512.0 }; // MP3 goes no higher
+    if options.audio_bitrate.is_some_and(|k| !(32.0..=most).contains(&k)) {
+        bail!("--audio-bitrate is kbit/s, 32 to {most} for this file (default 192).");
     }
     if options.fps.is_some_and(|fps| !(fps > 0.0 && fps <= 120.0)) {
         bail!("--fps is a number like 24, 30 or 60.");
@@ -2707,26 +2862,41 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
     if sound_only && options.sheet.is_some() {
         bail!("--sheet needs a picture: render to .mp4 or .mov for a contact sheet.");
     }
-    let fps = options.fps.or(movie.fps).unwrap_or(30.0);
-    transitions_on_frames(&mut movie, fps);
-    // Audio tracks: "duration" is where to stop in the file; a video without sound adds nothing.
-    let mut left_out = Vec::new();
-    for track in movie.audio.iter_mut().flatten() {
-        track.to = track.to.or(track.duration.map(|d| track.from.unwrap_or(0.0) + d));
+    // A film that is only heard keeps the movie's timing, and draws nothing on the GPU: fx, parallax and GPU
+    // transitions only change the picture (a GPU transition's sound is the same crossfade as an ffmpeg one's).
+    let fps = options.fps.filter(|_| !sound_only).or(movie.fps).unwrap_or(30.0);
+    if sound_only {
+        movie.fx = None;
+        for scene in &mut movie.scenes {
+            scene.fx = None;
+            if made_on_gpu(scene) {
+                scene.motion = Some("none".into());
+            }
+            if let Some(cut) = transition_of(scene).filter(|cut| is_gpu_transition(&cut.kind)) {
+                scene.transition = Some(TransitionSpec::Full { kind: Some("fade".into()), duration: Some(cut.duration), set: None });
+            }
+        }
     }
-    if let Some(tracks) = &mut movie.audio {
-        tracks.retain(|track| {
-            let heard = clip_info(&path_from(&base, &track.file)).is_ok_and(|info| info.has_audio);
-            if !heard {
+    transitions_on_frames(&mut movie, fps);
+    // Audio tracks: "duration" is where to stop in the file; a video without sound adds nothing (a file that
+    // cannot be read is an error).
+    let mut left_out = Vec::new();
+    if let Some(tracks) = movie.audio.take() {
+        let mut heard = Vec::new();
+        for mut track in tracks {
+            track.to = track.to.or(track.duration.map(|d| track.from.unwrap_or(0.0) + d));
+            if clip_info(&path_from(&base, &track.file))?.has_audio {
+                heard.push(track);
+            } else {
                 left_out.push(format!("{} has no sound, so it adds nothing to the mix.", track.file));
             }
-            heard
-        });
+        }
+        movie.audio = Some(heard);
     }
 
     let started = Instant::now();
     let (movie_width, movie_height) = size_of(&movie);
-    let (full_width, full_height) = match &options.size {
+    let (full_width, full_height) = match options.size.as_ref().filter(|_| !sound_only) {
         None => (movie_width, movie_height),
         Some(size) => {
             let sides: Vec<u32> = size.split('x').map(|side| side.parse().unwrap_or(0)).collect();
@@ -2758,7 +2928,8 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         let effects = split_effects(movie.effects.as_ref(), unit).0;
         let (cache, temp) = (cache.clone(), path_string(temp));
         let (quality, as_given, kbps) = (options.quality, movie.master.as_deref() == Some("none"), options.audio_bitrate.unwrap_or(192.0));
-        let mut ctx = Ctx { base: base.clone(), width, height, fps, draft, unit, brand, cache, temp, music: None, look, effects, hevc, quality, as_given, kbps };
+        let resized = full_width != movie_width;
+        let mut ctx = Ctx { base: base.clone(), width, height, fps, draft, unit, resized, brand, cache, temp, music: None, look, effects, hevc, quality, as_given, kbps };
         // Music first when beatSync cuts to its beats or a canvas scene reacts to it; else it is made (and the
         // voice-over spoken) on a helper thread while the scenes render.
         let listening = movie.scenes.iter().any(|scene| scene.canvas.as_ref().is_some_and(|script| listens(&path_from(&base, script))));
@@ -2854,6 +3025,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
                             num(round(length))
                         ));
                     }
+                    job_progress("movie: finishing the picture");
                     let partial = ctx.temp_file("picture.mp4");
                     finish_picture(&movie, joined, &partial, length, &lengths, &tidy_words(words, length), &ctx)?;
                     move_file(&partial, &picture_file)?; // only finished pictures go into the cache
