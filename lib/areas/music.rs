@@ -5397,9 +5397,11 @@ fn master_mix(mix: &[Vec<f32>], output: &str, master: &Master, folder: &Path) ->
     let mut glued = mix.to_vec();
     eq(&mut glued, &[("lowshelf", 100.0, 0.7, master.low), ("highshelf", 8000.0, 0.7, master.high)]);
     master_compress(&mut glued, master.threshold, master.ratio);
-    // What the limited sound must measure: the master's loudness, true peaks under -1 dB. An encode (.mp3, .m4a ...)
-    // changes both a little (an mp3 is about 0.4 LU quieter), so the encoded file is measured; only a miss of 0.5 LU or
-    // a true peak over -1 dB is encoded again, since each encode takes seconds.
+    // What the limited sound must measure: the master's loudness, true peaks under -1.2 dB on this meter (the ebur128
+    // crate), since FFmpeg's ebur128 (listen loudness) reads them up to 0.2 dB higher and must stay under -1 dB. An
+    // encode (.mp3, .m4a ...) changes both a little (an mp3 is about 0.4 LU quieter), so the encoded file is measured;
+    // only a miss of 0.5 LU or a true peak over the aim is encoded again, since each encode takes seconds.
+    const PEAK: f64 = -1.2;
     let write = |sound: &[Vec<f32>]| -> Result<bool> {
         if has_extension(output, &["wav"]) {
             sound::write_wav_16(output, sound, RATE)?;
@@ -5415,7 +5417,7 @@ fn master_mix(mix: &[Vec<f32>], output: &str, master: &Master, folder: &Path) ->
     if level <= -90.0 {
         return write(&glued).map(|_| ());
     }
-    let (mut aim, mut start) = ((master.lufs, -1.0), (master.lufs - level, -0.4));
+    let (mut aim, mut start) = ((master.lufs, PEAK), (master.lufs - level, PEAK + 0.6));
     for _ in 0..3 {
         let (limited, gain, ceiling) = settle(&glued, aim, start)?;
         if !write(&limited)? {
@@ -5423,7 +5425,7 @@ fn master_mix(mix: &[Vec<f32>], output: &str, master: &Master, folder: &Path) ->
         }
         let decoded = sound::decode(output, 0.0, None)?;
         let heard = meter(&decoded, Mode::I | Mode::TRUE_PEAK)?;
-        let (off, over) = (master.lufs - loudness_of(&heard, decoded[0].len())?, true_peak(&heard)? + 1.0);
+        let (off, over) = (master.lufs - loudness_of(&heard, decoded[0].len())?, true_peak(&heard)? - PEAK);
         if off.abs() < 0.5 && over <= 0.0 {
             break;
         }
