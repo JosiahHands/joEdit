@@ -29,6 +29,9 @@ dunce = "1.0.5"
 espeak-ng = { version = "0.3.0", default-features = false, features = ["bundled-data-en", "bundled-data-es", "bundled-data-fr", "bundled-data-it", "bundled-data-pt"] }
 # Regular expressions with look-around (voice: the text clean-up Kokoro was made with).
 fancy-regex = "0.17.0"
+# picture animate: resizing with SIMD, straight from image's RgbaImage; crops at sub-pixel positions, so a slow
+# camera move glides.
+fast_image_resize = { version = "6.2.0", features = ["image"] }
 flate2 = "1.1.11"
 hex = "0.4.3"
 image = "0.25.10"
@@ -42,6 +45,8 @@ ndarray = "0.17.2"
 # ONNX Runtime is not linked in: it is loaded at run time from libs/onnxruntime (`joedit install onnxruntime`,
 # core/pins.rs pins Microsoft's build of the version this ort needs; build.rs fetches it for a source checkout).
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+# Work on every processor core (picture animate makes many frames at once).
+rayon = "1.12.0"
 regex = "1.13.2"
 resvg = "0.50.0"
 rquickjs = { version = "0.15.0", features = ["loader", "array-buffer"] }
