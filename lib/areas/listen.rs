@@ -2274,18 +2274,18 @@ struct Stretch {
 }
 
 // What can be heard in every `window` seconds: silence where the silences cover most of it, otherwise speech, music
-// or noise from the CLAP sounds model ("sound" without it). The sound is read a minute or so at a time, so a long
-// recording never sits in memory whole.
+// or noise from the CLAP sounds model ("sound" without it; silence where the sound track has ended). The sound is
+// read a minute or so at a time, so a long recording never sits in memory whole.
 fn hear_windows(input: &str, duration: f64, window: f64, quiet: &[Silence], clap: bool) -> Result<Vec<Stretch>> {
     let model = if clap { Some(sound_model()?) } else { None };
     let labels = match &model {
         Some(model) => HEAR_LABELS.iter().map(|(label, _)| model.words_vector(label)).collect::<Result<Vec<_>>>()?,
         None => Vec::new(),
     };
-    let (mut audio, mut audio_start) = (Vec::new(), 0.0); // the part read, from audio_start seconds
+    let (mut audio, mut audio_start, mut audio_end) = (Vec::new(), 0.0, 0.0); // the part read: audio_start to audio_end seconds
     let mut heard = Vec::new();
     let mut start = 0.0;
-    while start < duration - 0.05 {
+    loop {
         // A last piece under half a window joins the one before.
         let end = if duration - (start + window) < window / 2.0 { duration } else { start + window };
         let silent: f64 = quiet.iter().map(|s| (s.end.min(end) - s.start.max(start)).max(0.0)).sum();
@@ -2293,15 +2293,22 @@ fn hear_windows(input: &str, duration: f64, window: f64, quiet: &[Silence], clap
         if silent >= (end - start) * 0.8 {
             piece.kind = "silence";
         } else if let Some(model) = &model {
-            if start < audio_start || end > audio_start + audio.len() as f64 / 48000.0 + 0.01 {
-                audio_start = start;
-                audio = mono_samples(input, 48000, start, Some(duration.min(start + (window * 30.0).max(60.0) + window)))?;
+            if start < audio_start || end > audio_end {
+                (audio_start, audio_end) = (start, duration.min(start + (window * 30.0).max(60.0) + window));
+                audio = mono_samples(input, 48000, start, Some(audio_end))?;
             }
             let from = (((start - audio_start) * 48000.0) as usize).min(audio.len());
             let to = (((end - audio_start) * 48000.0) as usize).clamp(from, audio.len());
-            if to - from > 4800 {
-                let vector = model.sound_vector(&audio[from..to])?;
-                let scores: Vec<f64> = labels.iter().map(|l| similarity(l, &vector)).collect();
+            let samples = &audio[from..to];
+            if samples.is_empty() {
+                piece.kind = "silence"; // the sound track has ended
+            } else {
+                // CLAP hears at most 10 s: a longer piece is heard in equal parts, their scores added.
+                let mut scores = vec![0.0; labels.len()];
+                for part in samples.chunks(samples.len().div_ceil(samples.len().div_ceil(model.max_samples))) {
+                    let vector = model.sound_vector(part)?;
+                    scores.iter_mut().zip(&labels).for_each(|(score, label)| *score += similarity(label, &vector));
+                }
                 (piece.label, piece.kind) = HEAR_LABELS[index_of_max(&scores)];
             }
         }
@@ -2318,13 +2325,17 @@ fn hear_windows(input: &str, duration: f64, window: f64, quiet: &[Silence], clap
 /// played when without listening: the words with their times (when the whisper model is installed and there is
 /// speech), loudness, silences, beats and tempo, and which stretches are speech, music, silence or noise (the sounds
 /// model). A waveform picture and the words file go into one folder (look::run_folder). window: seconds per stretch
-/// named (None = 2 s, longer for sounds over 20 minutes). Answers { file, folder, duration, wave, loudness, silences,
-/// beats, every, sounds, shares, transcript?, notUsed? }.
+/// named (at least 0.5; None = 2 s, longer for sounds over 20 minutes). Answers { file, folder, duration, wave,
+/// loudness, silences, beats, every, sounds, shares, transcript?, notUsed? }.
 pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<Answer> {
-    let Ok(info) = sound::info(&require_file(input)?) else {
+    // A file that cannot be read says why (before `joedit setup`: run it); only one without a sound track has no sound.
+    let data = probe(&require_file(input)?)?;
+    let Some(track) = data.audio() else {
         bail!("{input} has no sound. For its picture, use: {CLI} look watch");
     };
-    let duration = info.duration;
+    let duration = data.duration();
+    // Where the sound track ends: a video's can stop before its picture, and the rest is silence.
+    let heard_end = track.duration.filter(|end| *end < duration - 0.5).unwrap_or(duration);
     let folder = crate::areas::look::run_folder("listen", input, output)?;
     let wave_file = file_in(&folder, "wave.png");
     wave(input, &wave_file, 1200, 240)?;
@@ -2357,8 +2368,11 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
     if !clap {
         missing.push("sounds");
     }
-    let window = window.filter(|w| *w > 0.0).unwrap_or((duration / 600.0).max(2.0));
-    let heard = hear_windows(input, duration, window, &quiet, clap)?;
+    let window = window.unwrap_or((duration / 600.0).max(2.0));
+    let mut heard = hear_windows(input, heard_end, window, &quiet, clap)?;
+    if heard_end < duration {
+        heard.push(Stretch { start: round(heard_end), end: round(duration), kind: "silence", label: "" });
+    }
     // Neighbours of the same kind join; the label is what most of it sounds like. Seconds of each kind are counted
     // (without the sounds model only silence and sound).
     let kinds: &[&str] = if clap { &["speech", "music", "silence", "noise"] } else { &["silence", "sound"] };
@@ -2587,8 +2601,8 @@ pub fn commands() -> Commands {
                 "hear <sound|video> [--output folder] [--window 2]  (everything about one sound: words with times, loudness, silences, beats and bpm, and which stretches are speech, music, silence or noise)",
                 |a| {
                     let window = a.number("window")?;
-                    if window.is_some_and(|w| w < 0.0) {
-                        bail!("--window is seconds, more than 0.");
+                    if window.is_some_and(|w| w < 0.5) {
+                        bail!("--window is seconds, at least 0.5.");
                     }
                     hear(a.arg(0), a.flag("output"), window)
                 },

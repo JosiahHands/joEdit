@@ -197,6 +197,12 @@ fn frame_grid(input: &str, output: &str, times: &[f64], columns: usize, width: u
     board(&frame_tiles(input, times, width)?, columns, output, Some(title))
 }
 
+// A frame width of at least `width` at which the picture is still 2 px or more tall (a 7680x90 video 64 wide would
+// be 0 px).
+fn frame_width(details: &video::VideoInfo, width: u32) -> u32 {
+    width.max((2 * details.width).div_ceil(details.height.max(1)))
+}
+
 // A helpful error if the file has no picture (for example an mp3).
 fn require_video(input: &str) -> Result<video::VideoInfo> {
     let details = video::info(input)?;
@@ -229,7 +235,7 @@ pub fn sheet(input: &str, output: &str, count: usize, width: u32) -> Result<Time
     // The header names the picture's real file (a movie's sheet is made while it still has its temporary name) and
     // the picture's length (not the sound's, which may go on longer).
     let title = format!("{}   {}   {}x{}", base_name(&final_output(input)), format_time(span), details.width, details.height);
-    frame_grid(input, output, &times, columns, width, &title)?;
+    frame_grid(input, output, &times, columns, frame_width(&details, width), &title)?;
     Ok(Times { times: times.into_iter().map(round).collect() })
 }
 
@@ -250,7 +256,7 @@ pub fn strip(input: &str, output: &str, start: f64, end: f64, count: usize, widt
     }
     let times: Vec<f64> = (0..count).map(|n| start + n as f64 * (last - start) / (count - 1) as f64).collect();
     let title = format!("{}   {} - {}", base_name(input), format_time(start), format_time(end));
-    frame_grid(input, output, &times, count, width, &title)?;
+    frame_grid(input, output, &times, count, frame_width(&details, width), &title)?;
     Ok(Times { times: times.into_iter().map(round).collect() })
 }
 
@@ -1033,12 +1039,12 @@ fn draw_things(canvas: &Canvas, (canvas_width, canvas_height): (f64, f64), thing
 // Frames of a video every `every` seconds, scaled to at most 640 wide (enough for the models),
 // each with how many video pixels one frame pixel is. Decoded ahead on another thread while the models look.
 fn sample_frames(input: &str, every: f64) -> Result<impl Iterator<Item = Result<(Frame, f64)>>> {
-    let width = require_video(input)?.width;
-    let reader = read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(width.min(640)), ..Default::default() })?.ahead(2);
+    let details = require_video(input)?;
+    let reader = read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(frame_width(&details, details.width.min(640))), ..Default::default() })?.ahead(2);
     Ok(reader.map(move |frame| {
         frame.map(|mut frame| {
             frame.time = round_to(frame.time, 3);
-            let scale = f64::from(width) / f64::from(frame.width);
+            let scale = f64::from(details.width) / f64::from(frame.width);
             (frame, scale)
         })
     }))
@@ -1484,7 +1490,7 @@ pub fn read(input: &str, every: f64, draw: Option<&str>) -> Result<Answer> {
     let mut checked = 0;
     // Reading is slow (about 2 s a frame), so a frame that looks the same as the last one read keeps its lines.
     let mut last_read: Option<(Vec<u8>, Vec<TextLine>)> = None;
-    for frame in read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(details.width.min(1280)), ..Default::default() })?.ahead(2) {
+    for frame in read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(frame_width(&details, details.width.min(1280))), ..Default::default() })?.ahead(2) {
         let frame = frame?;
         checked += 1;
         let scale = f64::from(details.width) / f64::from(frame.width);
@@ -1584,9 +1590,9 @@ fn moments_of(value: &Value) -> Vec<[f64; 2]> {
 // Guesses the models make on weak evidence are left out: text seen in only one check of a video, things seen
 // in only one check, and speech in sound that is too quiet (or, with the sounds model, does not sound like speech).
 // with_sound: false leaves out loudness and speech (watch asks only what a video looks like; loudness decodes all of it).
-fn index_file(file: &str, every: f64, cache: &Path, parts: &[String], with_sound: bool) -> Result<Map<String, Value>> {
+// kind: "picture", "video" or "sound".
+fn index_file(file: &str, kind: &str, every: f64, cache: &Path, parts: &[String], with_sound: bool) -> Result<Map<String, Value>> {
     let want = |part: &str| parts.iter().any(|p| p == part) && part_model(part).is_none_or(is_model_installed);
-    let kind = if is_picture(file) { "picture" } else if is_video(file) { "video" } else { "sound" };
     let mut entry = Map::new();
     entry.insert("kind".into(), json!(kind));
     let details = if kind == "picture" { None } else { Some(video::info(file)?) };
@@ -1762,7 +1768,8 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         record.insert("modified".into(), json!(modified));
         record.insert("every".into(), json!(every));
         record.insert("parts".into(), json!(parts_key));
-        match index_file(&path, every, &cache, &parts, true) {
+        let kind = if is_picture(&path) { "picture" } else if is_video(&path) { "video" } else { "sound" };
+        match index_file(&path, kind, every, &cache, &parts, true) {
             Ok(entry) => record.extend(entry),
             Err(error) => {
                 record.insert("error".into(), json!(error.to_string()));
@@ -1785,36 +1792,49 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
 
 /// The folder `look watch` and `listen hear` write their pictures and files into: `output`, or a new one for every
 /// run in the system's temporary folder (joedit-<kind>/<name>-<hash>-<random>), so two runs at once never share one.
-/// Runs there more than a day old are removed then. A read-only sandbox cannot make it, and says what to do.
+/// Runs there more than a day old are removed then: only folders a run made (they hold RUN_MARK), and never through
+/// a link. A read-only sandbox cannot make it, and says what to do.
 pub fn run_folder(kind: &str, input: &str, output: Option<&str>) -> Result<String> {
+    const RUN_MARK: &str = ".joedit-run";
     let folder = match output {
         Some(folder) => folder.to_string(),
         None => {
             let parent = std::env::temp_dir().join(format!("joedit-{kind}"));
+            if fs::symlink_metadata(&parent).is_ok_and(|m| !m.is_dir()) {
+                bail!("{} is a link or a file, not joEdit's folder. Remove it, or give --output.", path_string(&parent));
+            }
             let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
             for entry in fs::read_dir(&parent).into_iter().flatten().flatten() {
-                if entry.metadata().and_then(|m| m.modified()).is_ok_and(|changed| changed < day_ago) {
+                let ours = entry.file_type().is_ok_and(|t| t.is_dir()) && entry.path().join(RUN_MARK).is_file();
+                if ours && entry.metadata().and_then(|m| m.modified()).is_ok_and(|changed| changed < day_ago) {
                     let _ = fs::remove_dir_all(entry.path());
                 }
             }
-            let name = Path::new(input).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // The name's start (a folder name holds at most 255 bytes).
+            let mut name = Path::new(input).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            while name.len() > 100 {
+                name.pop();
+            }
             path_string(parent.join(format!("{name}-{}-{}", &short_hash(&resolve(input))[..8], random_id(6))))
         }
     };
     fs::create_dir_all(&folder).map_err(|error| {
         anyhow!("Could not make the folder {folder} ({error}). If you run in a read-only sandbox, run this command again with write access: it writes only its own pictures and notes there.")
     })?;
+    if output.is_none() {
+        fs::write(file_in(&folder, RUN_MARK), "")?;
+    }
     Ok(folder)
 }
 
 // How much the picture moves: the average change of each pixel's brightness (0..1) between small frames taken 4
 // times a second, averaged over every `every` seconds. 0 is a still picture; about 0.01 is someone talking or a slow
 // pan; 0.05 and more is fast movement. A change across a cut is left out, so cuts do not count as movement.
-fn motion(input: &str, length: f64, every: f64, cuts: &[f64]) -> Result<Vec<f64>> {
+fn motion(input: &str, details: &video::VideoInfo, length: f64, every: f64, cuts: &[f64]) -> Result<Vec<f64>> {
     const SAMPLES: f64 = 4.0;
     let count = ((length / every - 0.001).ceil() as usize).max(1);
     let (mut sums, mut seen) = (vec![0.0; count], vec![0usize; count]);
-    let mut reader = read_frames(input, &FrameOptions { fps: Some(SAMPLES), width: Some(64), ..Default::default() })?;
+    let mut reader = read_frames(input, &FrameOptions { fps: Some(SAMPLES), width: Some(frame_width(details, 64)), ..Default::default() })?;
     let (mut pixels, mut last) = (Vec::new(), Vec::new());
     let mut last_time = -1.0;
     let brightness = |p: &[u8]| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
@@ -1841,7 +1861,8 @@ fn motion(input: &str, length: f64, every: f64, cuts: &[f64]) -> Result<Vec<f64>
 /// text?, objects?, faces?, colors, notUsed?, checkedEvery, next }.
 pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>) -> Result<Answer> {
     let details = video::info(&require_file(input)?)?;
-    if details.width == 0 {
+    // Cover art in a music file is no picture to watch.
+    if !probe(input)?.streams.iter().any(|s| s.codec_type == "video" && s.disposition.attached_pic == 0) {
         bail!("This file has no picture. For its sound, use: {CLI} listen hear {}", json_text(&input));
     }
     if count < 1 {
@@ -1869,7 +1890,7 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
     out["scenes"] = json!(edges.windows(2).map(|pair| json!({ "start": pair[0], "end": pair[1] })).collect::<Vec<_>>());
     // Movement each second (each few seconds for videos over 10 minutes), and stretches of 2 s or more where nothing moves.
     let every_second = (length / 600.0).ceil().max(1.0);
-    let moves = motion(input, length, every_second, &cuts)?;
+    let moves = motion(input, &details, length, every_second, &cuts)?;
     let average = moves.iter().sum::<f64>() / moves.len().max(1) as f64;
     let mut still = Vec::new();
     let mut run_start = None;
@@ -1878,8 +1899,9 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
         match (quiet, run_start) {
             (true, None) => run_start = Some(i),
             (false, Some(start)) => {
-                if (i - start) as f64 * every_second >= 2.0 {
-                    still.push([start as f64 * every_second, (i as f64 * every_second).min(round(length))]);
+                let (from, to) = (start as f64 * every_second, (i as f64 * every_second).min(round(length)));
+                if to - from >= 2.0 {
+                    still.push([from, to]);
                 }
                 run_start = None;
             }
@@ -1914,14 +1936,14 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
     }
     out["busiest"] = json!(busiest);
     // What the AI models see, each only when it is installed. A model that fails is a warning: the rest still comes.
-    let checks = every.filter(|e| *e > 0.0).unwrap_or_else(|| (length / 30.0).ceil().max(2.0));
+    let checks = every.unwrap_or_else(|| (length / 30.0).ceil().max(2.0));
     let mut missing = Vec::new();
     for part in ["text", "things", "faces", "colors"] {
         if let Some(model) = part_model(part).filter(|m| !is_model_installed(m)) {
             missing.push(model);
             continue;
         }
-        match index_file(input, checks, Path::new(&folder), &[part.to_string()], false) {
+        match index_file(input, "video", checks, Path::new(&folder), &[part.to_string()], false) {
             Ok(mut found) => out[if part == "things" { "objects" } else { part }] = found.remove(part).unwrap_or(Value::Null),
             Err(error) => warn(&format!("{part} were left out: {error}")),
         }
@@ -1962,7 +1984,13 @@ pub fn commands() -> Commands {
             "watch",
             Command::new(
                 "watch <video> [--output folder] [--count 12] [--every N]  (everything about one video: shots, motion each second, text, objects and faces with times, a contact sheet and close-up strips of the busiest moments)",
-                |a| watch(a.arg(0), a.flag("output"), optional_number_flag(a, "count", 12.0)?.max(0.0) as usize, a.number("every")?),
+                |a| {
+                    let every = a.number("every")?;
+                    if every.is_some_and(|e| e <= 0.0) {
+                        bail!("--every is seconds, more than 0.");
+                    }
+                    watch(a.arg(0), a.flag("output"), optional_number_flag(a, "count", 12.0)?.max(0.0) as usize, every)
+                },
             ),
         ),
         (
