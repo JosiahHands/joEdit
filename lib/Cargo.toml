@@ -31,6 +31,8 @@ espeak-ng = { version = "0.3.0", default-features = false, features = ["bundled-
 fancy-regex = "0.17.0"
 flate2 = "1.1.11"
 hex = "0.4.3"
+# WAV files (sound::write_wav); web-audio-api already builds it.
+hound = "3.5.1"
 image = "0.25.10"
 indexmap = { version = "2.14.2", features = ["serde"] }
 libloading = "0.9.1"
@@ -71,7 +73,8 @@ web-audio-api = { version = "1.8.0", default-features = false }
 webp = { version = "0.3.1", default-features = false }
 # has_program: finds programs on the PATH like the shell does (Windows: PATHEXT, app aliases; Unix: may this user run it).
 which = "8.0.7"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# Reading zips only: deflate through flate2 (pure Rust, the flate2 above), without zopfli, a compressor joEdit never uses.
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 [target.'cfg(unix)'.dependencies]
 # Stopping a background job together with the programs it started (its process group).
@@ -89,7 +92,7 @@ lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std", 
 sha2 = "0.11.3"
 tar = { version = "0.4.46", default-features = false }
 ureq = "3.5.2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 # The builds that ship (release.yml: cargo build --profile dist): link-time optimization across all crates in one
 # code unit, symbols stripped. Measured against plain --release: a 31% smaller program (68 to 47 MB), the same

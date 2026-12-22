@@ -29,7 +29,11 @@ pub const RATE: u32 = 48000;
 /// Sound as numbers: one Vec per channel ([left, right]), each sample between -1 and 1.
 pub type Channels = Vec<Vec<f32>>;
 
-/// Decode any sound (or a video's sound) into [left, right], from `from` to `to` seconds (None = the end).
+/// FFmpeg filters that make any sound stereo the way a browser plays it: mono at full level in both channels (FFmpeg's
+/// own `-ac 2` puts it 3 dB lower in each), stereo as it is, more channels mixed down by FFmpeg as usual.
+pub const STEREO: &str = "aformat=channel_layouts=mono|stereo,pan=stereo|FL=FL+FC|FR=FR+FC";
+
+/// Decode any sound (or a video's sound) into [left, right] (a mono sound in both at full level), from `from` to `to` seconds (None = the end).
 pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
     let length = info(input)?.duration; // a clear message when the file has no sound (a picture, a silent video)
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
@@ -40,7 +44,7 @@ pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
     if let Some(to) = to {
         args.extend(strings!["-t", (to - from).max(0.01)]);
     }
-    args.extend(strings!["-vn", "-ac", "2", "-ar", RATE, "-f", "f32le", "-"]);
+    args.extend(strings!["-vn", "-af", STEREO, "-ar", RATE, "-f", "f32le", "-"]);
     // Read as it comes (not all bytes first), so a long sound is in memory once, not twice.
     // Started with spawn_safely and messages in a file, so no other program can hold this pipe open.
     let (messages, stderr) = Messages::new()?;
@@ -88,38 +92,30 @@ pub fn write_wav_16(output: &str, channels: &[Vec<f32>], rate: u32) -> Result<()
     write_wav_slices(output, &refs, rate, true)
 }
 
-// write_wav for borrowed channels (a rendered Web Audio buffer). sixteen: 16-bit whole numbers, not 32-bit floats.
+// write_wav for borrowed channels (a rendered Web Audio buffer), with hound. sixteen: 16-bit whole numbers, not 32-bit floats.
 fn write_wav_slices(output: &str, channels: &[&[f32]], rate: u32, sixteen: bool) -> Result<()> {
-    use std::io::Write;
-    let frames = channels.first().map_or(0, |c| c.len());
-    let count = channels.len() as u32;
-    let bytes: u32 = if sixteen { 2 } else { 4 };
-    let size = frames as u32 * count * bytes;
-    let mut data = std::io::BufWriter::new(fs::File::create(output)?);
-    data.write_all(b"RIFF")?;
-    data.write_all(&(36 + size).to_le_bytes())?;
-    data.write_all(b"WAVEfmt ")?;
-    data.write_all(&16u32.to_le_bytes())?;
-    data.write_all(&(if sixteen { 1u16 } else { 3u16 }).to_le_bytes())?; // 1 = whole numbers, 3 = float numbers
-    data.write_all(&(count as u16).to_le_bytes())?;
-    data.write_all(&rate.to_le_bytes())?;
-    data.write_all(&(rate * count * bytes).to_le_bytes())?;
-    data.write_all(&((count * bytes) as u16).to_le_bytes())?;
-    data.write_all(&(bytes as u16 * 8).to_le_bytes())?;
-    data.write_all(b"data")?;
-    data.write_all(&size.to_le_bytes())?;
+    let (bits_per_sample, sample_format) = if sixteen { (16, hound::SampleFormat::Int) } else { (32, hound::SampleFormat::Float) };
+    let mut wav = hound::WavWriter::create(output, hound::WavSpec { channels: channels.len() as u16, sample_rate: rate, bits_per_sample, sample_format })?;
     // Channels interleaved: left, right, left, right ...
-    for i in 0..frames {
+    for i in 0..channels.first().map_or(0, |c| c.len()) {
         for channel in channels {
             let sample = channel.get(i).copied().unwrap_or(0.0);
             if sixteen {
-                data.write_all(&((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())?;
+                wav.write_sample((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)?;
             } else {
-                data.write_all(&sample.to_le_bytes())?;
+                wav.write_sample(sample)?;
             }
         }
     }
-    data.flush()?;
+    wav.finalize()?;
+    // hound marks one float channel "front left" (FFmpeg then mixes it 3 dB down and will not encode it as AAC):
+    // mark it mono (front centre) in the channel mask, bytes 40-43 of its header.
+    if channels.len() == 1 && !sixteen {
+        use std::io::{Seek, Write};
+        let mut file = fs::OpenOptions::new().write(true).open(output)?;
+        file.seek(std::io::SeekFrom::Start(40))?;
+        file.write_all(&4u32.to_le_bytes())?;
+    }
     Ok(())
 }
 
@@ -2190,7 +2186,7 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
         info(&require_file(input)?)?;
     }
     // Give every input the same sample rate (48000, like the rest of joEdit) and channels so they can be joined.
-    let mut parts: Vec<String> = (0..inputs.len()).map(|n| format!("[{n}:a]aresample={RATE},aformat=channel_layouts=stereo[a{n}]")).collect();
+    let mut parts: Vec<String> = (0..inputs.len()).map(|n| format!("[{n}:a]aresample={RATE},{STEREO}[a{n}]")).collect();
     let labels: String = (0..inputs.len()).map(|n| format!("[a{n}]")).collect();
     parts.push(format!("{labels}concat=n={}:v=0:a=1[out]", inputs.len()));
     let mut args: Vec<String> = inputs.iter().flat_map(|file| strings!["-i", file]).collect();

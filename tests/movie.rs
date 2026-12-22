@@ -768,6 +768,28 @@ fn master_none_keeps_the_mix_as_given() {
 }
 
 #[test]
+fn a_mono_sound_mixes_as_loud_as_its_stereo_copy() {
+    // A browser plays mono at full level in both speakers (FFmpeg's own -ac 2 is 3 dB quieter): so does a movie,
+    // as an audio clip and as a video scene's own sound.
+    let dir = folder("movie-mono", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-ac", "1", &at(&dir, "mono.wav")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at(&dir, "mono.wav"), "-af", "pan=stereo|c0=c0|c1=c0", &at(&dir, "stereo.wav")]);
+    let source = level(&at(&dir, "stereo.wav"), 0.2, 1.8);
+    for kind in ["mono", "stereo"] {
+        let sound = at(&dir, &format!("{kind}.wav"));
+        let video = at(&dir, &format!("{kind}.mov"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=160x90:d=2", "-i", &sound, "-c:v", "libx264", "-c:a", "pcm_s16le", "-shortest", &video]);
+        let clip = json!({ "size": "160x90", "master": "none", "scenes": [{ "color": "#000000", "duration": 2 }], "audio": [{ "file": format!("{kind}.wav") }] });
+        let scene = json!({ "size": "160x90", "master": "none", "scenes": [{ "video": format!("{kind}.mov") }] });
+        for (name, film) in [("clip", clip), ("scene", scene)] {
+            let output = at(&dir, &format!("{kind}-{name}.wav"));
+            ok_json(&["movie", "render", &write(&dir, &format!("{kind}-{name}.json"), &film), &output]);
+            near(level(&output, 0.2, 1.8), source, 0.3);
+        }
+    }
+}
+
+#[test]
 fn render_options_choose_codec_size_fps_quality_and_sound_only_outputs() {
     let dir = folder("movie-output", &["in.mp4"]);
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=3:a=0.3", "-ac", "2", &at(&dir, "noise.wav")]);
