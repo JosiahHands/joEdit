@@ -20,17 +20,28 @@ path = "lib.rs"
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
+# music: the audio EQ cookbook filters (part EQ, drum machine, the master's shelves).
+biquad = "0.6.0"
 ctrlc = { version = "3.5.3", features = ["termination"] }
 # CSS colors ("gold", "#FFD166", "rgba(0,0,0,0.6)", "hsl(…)") everywhere a color is given.
 csscolorparser = "0.9.2"
 dunce = "1.0.5"
+# music: loudness (LUFS) and true peak, EBU R128 / ITU-R BS.1770.
+ebur128 = "0.1.11"
 # voice: text to sounds (IPA) for Kokoro, a pure Rust eSpeak NG with the data of its five languages built in.
 # voice.rs names its data folder after this version.
 espeak-ng = { version = "0.3.0", default-features = false, features = ["bundled-data-en", "bundled-data-es", "bundled-data-fr", "bundled-data-it", "bundled-data-pt"] }
 # Regular expressions with look-around (voice: the text clean-up Kokoro was made with).
 fancy-regex = "0.17.0"
+# picture animate: resizing with SIMD, straight from image's RgbaImage; crops at sub-pixel positions, so a slow
+# camera move glides.
+fast_image_resize = { version = "6.2.0", features = ["image"] }
 flate2 = "1.1.11"
+# music: the master's look-ahead limiter.
+fundsp = { version = "0.23.0", default-features = false, features = ["std"] }
 hex = "0.4.3"
+# WAV files (sound::write_wav); web-audio-api already builds it.
+hound = "3.5.1"
 image = "0.25.10"
 indexmap = { version = "2.14.2", features = ["serde"] }
 libloading = "0.9.1"
@@ -42,9 +53,15 @@ ndarray = "0.17.2"
 # ONNX Runtime is not linked in: it is loaded at run time from libs/onnxruntime (`joedit install onnxruntime`,
 # core/pins.rs pins Microsoft's build of the version this ort needs; build.rs fetches it for a source checkout).
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+# canvas: data: URLs ("%20" → " ").
+percent-encoding = "2.3.2"
+# Work on every processor core (picture animate makes many frames at once).
+rayon = "1.12.0"
 regex = "1.13.2"
 resvg = "0.50.0"
 rquickjs = { version = "0.15.0", features = ["loader", "array-buffer"] }
+# music: 4x up and back for the master's limiter (the rubato web-audio-api's hrtf already brings).
+rubato = "3.0.0"
 rustfft = "6.4.1"
 # rustysynth 1.3.8 (libs/rustysynth) with one change: auto_allocate_voices, so no sounding note is cut when many play.
 rustysynth = { path = "libs/rustysynth" }
@@ -57,19 +74,23 @@ skia-safe = { version = "0.158.0", features = ["textlayout"] }
 # Edit distance, for "Did you mean ...?".
 strsim = "0.11.1"
 sysinfo = "0.39.6"
-# Ogg Vorbis, to unpack .sf3 instrument sounds for rustysynth (web-audio-api brings its own symphonia 0.5).
+# Ogg Vorbis, to unpack .sf3 instrument sounds for rustysynth: the symphonia 0.6 web-audio-api decodes with (its creek
+# dependency, which has no symphonia 0.6 release, still brings 0.5).
 symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis"] }
 # Unpacking add-on downloads (.tar.xz, .tar.gz) in Rust: no tar program needed.
 tar = { version = "0.4.46", default-features = false }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tungstenite = "0.30.0"
 ureq = "3.5.2"
+# file: URLs and paths (import.meta.url, node:url, imports written as URLs, Chrome's pages), as the WHATWG URL standard says.
+url = "2.5.9"
 web-audio-api = { version = "1.8.0", default-features = false }
 # .webp pictures: libwebp, built from source with its SIMD code (far faster than the bundled ffmpeg's).
 webp = { version = "0.3.1", default-features = false }
 # has_program: finds programs on the PATH like the shell does (Windows: PATHEXT, app aliases; Unix: may this user run it).
 which = "8.0.7"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# Reading zips only: deflate through flate2 (pure Rust, the flate2 above), without zopfli, a compressor joEdit never uses.
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 [target.'cfg(unix)'.dependencies]
 # Stopping a background job together with the programs it started (its process group).
@@ -87,7 +108,7 @@ lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std", 
 sha2 = "0.11.3"
 tar = { version = "0.4.46", default-features = false }
 ureq = "3.5.2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 # The builds that ship (release.yml: cargo build --profile dist): link-time optimization across all crates in one
 # code unit, symbols stripped. Measured against plain --release: a 31% smaller program (68 to 47 MB), the same

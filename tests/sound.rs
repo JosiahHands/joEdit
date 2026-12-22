@@ -218,6 +218,54 @@ fn duck_starts_dipping_before_the_voice_and_reports_when_people_speak() {
 }
 
 #[test]
+fn a_mono_sound_decodes_and_joins_at_full_level_in_both_channels() {
+    // Like a browser: mono in both channels as it is (FFmpeg's own -ac 2 is 3 dB quieter).
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-ac", "1", &file("mono.wav")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("mono.wav"), "-af", "pan=stereo|c0=c0|c1=c0", &file("mono-copy.wav")]);
+    let mono = sound::decode(&file("mono.wav"), 0.0, None).unwrap();
+    assert_eq!(mono, sound::decode(&file("mono-copy.wav"), 0.0, None).unwrap());
+    // concat joins it with a stereo sound at that level too.
+    ok(&["sound", "concat", &file("mono.wav"), &file("mono-copy.wav"), &file("mono-joined.wav")]);
+    near(level(&file("mono-joined.wav"), 0.2, 0.6, "anull"), level(&file("mono-joined.wav"), 1.2, 0.6, "anull"), 0.1);
+    // write_wav keeps one channel mono (hound marks it front left), so it stays at full level and AAC takes it.
+    sound::write_wav(&file("mono-written.wav"), &mono[..1], sound::RATE).unwrap();
+    assert_eq!(sound::decode(&file("mono-written.wav"), 0.0, None).unwrap(), mono);
+    ok(&["sound", "convert", &file("mono-written.wav"), &file("mono-written.m4a")]);
+}
+
+#[test]
+fn write_wav_refuses_no_channels_and_a_0_hz_rate_before_making_a_file() {
+    // hound would panic on both (a modulo and a division by zero).
+    let run = |name: &str, channels: &[Vec<f32>], rate: u32| (sound::write_wav(&file(name), channels, rate).unwrap_err().to_string(), fs::exists(file(name)).unwrap());
+    let (error, made) = run("no-channels.wav", &[], 48000);
+    assert!(error.contains("1 to 16383 channels") && !made, "{error}");
+    let (error, made) = run("no-rate.wav", &[vec![0.0; 10]], 0);
+    assert!(error.contains("above 0 Hz") && !made, "{error}");
+    assert!(sound::write_wav_16(&file("no-rate-16.wav"), &[vec![0.0; 10]], 0).is_err());
+}
+
+#[test]
+fn file_urls_escape_a_hash_and_read_percent_23_back_as_one() {
+    // The url crate: %23 is a '#' in the name, a real '#' starts the fragment (left out of the path).
+    #[cfg(unix)]
+    {
+        assert_eq!(sound::file_url("/tmp/a#b c.mjs").unwrap(), "file:///tmp/a%23b%20c.mjs");
+        assert_eq!(sound::url_file("file:///tmp/a%23b.mjs").unwrap(), std::path::Path::new("/tmp/a#b.mjs"));
+        assert_eq!(sound::url_file("file:///tmp/a.mjs?v=1#top").unwrap(), std::path::Path::new("/tmp/a.mjs"));
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(sound::file_url(r"C:\a#b c.mjs").unwrap(), "file:///C:/a%23b%20c.mjs");
+        assert_eq!(sound::file_url(r"\\?\C:\a.mjs").unwrap(), "file:///C:/a.mjs");
+        assert_eq!(sound::url_file("file:///C:/a%23b.mjs").unwrap(), std::path::Path::new(r"C:\a#b.mjs"));
+        // A UNC path keeps its server and share.
+        assert_eq!(sound::file_url(r"\\server\share\a#b c.mjs").unwrap(), "file://server/share/a%23b%20c.mjs");
+        assert_eq!(sound::url_file("file://server/share/a%23b.mjs").unwrap(), std::path::Path::new(r"\\server\share\a#b.mjs"));
+    }
+    assert!(sound::url_file("https://example.com/a.mjs").is_err());
+}
+
+#[test]
 fn timeline_places_loops_and_pans_clips_from_json() {
     let _ = (&*DUCK_FILES, &*TONE);
     let clips = serde_json::json!([

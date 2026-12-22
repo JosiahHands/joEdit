@@ -29,7 +29,11 @@ pub const RATE: u32 = 48000;
 /// Sound as numbers: one Vec per channel ([left, right]), each sample between -1 and 1.
 pub type Channels = Vec<Vec<f32>>;
 
-/// Decode any sound (or a video's sound) into [left, right], from `from` to `to` seconds (None = the end).
+/// FFmpeg filters that make any sound stereo the way a browser plays it: mono at full level in both channels (FFmpeg's
+/// own `-ac 2` puts it 3 dB lower in each), stereo as it is, more channels mixed down by FFmpeg as usual.
+pub const STEREO: &str = "aformat=channel_layouts=mono|stereo,pan=stereo|FL=FL+FC|FR=FR+FC";
+
+/// Decode any sound (or a video's sound) into [left, right] (a mono sound in both at full level), from `from` to `to` seconds (None = the end).
 pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
     let length = info(input)?.duration; // a clear message when the file has no sound (a picture, a silent video)
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
@@ -40,7 +44,7 @@ pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
     if let Some(to) = to {
         args.extend(strings!["-t", (to - from).max(0.01)]);
     }
-    args.extend(strings!["-vn", "-ac", "2", "-ar", RATE, "-f", "f32le", "-"]);
+    args.extend(strings!["-vn", "-af", STEREO, "-ar", RATE, "-f", "f32le", "-"]);
     // Read as it comes (not all bytes first), so a long sound is in memory once, not twice.
     // Started with spawn_safely and messages in a file, so no other program can hold this pipe open.
     let (messages, stderr) = Messages::new()?;
@@ -88,38 +92,37 @@ pub fn write_wav_16(output: &str, channels: &[Vec<f32>], rate: u32) -> Result<()
     write_wav_slices(output, &refs, rate, true)
 }
 
-// write_wav for borrowed channels (a rendered Web Audio buffer). sixteen: 16-bit whole numbers, not 32-bit floats.
+// write_wav for borrowed channels (a rendered Web Audio buffer), with hound. sixteen: 16-bit whole numbers, not 32-bit floats.
 fn write_wav_slices(output: &str, channels: &[&[f32]], rate: u32, sixteen: bool) -> Result<()> {
-    use std::io::Write;
-    let frames = channels.first().map_or(0, |c| c.len());
-    let count = channels.len() as u32;
-    let bytes: u32 = if sixteen { 2 } else { 4 };
-    let size = frames as u32 * count * bytes;
-    let mut data = std::io::BufWriter::new(fs::File::create(output)?);
-    data.write_all(b"RIFF")?;
-    data.write_all(&(36 + size).to_le_bytes())?;
-    data.write_all(b"WAVEfmt ")?;
-    data.write_all(&16u32.to_le_bytes())?;
-    data.write_all(&(if sixteen { 1u16 } else { 3u16 }).to_le_bytes())?; // 1 = whole numbers, 3 = float numbers
-    data.write_all(&(count as u16).to_le_bytes())?;
-    data.write_all(&rate.to_le_bytes())?;
-    data.write_all(&(rate * count * bytes).to_le_bytes())?;
-    data.write_all(&((count * bytes) as u16).to_le_bytes())?;
-    data.write_all(&(bytes as u16 * 8).to_le_bytes())?;
-    data.write_all(b"data")?;
-    data.write_all(&size.to_le_bytes())?;
+    // hound panics on no channels or a 0 Hz rate, and keeps a frame's bytes in 16 bits and a second's in 32:
+    // refuse what it cannot write before the file is made.
+    let frame_bytes = channels.len() * 4;
+    let fits = frame_bytes > 0 && frame_bytes <= usize::from(u16::MAX) && rate > 0 && (frame_bytes as u64) * u64::from(rate) <= u64::from(u32::MAX);
+    if !fits {
+        bail!("A WAV file needs 1 to 16383 channels and a sample rate above 0 Hz, not {} channels at {rate} Hz.", channels.len());
+    }
+    let (bits_per_sample, sample_format) = if sixteen { (16, hound::SampleFormat::Int) } else { (32, hound::SampleFormat::Float) };
+    let mut wav = hound::WavWriter::create(output, hound::WavSpec { channels: channels.len() as u16, sample_rate: rate, bits_per_sample, sample_format })?;
     // Channels interleaved: left, right, left, right ...
-    for i in 0..frames {
+    for i in 0..channels.first().map_or(0, |c| c.len()) {
         for channel in channels {
             let sample = channel.get(i).copied().unwrap_or(0.0);
             if sixteen {
-                data.write_all(&((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())?;
+                wav.write_sample((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)?;
             } else {
-                data.write_all(&sample.to_le_bytes())?;
+                wav.write_sample(sample)?;
             }
         }
     }
-    data.flush()?;
+    wav.finalize()?;
+    // hound marks one float channel "front left" (FFmpeg then mixes it 3 dB down and will not encode it as AAC):
+    // mark it mono (front centre) in the channel mask, bytes 40-43 of its header.
+    if channels.len() == 1 && !sixteen {
+        use std::io::{Seek, Write};
+        let mut file = fs::OpenOptions::new().write(true).open(output)?;
+        file.seek(std::io::SeekFrom::Start(40))?;
+        file.write_all(&4u32.to_le_bytes())?;
+    }
     Ok(())
 }
 
@@ -862,26 +865,11 @@ const DESIGN_PRELUDE: &str = r##"
 
   // ---------- Node built-ins: URL, node:url, node:path, node:fs ----------
 
-  // Enough of URL for files: new URL("./kick.wav", import.meta.url).
+  // URL as the url crate reads it (the WHATWG standard, as in Node): new URL("./kick.wav", import.meta.url).
   class URL {
     constructor(url, base) {
-      url = String(url);
-      if (/^[a-z][a-z\d+.-]+:/i.test(url)) this.href = url; // a scheme has 2+ letters, so "C:\" is not one
-      else if (base === undefined) throw new TypeError(`Invalid URL: ${url}`);
-      else {
-        const root = String(base instanceof URL ? base.href : base);
-        const origin = root.match(/^[a-z][a-z\d+.-]*:\/\/[^/]*/i)?.[0] ?? "";
-        const folder = url.startsWith("/") ? "" : root.slice(origin.length).replace(/[?#].*$/, "").replace(/[^/]*$/, "");
-        const parts = [];
-        for (const part of (folder + url).split("/")) {
-          if (part === "..") parts.length > 1 && parts.pop();
-          else if (part !== ".") parts.push(part);
-        }
-        this.href = origin + parts.join("/");
-      }
+      [this.href, this.protocol, this.pathname] = studio.url("parse", base === undefined ? [String(url)] : [String(url), String(base)]);
     }
-    get protocol() { return this.href.slice(0, this.href.indexOf(":") + 1); }
-    get pathname() { return this.href.replace(/^[a-z][a-z\d+.-]*:(\/\/[^/]*)?/i, "").replace(/[?#].*$/, ""); }
     toString() { return this.href; }
     toJSON() { return this.href; }
   }
@@ -902,17 +890,8 @@ const DESIGN_PRELUDE: &str = r##"
     relative: (from, to) => studio.path("relative", [String(from), String(to)]),
   };
 
-  const fileURLToPath = (url) => {
-    const href = url instanceof URL ? url.href : String(url);
-    if (!href.startsWith("file:")) throw new TypeError(`The URL must be of scheme file: ${href}`);
-    const file = decodeURIComponent(new URL(href).pathname);
-    return studio.windows ? file.replace(/^\/([A-Za-z]:)/, "$1").replaceAll("/", "\\") : file;
-  };
-  const pathToFileURL = (file) => {
-    let absolute = path.resolve(String(file)).replaceAll("\\", "/");
-    if (!absolute.startsWith("/")) absolute = `/${absolute}`;
-    return new URL(`file://${encodeURI(absolute).replaceAll("?", "%3F").replaceAll("#", "%23")}`);
-  };
+  const fileURLToPath = (url) => studio.url("fileURLToPath", [String(url)])[0];
+  const pathToFileURL = (file) => new URL(studio.url("pathToFileURL", [path.resolve(String(file))])[0]);
   const toPath = (file) => (file instanceof URL ? fileURLToPath(file) : String(file));
 
   const fs = {
@@ -1418,6 +1397,36 @@ pub(crate) fn node_path(action: &str, parts: &[String]) -> std::result::Result<S
     })
 }
 
+// node:url and URL for scripts, with the url crate (the WHATWG URL standard, as in Node): "parse" [url, base?] →
+// [href, protocol, pathname], "pathToFileURL" [path] → [href], "fileURLToPath" [url] → [path].
+pub(crate) fn node_url(action: &str, parts: &[String]) -> Answered<Vec<String>> {
+    let first = parts.first().map_or("", String::as_str);
+    Ok(match action {
+        "parse" => {
+            let base = parts.get(1).map(|base| url::Url::parse(base).map_err(|_| format!("Invalid base URL: {base}"))).transpose()?;
+            let url = url::Url::options().base_url(base.as_ref()).parse(first).map_err(|_| format!("Invalid URL: {first}"))?;
+            vec![url.to_string(), format!("{}:", url.scheme()), url.path().to_string()]
+        }
+        "pathToFileURL" => vec![file_url(first)?],
+        "fileURLToPath" => vec![path_string(url_file(first)?)],
+        _ => return Err(format!("node:url has no {action}.")),
+    })
+}
+
+/// A file's path as a file: URL, with the url crate: /a b/c#1.js → file:///a%20b/c%231.js, C:\x.js → file:///C:/x.js,
+/// \\server\share\x.js → file://server/share/x.js (import.meta.url, pathToFileURL, the pages Chrome opens).
+pub fn file_url(path: impl AsRef<Path>) -> Answered<String> {
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    url::Url::from_file_path(&path).map(String::from).map_err(|()| format!("{} cannot be written as a file: URL.", path.display()))
+}
+
+/// A file: URL's path, with the url crate: the ?query and #fragment come off before the %-escapes are decoded
+/// (file:///a%23b.js → /a#b.js; Windows: file:///C:/x.js → C:\x.js, file://server/share/x.js → \\server\share\x.js).
+pub fn url_file(url: &str) -> Answered<std::path::PathBuf> {
+    let file = url::Url::parse(url).ok().filter(|parsed| parsed.scheme() == "file");
+    file.and_then(|file| file.to_file_path().ok()).ok_or_else(|| format!("The URL must be of scheme file and name a file on this computer: {url}"))
+}
+
 // Decode a sound file's bytes at RATE, keeping its channels (ctx.decodeAudioData).
 fn decode_bytes(bytes: &[u8]) -> Result<Channels> {
     with_temp_dir(|folder| {
@@ -1562,6 +1571,7 @@ fn studio_object<'js>(js: &Ctx<'js>, studio: &Rc<RefCell<Studio>>) -> rquickjs::
     )?;
     object.set("mkdir", Function::new(js.clone(), |js: Ctx<'_>, path: String| guard(&js, || fs::create_dir_all(&path).map_err(|e| file_error(e, "mkdir", &path))))?)?;
     object.set("path", Function::new(js.clone(), |js: Ctx<'_>, action: String, parts: Vec<String>| guard(&js, || node_path(&action, &parts)))?)?;
+    object.set("url", Function::new(js.clone(), |js: Ctx<'_>, action: String, parts: Vec<String>| guard(&js, || node_url(&action, &parts)))?)?;
     // console.log goes to stderr (stdout is joEdit's JSON answer).
     object.set("log", Function::new(js.clone(), |text: String| eprintln!("{text}"))?)?;
     Ok(object)
@@ -1585,26 +1595,10 @@ fn script_error(js: &Ctx<'_>, error: rquickjs::Error) -> Error {
     }
 }
 
-// A file's path as a file: URL (import.meta.url): /a b/c.js → file:///a%20b/c.js, C:\x.js → file:///C:/x.js.
-fn file_url(path: &str) -> String {
-    let mut path = path.replace('\\', "/");
-    if !path.starts_with('/') {
-        path.insert(0, '/');
-    }
-    let mut url = String::from("file://");
-    for byte in path.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => url.push(byte as char),
-            _ => url.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    url
-}
-
 // import.meta.url, .filename and .dirname of a script file, as in Node.
 pub(crate) fn set_import_meta(module: &Module<'_>, path: &str) -> rquickjs::Result<()> {
     let meta = module.meta()?;
-    meta.set("url", file_url(path))?;
+    meta.set("url", file_url(path).map_err(|_| rquickjs::Error::new_loading(path))?)?;
     meta.set("filename", path)?;
     meta.set("dirname", Path::new(path).parent().map(path_string).unwrap_or_default())?;
     Ok(())
@@ -2190,7 +2184,7 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
         info(&require_file(input)?)?;
     }
     // Give every input the same sample rate (48000, like the rest of joEdit) and channels so they can be joined.
-    let mut parts: Vec<String> = (0..inputs.len()).map(|n| format!("[{n}:a]aresample={RATE},aformat=channel_layouts=stereo[a{n}]")).collect();
+    let mut parts: Vec<String> = (0..inputs.len()).map(|n| format!("[{n}:a]aresample={RATE},{STEREO}[a{n}]")).collect();
     let labels: String = (0..inputs.len()).map(|n| format!("[a{n}]")).collect();
     parts.push(format!("{labels}concat=n={}:v=0:a=1[out]", inputs.len()));
     let mut args: Vec<String> = inputs.iter().flat_map(|file| strings!["-i", file]).collect();

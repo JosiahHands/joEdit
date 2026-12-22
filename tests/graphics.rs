@@ -208,12 +208,6 @@ fn canvas_says_when_a_module_does_not_export_a_drawing() {
     assert!(run.stderr.contains("broken.mjs line 3"), "{}", run.stderr);
 }
 
-// A file: URL for a path (for imports written as URLs).
-fn file_url(path: &str) -> String {
-    let path = path.replace('\\', "/").replace(' ', "%20");
-    if path.starts_with('/') { format!("file://{path}") } else { format!("file:///{path}") }
-}
-
 #[test]
 fn every_canvas_frame_starts_fresh_like_save_and_restore_around_it() {
     // Each frame moves and clips the canvas; the next frame must start with no transform and no clip,
@@ -244,18 +238,21 @@ fn every_canvas_frame_starts_fresh_like_save_and_restore_around_it() {
 fn canvas_modules_can_use_napi_canvas_node_built_ins_and_file_imports() {
     paint(&file("napi-red.png"), 4, 4, |_, _| RED);
     fs::write(file("napi-blue.mjs"), "export const blue = \"#0000ff\";\n").unwrap();
-    fs::write(file("napi-green.mjs"), "export const green = \"#00ff00\";\n").unwrap();
+    // A '#' in a name imported as a file: URL is %23 there, not the start of a fragment.
+    fs::write(file("napi-green #1.mjs"), "export const green = \"#00ff00\";\n").unwrap();
     let font = lib().join("libs").join("fonts").join("BebasNeue.ttf").to_string_lossy().into_owned();
     fs::write(file("napi-font.json"), serde_json::json!({ "font": font }).to_string()).unwrap();
     let module = r#"import { createCanvas, loadImage, GlobalFonts } from "@napi-rs/canvas";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { blue } from "BLUE";
 import { green } from "GREEN";
 const here = path.dirname(fileURLToPath(import.meta.url));
 export default async function draw(ctx, t, info) {
   if (!existsSync(path.join(here, "napi-red.png"))) throw new Error("import.meta.url, node:path and node:fs do not agree: " + here);
+  const hashed = path.join(here, "napi-green #1.mjs");
+  if (!pathToFileURL(hashed).href.endsWith("/napi-green%20%231.mjs") || fileURLToPath(pathToFileURL(hashed)) !== hashed) throw new Error("file: URL of " + hashed + ": " + pathToFileURL(hashed));
   // An offscreen canvas, drawn scaled onto the frame.
   const off = createCanvas(10, 10);
   const o = off.getContext("2d");
@@ -283,7 +280,7 @@ export default async function draw(ctx, t, info) {
 }
 "#
     .replace("BLUE", &file("napi-blue.mjs").replace('\\', "\\\\"))
-    .replace("GREEN", &file_url(&file("napi-green.mjs")));
+    .replace("GREEN", &joedit::areas::sound::file_url(file("napi-green #1.mjs")).unwrap());
     fs::write(file("napi.mjs"), module).unwrap();
     ok(&["graphics", "canvas", &file("napi.mjs"), &file("napi.png"), "--width", "60", "--height", "20", "--data", &file("napi-font.json")]);
     let out = file("napi.png");

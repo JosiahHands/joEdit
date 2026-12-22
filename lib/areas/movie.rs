@@ -485,7 +485,7 @@ const BLENDS: &[(&str, BlendMode)] = &[
     ("luminosity", BlendMode::Luminosity),
 ];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 8; // bump to throw away old cached scenes after changing how scenes render
+const CACHE_VERSION: u32 = 9; // bump to throw away old cached scenes after changing how scenes render
 
 fn blend(name: &str) -> Option<BlendMode> {
     BLENDS.iter().find(|(n, _)| *n == name).map(|(_, mode)| *mode)
@@ -1108,7 +1108,7 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
     if truthy(get("effects")) {
         let graph = serde_json::from_value::<Effects>(movie["effects"].clone())
             .map_err(Error::from)
-            .and_then(|effects| video::effects_graph(&effects, "in", "out"));
+            .and_then(|effects| video::effects_graph(&effects, "in", "out", ""));
         if let Err(error) = graph {
             check.error(format!("effects: {}", error.to_string().replace("--", "")));
         }
@@ -1274,7 +1274,8 @@ impl Ctx {
     }
 }
 
-const AUDIO_FORMAT: &str = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo";
+// Scene sound: 48000 per second, stereo the way sound::STEREO makes it (a mono sound at full level in both channels).
+const AUDIO_FORMAT: &str = "aresample=48000,aformat=channel_layouts=mono|stereo,pan=stereo|FL=FL+FC|FR=FR+FC,aformat=sample_fmts=fltp";
 fn silence() -> Vec<String> {
     strings!["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
 }
@@ -1328,18 +1329,6 @@ fn sdr_filter(clip: &str) -> String {
 fn ffmpeg_color(color: &str) -> Result<String> {
     let [r, g, b, _] = color_rgba(color)?;
     Ok(format!("0x{r:02x}{g:02x}{b:02x}"))
-}
-
-// A filter graph with its inner labels made unique (so the same graph can be used for several scenes in one
-// ffmpeg run). The labels `from` and `to` stay as they are.
-fn unique_labels(graph: &str, from: &str, to: &str, tag: &str) -> String {
-    static LABEL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9_]+)\]").expect("label pattern"));
-    LABEL
-        .replace_all(graph, |found: &regex::Captures| {
-            let name = &found[1];
-            if name == from || name == to || name.contains(':') { found[0].to_string() } else { format!("[{name}_{tag}]") }
-        })
-        .into_owned()
 }
 
 // Files a canvas module or html page uses (what it imports, pictures, data, styles), found by the names written in
@@ -1420,12 +1409,6 @@ fn movie_uses_gpu(movie: &Movie) -> bool {
         || movie.scenes.iter().any(|scene| scene.fx.is_some() || made_on_gpu(scene) || transition_of(scene).is_some_and(|t| is_gpu_transition(&t.kind)))
 }
 
-// Start the GPU on this thread before any text is drawn on it: on macOS, raylib's window cannot open on a thread
-// that has already loaded fonts (Skia's FontMgr); the program would abort.
-fn start_gpu() -> Result<()> {
-    fx::prepare_effects(&["invert".to_string()], &IndexMap::new(), None).map(|_| ())
-}
-
 // Work for the GPU thread, sent by the threads that render scenes.
 type GpuWork<'a> = Box<dyn FnOnce() + Send + 'a>;
 
@@ -1450,13 +1433,6 @@ struct SceneSource {
     source: Source,
     sound: String,
     made: Option<String>, // a working copy made by a generator (title, canvas, html, parallax)
-}
-
-// Read a picture's camera move (`picture animate`) as an input and a filter, to run inside the scene's own graph.
-fn animate_source(args: &[String]) -> Option<(String, String)> {
-    let input = args.get(args.iter().position(|a| a == "-i")? + 1)?.clone();
-    let filter = args.get(args.iter().position(|a| a == "-vf")? + 1)?.clone();
-    (args.iter().filter(|a| *a == "-i").count() == 1).then_some((input, filter))
 }
 
 // The scene's picture and sound, before text, look, layers and fx.
@@ -1522,16 +1498,8 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
             fps: Some(fps),
             amount: None,
         };
-        let args = picture::animate_args(&path_from(&ctx.base, image), &made, &options)?.args;
-        // The camera move runs inside the scene's own graph: no working copy to encode and read back.
-        if let Some((input, filter)) = animate_source(&args) {
-            return Ok(SceneSource {
-                source: Source { inputs: [strings!["-i", input], silence()].concat(), graphs: vec![format!("[0:v]{filter},{fit}[v]")], cwd: None },
-                sound: format!("[1:a]{AUDIO_FORMAT}[a]"),
-                made: None,
-            });
-        }
-        ffmpeg(&args)?;
+        // picture animate makes the camera move as the working copy (it is fast and final: a plain scene copies it).
+        picture::animate(&path_from(&ctx.base, image), &made, &options)?;
         return Ok(made_source(made));
     }
     if let Some(title) = &scene.title {
@@ -1610,12 +1578,12 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     }
     // The film's look, under the text.
     if let Some((look, strength)) = graded {
-        graphs.push(unique_labels(&video::grade_graph(look, *strength, &label, "film")?, &label, "film", "film"));
+        graphs.push(video::grade_graph(look, *strength, &label, "film", "_film")?);
         label = "film".into();
     }
     // The film's effects (vignette, grain ...), also under the text.
     if let Some(effects) = effects {
-        graphs.push(unique_labels(&video::effects_graph(effects, &label, "filmfx")?, &label, "filmfx", "filmfx"));
+        graphs.push(video::effects_graph(effects, &label, "filmfx", "_filmfx")?);
         label = "filmfx".into();
     }
     for (k, overlay) in scene.text.iter().flatten().enumerate() {
@@ -1634,7 +1602,7 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     }
     // The scene's own color grade.
     if let Some(look) = &scene.look {
-        graphs.push(unique_labels(&video::grade_graph(look, 1.0, &label, "graded")?, &label, "graded", "look"));
+        graphs.push(video::grade_graph(look, 1.0, &label, "graded", "_look")?);
         label = "graded".into();
     }
     if label != "v" {
@@ -2516,7 +2484,7 @@ fn finish_picture(movie: &Movie, joined: &Joined, output: &str, length: f64, len
     let mut graphs = joined.picture.clone();
     let mut label = "joined".to_string();
     if let (_, Some(frame)) = split_effects(movie.effects.as_ref(), ctx.unit) {
-        graphs.push(video::effects_graph(&frame, &label, "fx")?);
+        graphs.push(video::effects_graph(&frame, &label, "fx", "")?);
         label = "fx".into();
     }
     for (k, overlay) in caption_overlays(movie, words, length, lengths, ctx)?.into_iter().enumerate() {
@@ -2708,7 +2676,7 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
     }
     if let Some(score_name) = &spec.score {
         let score_file = path_from(&ctx.base, score_name);
-        let file = ctx.cache_file(&format!("score-{}.wav", fingerprint(fs::read(&score_file)?)));
+        let file = ctx.cache_file(&format!("score-{}-{CACHE_VERSION}-v{}.wav", fingerprint(fs::read(&score_file)?), music::COMPOSE_VERSION));
         let score: music::Score = read_json_as(&score_file)?;
         let beat_count = if Path::new(&file).exists() {
             music::score_to_midi(&score)?.beats
@@ -2918,8 +2886,10 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
     let cache = path_string(Path::new(&base).join(".joedit-cache"));
     fs::create_dir_all(&cache)?;
 
+    // Start the GPU on this thread before any text is drawn on it: on macOS, raylib's window cannot open on a thread
+    // that has already loaded fonts (Skia's FontMgr); the program would abort.
     if movie_uses_gpu(&movie) {
-        start_gpu()?;
+        fx::start_gpu()?;
     }
     with_temp_dir(|temp| {
         let brand = load_brand(movie.brand.as_ref().map(|b| path_from(&base, b)).as_deref())?;

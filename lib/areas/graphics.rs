@@ -5,6 +5,7 @@
 
 use crate::areas::{listen, sound};
 use crate::core::shared::*;
+use percent_encoding::percent_decode_str;
 use rquickjs::loader::ImportAttributes;
 use rquickjs::module::Declared;
 use rquickjs::prelude::Rest;
@@ -277,24 +278,6 @@ impl Drop for Chrome {
     }
 }
 
-// A file's address for Chrome: file:///..., with spaces and other special characters escaped
-// (Windows: file:///C:/...).
-fn file_url(path: impl AsRef<Path>) -> Result<String> {
-    let mut text = path_string(std::path::absolute(path)?).replace('\\', "/");
-    if !text.starts_with('/') {
-        text.insert(0, '/');
-    }
-    let mut url = String::from("file://");
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
-            url.push(byte as char);
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    Ok(url)
-}
-
 // Script added to every page before it loads. It replaces the page's clock with one joEdit controls,
 // and adds the fonts that come with joEdit.
 fn clock_script(info: &Value) -> String {
@@ -302,7 +285,7 @@ fn clock_script(info: &Value) -> String {
     let fonts = fonts_folder().ok();
     let font_faces: String = FONT_FAMILIES
         .iter()
-        .filter_map(|(file, family)| Some(format!("@font-face{{font-family:'{family}';src:url('{}')}}", file_url(fonts.as_ref()?.join(file)).ok()?)))
+        .filter_map(|(file, family)| Some(format!("@font-face{{font-family:'{family}';src:url('{}')}}", sound::file_url(fonts.as_ref()?.join(file)).ok()?)))
         .collect();
     let info = json_text(info);
     let font_faces = json_text(&font_faces);
@@ -432,7 +415,7 @@ fn open_page(file: &str, options: &PageOptions, profile: &Path) -> Result<Page> 
     }
     page.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": clock_script(&info) }))?;
     page.chrome.loaded = false;
-    let navigated = page.send("Page.navigate", json!({ "url": file_url(file)? }))?;
+    let navigated = page.send("Page.navigate", json!({ "url": sound::file_url(file).map_err(|e| anyhow!(e))? }))?;
     if let Some(error) = navigated["errorText"].as_str() {
         bail!("Chrome could not open {file}: {error}");
     }
@@ -2864,26 +2847,11 @@ const CANVAS_JS: &str = r##"(() => {
 
   // ---------- Node built-ins: URL, node:url, node:path, node:fs ----------
 
-  // Enough of URL for files: new URL("./logo.png", import.meta.url).
+  // URL as the url crate reads it (the WHATWG standard, as in Node): new URL("./logo.png", import.meta.url).
   class URL {
     constructor(url, base) {
-      url = String(url);
-      if (/^[a-z][a-z\d+.-]+:/i.test(url)) this.href = url; // a scheme has 2+ letters, so "C:\" is not one
-      else if (base === undefined) throw new TypeError(`Invalid URL: ${url}`);
-      else {
-        const root = String(base instanceof URL ? base.href : base);
-        const origin = root.match(/^[a-z][a-z\d+.-]*:\/\/[^/]*/i)?.[0] ?? "";
-        const folder = url.startsWith("/") ? "" : root.slice(origin.length).replace(/[?#].*$/, "").replace(/[^/]*$/, "");
-        const parts = [];
-        for (const part of (folder + url).split("/")) {
-          if (part === "..") parts.length > 1 && parts.pop();
-          else if (part !== ".") parts.push(part);
-        }
-        this.href = origin + parts.join("/");
-      }
+      [this.href, this.protocol, this.pathname] = N.nodeUrl("parse", base === undefined ? [String(url)] : [String(url), String(base)]);
     }
-    get protocol() { return this.href.slice(0, this.href.indexOf(":") + 1); }
-    get pathname() { return this.href.replace(/^[a-z][a-z\d+.-]*:(\/\/[^/]*)?/i, "").replace(/[?#].*$/, ""); }
     toString() { return this.href; }
     toJSON() { return this.href; }
   }
@@ -2904,17 +2872,8 @@ const CANVAS_JS: &str = r##"(() => {
     relative: (from, to) => N.nodePath("relative", [String(from), String(to)]),
   };
 
-  const fileURLToPath = (url) => {
-    const href = url instanceof URL ? url.href : String(url);
-    if (!href.startsWith("file:")) throw new TypeError(`The URL must be of scheme file: ${href}`);
-    const file = decodeURIComponent(new URL(href).pathname);
-    return N.windows ? file.replace(/^\/([A-Za-z]:)/, "$1").replaceAll("/", "\\") : file;
-  };
-  const pathToFileURL = (file) => {
-    let absolute = path.resolve(String(file)).replaceAll("\\", "/");
-    if (!absolute.startsWith("/")) absolute = `/${absolute}`;
-    return new URL(`file://${encodeURI(absolute).replaceAll("?", "%3F").replaceAll("#", "%23")}`);
-  };
+  const fileURLToPath = (url) => N.nodeUrl("fileURLToPath", [String(url)])[0];
+  const pathToFileURL = (file) => new URL(N.nodeUrl("pathToFileURL", [path.resolve(String(file))])[0]);
   const toPath = (file) => (file instanceof URL ? fileURLToPath(file) : /^file:/i.test(String(file)) ? fileURLToPath(String(file)) : String(file));
 
   const fs = {
@@ -3299,7 +3258,7 @@ fn image_from_text(library: &mut Library, text: &str) -> Result<Vec<f64>> {
         let bytes = if kind.ends_with(";base64") {
             base64::engine::general_purpose::STANDARD.decode(content.trim())?
         } else {
-            percent_decode(content)
+            percent_decode_str(content).collect()
         };
         return Ok(library.add_image(skia_image(&picture_from_bytes(&bytes)?)?));
     }
@@ -3307,25 +3266,6 @@ fn image_from_text(library: &mut Library, text: &str) -> Result<Vec<f64>> {
         bail!("joEdit works offline: download {text} first and load the file.");
     }
     library.load_image(text)
-}
-
-// "%3Csvg%20..." → the bytes it stands for.
-fn percent_decode(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(byte) = text.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
 }
 
 // The native side of the canvas classes and Node built-ins: functions on `__joedit`.
@@ -3440,6 +3380,7 @@ fn add_natives<'js>(js: &Ctx<'js>, canvases: &Rc<RefCell<Canvases>>, folder: &Pa
     native!("writeBytes", |cs, file: String, bytes: ArrayBuffer<'js>| fs::write(&file, bytes_of(&bytes)).map_err(|e| anyhow!(sound::file_error(e, "open", &file))));
     native!("mkdir", |cs, folder: String| fs::create_dir_all(&folder).map_err(|e| anyhow!(sound::file_error(e, "mkdir", &folder))));
     native!("nodePath", |cs, action: String, parts: Vec<String>| sound::node_path(&action, &parts).map_err(|e| anyhow!(e)));
+    native!("nodeUrl", |cs, action: String, parts: Vec<String>| sound::node_url(&action, &parts).map_err(|e| anyhow!(e)));
     native!("log", |cs, text: String| {
         eprintln!("{text}");
         Ok(())
@@ -3456,13 +3397,6 @@ struct ModuleFiles;
 
 const NODE_BUILTINS: &[&str] = &["fs", "fs/promises", "path", "url"];
 
-// A file: URL as a path: file:///a%20b/c.mjs → /a b/c.mjs (Windows: file:///C:/x.mjs → C:\x.mjs).
-fn url_path(url: &str) -> String {
-    let path = String::from_utf8_lossy(&percent_decode(url.trim_start_matches("file://"))).into_owned();
-    let path = path.split(['?', '#']).next().unwrap_or("").to_string();
-    if cfg!(windows) { path.trim_start_matches('/').replace('/', "\\") } else { path }
-}
-
 impl rquickjs::loader::Resolver for ModuleFiles {
     fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str, _attributes: Option<ImportAttributes<'js>>) -> rquickjs::Result<String> {
         if name == "@napi-rs/canvas" || name == "canvas" {
@@ -3473,7 +3407,7 @@ impl rquickjs::loader::Resolver for ModuleFiles {
             return Ok(format!("node:{builtin}"));
         }
         let file = if name.starts_with("file:") {
-            std::path::PathBuf::from(url_path(name))
+            sound::url_file(name).map_err(|message| rquickjs::Error::new_resolving_message(base, name, message))?
         } else if name.starts_with('.') || Path::new(name).is_absolute() {
             Path::new(base).parent().unwrap_or(Path::new(".")).join(name)
         } else {

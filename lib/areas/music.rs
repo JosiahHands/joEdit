@@ -10,6 +10,9 @@
 
 use crate::areas::{listen, sound};
 use crate::core::shared::*;
+use biquad::{Biquad as _, Coefficients, DirectForm2Transposed, Type as FilterType};
+use ebur128::{EbuR128, Mode};
+use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -4253,8 +4256,8 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
     let metal = |t: f64, scale: f64| METAL.iter().map(|f| if (t * f * scale).fract() < 0.5 { 1.0 } else { -1.0 }).sum::<f64>() / 6.0;
     // Sounds through a two-pole highpass (or lowpass) made fresh for each hit.
     let filtered = |samples: Vec<f64>, kind: &str, hz: f64| -> Vec<f64> {
-        let mut a = Biquad::new(kind, hz, 0.7, 0.0);
-        let mut b = Biquad::new(kind, hz, 0.7, 0.0);
+        let mut a = biquad_filter(kind, hz, 0.7, 0.0);
+        let mut b = biquad_filter(kind, hz, 0.7, 0.0);
         samples.into_iter().map(|x| b.run(a.run(x))).collect()
     };
     let bright = 0.6 + 0.4 * velocity; // harder hits are brighter
@@ -4480,46 +4483,24 @@ fn scale(channels: &mut [Vec<f32>], gain: f64) {
 
 // ---------- Mixing: filters, loudness and dynamics ----------
 
-// A biquad filter (the audio EQ cookbook).
-#[derive(Clone, Copy)]
-struct Biquad {
-    b: [f64; 3],
-    a: [f64; 2],
-    z: [f64; 2],
-}
-
-impl Biquad {
-    fn new(kind: &str, frequency: f64, q: f64, gain: f64) -> Biquad {
-        let w = 2.0 * std::f64::consts::PI * frequency / f64::from(RATE);
-        let (sin, cos) = w.sin_cos();
-        let alpha = sin / (2.0 * q);
-        let a = 10f64.powf(gain / 40.0);
-        let (b0, b1, b2, a0, a1, a2) = match kind {
-            "highpass" => ((1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
-            "lowpass" => ((1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
-            "highshelf" => {
-                let s = 2.0 * a.sqrt() * alpha;
-                (a * ((a + 1.0) + (a - 1.0) * cos + s), -2.0 * a * ((a - 1.0) + (a + 1.0) * cos), a * ((a + 1.0) + (a - 1.0) * cos - s), (a + 1.0) - (a - 1.0) * cos + s, 2.0 * ((a - 1.0) - (a + 1.0) * cos), (a + 1.0) - (a - 1.0) * cos - s)
-            }
-            _ => (1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a), // peaking
-        };
-        Biquad { b: [b0 / a0, b1 / a0, b2 / a0], a: [a1 / a0, a2 / a0], z: [0.0, 0.0] }
-    }
-    fn coefficients(b: [f64; 3], a: [f64; 2]) -> Biquad {
-        Biquad { b, a, z: [0.0, 0.0] }
-    }
-    fn run(&mut self, x: f64) -> f64 {
-        let y = self.b[0] * x + self.z[0];
-        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
-        self.z[1] = self.b[2] * x - self.a[1] * y;
-        y
-    }
+// A biquad filter (the audio EQ cookbook, by the biquad crate): "highpass", "lowpass", "lowshelf", "highshelf" or
+// "peaking" (gain in dB for the shelves and peaking).
+fn biquad_filter(kind: &str, frequency: f64, q: f64, gain: f64) -> DirectForm2Transposed<f64> {
+    let kind = match kind {
+        "highpass" => FilterType::HighPass,
+        "lowpass" => FilterType::LowPass,
+        "lowshelf" => FilterType::LowShelf(gain),
+        "highshelf" => FilterType::HighShelf(gain),
+        _ => FilterType::PeakingEQ(gain),
+    };
+    let coefficients = Coefficients::<f64>::from_normalized_params(kind, 2.0 * frequency / f64::from(RATE), q).expect("filters are set under 24 kHz");
+    DirectForm2Transposed::<f64>::new(coefficients)
 }
 
 // Run each channel through a chain of filters: (type, Hz, Q, gain dB).
 fn eq(channels: &mut [Vec<f32>], chain: &[(&str, f64, f64, f64)]) {
     for channel in channels.iter_mut() {
-        let mut filters: Vec<Biquad> = chain.iter().map(|(kind, f, q, g)| Biquad::new(kind, *f, *q, *g)).collect();
+        let mut filters: Vec<_> = chain.iter().map(|(kind, f, q, g)| biquad_filter(kind, *f, *q, *g)).collect();
         for v in channel.iter_mut() {
             let mut x = f64::from(*v);
             for f in filters.iter_mut() {
@@ -4530,36 +4511,25 @@ fn eq(channels: &mut [Vec<f32>], chain: &[(&str, f64, f64, f64)]) {
     }
 }
 
-/// Loudness in LUFS (ITU-R BS.1770: K-weighted, 400 ms blocks, gated), the way streaming services measure it.
-/// Silence is left out, so a part that plays only in the chorus is measured where it plays.
-fn lufs(channels: &[Vec<f32>]) -> f64 {
-    let size = channels.first().map_or(0, Vec::len);
-    let block = (0.4 * f64::from(RATE)) as usize;
-    let hop = block / 4;
-    if size < block {
-        return -120.0;
-    }
-    let mut sums = vec![0f64; size + 1];
-    for channel in channels.iter().take(2) {
-        // K-weighting at 48 kHz: a high shelf (the head) and a high-pass (the low end counts less).
-        let mut shelf = Biquad::coefficients([1.535_124_859_586_97, -2.691_696_189_406_38, 1.198_392_810_852_85], [-1.690_659_293_182_41, 0.732_480_774_215_85]);
-        let mut high = Biquad::coefficients([1.0, -2.0, 1.0], [-1.990_047_454_833_98, 0.990_072_250_366_21]);
-        let mut total = 0.0;
-        for (i, v) in channel.iter().enumerate() {
-            let y = high.run(shelf.run(f64::from(*v)));
-            total += y * y;
-            sums[i + 1] += total;
-        }
-    }
-    let powers: Vec<f64> = (0..=(size - block) / hop).map(|k| (sums[k * hop + block] - sums[k * hop]) / block as f64).collect();
-    let loud = |p: f64| -0.691 + 10.0 * p.max(1e-20).log10();
-    let above: Vec<f64> = powers.iter().copied().filter(|p| loud(*p) > -70.0).collect();
-    if above.is_empty() {
-        return -120.0;
-    }
-    let gate = loud(above.iter().sum::<f64>() / above.len() as f64) - 10.0;
-    let kept: Vec<f64> = above.into_iter().filter(|p| loud(*p) > gate).collect();
-    loud(kept.iter().sum::<f64>() / kept.len().max(1) as f64)
+/// Loudness in LUFS (ITU-R BS.1770: K-weighted, 400 ms blocks, gated; the ebur128 crate), the way streaming services
+/// measure it. Silence is left out, so a part that plays only in the chorus is measured where it plays.
+fn lufs(channels: &[impl AsRef<[f32]>]) -> f64 {
+    meter(channels, Mode::I).and_then(|m| loudness_of(&m, channels[0].as_ref().len())).ok().filter(|l| l.is_finite()).unwrap_or(-120.0)
+}
+
+// The loudness a meter heard (LUFS, -inf for silence). EBU R128 measures 400 ms blocks, so a shorter sound (a sting)
+// gets the loudness of what is there: the momentary reading (400 ms, the rest silence) brought up to its own length.
+fn loudness_of(heard: &EbuR128, frames: usize) -> Result<f64> {
+    let block = 0.4 * f64::from(RATE);
+    Ok(if (frames as f64) < block { heard.loudness_momentary()? + 10.0 * (block / frames.max(1) as f64).log10() } else { heard.loudness_global()? })
+}
+
+// An EBU R128 meter that has heard the sound (its first two channels).
+fn meter(channels: &[impl AsRef<[f32]>], mode: Mode) -> Result<EbuR128> {
+    let channels: Vec<&[f32]> = channels.iter().take(2).map(AsRef::as_ref).collect();
+    let mut meter = EbuR128::new(channels.len() as u32, RATE, mode)?;
+    meter.add_frames_planar_f32(&channels)?;
+    Ok(meter)
 }
 
 // A gentle compressor (both channels together): `ratio` above `threshold` (linear), with makeup off.
@@ -5138,6 +5108,10 @@ fn duck_under(music: &mut [Vec<f32>], kicks: &[f64], db: f64, tempo: f64) {
     }
 }
 
+/// Changes whenever compose makes a different sound from the same score, so movies do not reuse music they cached
+/// before (2: the master in memory instead of FFmpeg's).
+pub const COMPOSE_VERSION: u32 = 2;
+
 /// Play a score.json into a sound (.wav/.mp3) or write its .mid. stems: also save each part in this folder.
 /// Answers what was made: `beats`, `seconds` (the music) and `duration` (with the tail), each stem's measured
 /// `balance` (its loudness in the mix against the drums, over the song and per section), how wet the `space` sits,
@@ -5235,19 +5209,24 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
             *v *= s;
         }
     }
-    // The balance as heard: each stem's loudness after the dynamics, the ducking and the ending, where it plays.
-    let levels: Vec<(String, f64)> = parts.iter().map(|s| (s.name.clone(), lufs(&s.channels))).collect();
+    // The balance as heard: each stem's loudness after the dynamics, the ducking and the ending, where it plays, in
+    // the song and in each section (the stems measured side by side on rayon's threads, one per core).
+    let sections = if arranged.spans.is_some() { regions(&arranged, tempo, size) } else { Vec::new() };
+    let measured: Vec<(f64, Vec<f64>)> = parts
+        .par_iter()
+        .map(|stem| (lufs(&stem.channels), sections.iter().map(|&(from, to)| lufs(&stem.channels.iter().map(|c| &c[from.min(c.len())..to.min(c.len())]).collect::<Vec<_>>())).collect()))
+        .collect();
+    let levels: Vec<(String, f64)> = parts.iter().zip(&measured).map(|(s, (level, _))| (s.name.clone(), *level)).collect();
     let reference = levels.iter().find(|(name, _)| name == "drums").map(|(_, l)| *l).unwrap_or_else(|| levels.iter().map(|(_, l)| *l).fold(-120.0, f64::max));
     let balance: Map<String, Value> = levels.iter().filter(|(_, l)| *l > -70.0).map(|(name, l)| (name.clone(), json!(round_to(l - reference, 1)))).collect();
     result["balance"] = json!(balance);
     if let Some(spans) = &arranged.spans {
         let mut by_section = Map::new();
-        for (span, (from, to)) in spans.iter().zip(regions(&arranged, tempo, size)) {
+        for (k, span) in spans.iter().enumerate() {
             let mut here = Map::new();
-            for stem in &parts {
-                let level = lufs(&stretch(&stem.channels, from, to));
-                if level > -70.0 {
-                    here.insert(stem.name.clone(), json!(round_to(level - reference, 1)));
+            for (stem, (_, in_sections)) in parts.iter().zip(&measured) {
+                if in_sections[k] > -70.0 {
+                    here.insert(stem.name.clone(), json!(round_to(in_sections[k] - reference, 1)));
                 }
             }
             let mut name = span.name.clone();
@@ -5271,12 +5250,12 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
     let level = lufs(&channels);
     let gain = if level > -90.0 { 10f64.powf((-20.0 - level) / 20.0) } else { 1.0 };
     scale(&mut channels, gain);
-    with_temp_dir(|folder| {
-        let raw = file_in(folder, "raw.wav");
-        sound::write_wav(&raw, &channels, RATE)?;
-        match &master {
-            Some(master) => master_mix(&raw, output, master, folder),
-            None => sound::normalize(&raw, output).map(|_| ()),
+    with_temp_dir(|folder| match &master {
+        Some(master) => master_mix(&channels, output, master, folder),
+        None => {
+            let raw = file_in(folder, "raw.wav");
+            sound::write_wav(&raw, &channels, RATE)?;
+            sound::normalize(&raw, output).map(|_| ())
         }
     })?;
     if let Some(folder) = stems {
@@ -5327,7 +5306,7 @@ fn risers(score: &Score, seconds: f64) -> Result<Option<sound::Channels>> {
         let length = end.min(js_round(bars * beats_per_bar * seconds_per_beat * rate) as usize);
         for channel in out.iter_mut() {
             let (mut low, mut band) = (0.0, 0.0); // a simple resonant filter (state variable), swept from 300 Hz up to 9 kHz
-            let mut high_pass = Biquad::new("highpass", 3500.0, 0.7, 0.0);
+            let mut high_pass = biquad_filter("highpass", 3500.0, 0.7, 0.0);
             for i in 0..length {
                 let t = i as f64 / length as f64;
                 let fade = 1f64.min((length - i) as f64 / (0.005 * rate)); // 5 ms off at the very end, no click
@@ -5373,6 +5352,12 @@ fn check_master(master: &Value) -> Result<()> {
         if !["duck", "ratio", "threshold", "low", "high", "lufs"].contains(&key.as_str()) || !value.is_number() {
             bail!("master takes \"preset\" and the numbers duck, ratio, threshold, low, high, lufs (got {key}).");
         }
+        // FFmpeg's ranges, from when acompressor and loudnorm made the master.
+        if let Some((_, low, high)) = [("ratio", 1.0, 20.0), ("threshold", -60.0, 0.0), ("lufs", -70.0, -5.0)].into_iter().find(|(name, ..)| name == key)
+            && !(low..=high).contains(&value.as_f64().unwrap_or(f64::NAN))
+        {
+            bail!("master {key} is from {low} to {high} (got {}).", js_value(value));
+        }
     }
     Ok(())
 }
@@ -5410,38 +5395,167 @@ fn check_eq(score: &Value) -> Result<()> {
     Ok(())
 }
 
-// Glue, tone and loudness: shelves, a slow compressor, then a limiter that runs at 4× the sample rate
-// (so peaks between samples are caught too) and brings the song to the target loudness.
-fn master_mix(raw: &str, output: &str, master: &Master, folder: &Path) -> Result<()> {
-    let glued = file_in(folder, "glued.wav");
-    let tone = [
-        format!("lowshelf=g={}:f=100:w=0.7", js(master.low)),
-        format!("highshelf=g={}:f=8000:w=0.7", js(master.high)),
-        format!("acompressor=threshold={}:ratio={}:attack=30:release=250:knee=4:detection=rms", 10f64.powf(master.threshold / 20.0), js(master.ratio)),
-    ];
-    ffmpeg(&strings!["-i", raw, "-af", tone.join(","), "-c:a", "pcm_f32le", &glued])?; // 32-bit float: nothing clips before the limiter
-    // The limiter takes off a little loudness when it works, so measure and correct. Its ceiling is a sample peak at
-    // 4x the rate; the true peak of the finished file (after the resample, or an mp3 encode) can still land a little
-    // over -1 dB, so the ceiling comes down until it does not.
-    let mut gain = master.lufs - listen::loudness(&glued)?.lufs;
-    let mut ceiling = -1.2;
-    for _ in 0..4 {
-        let limit = format!("volume={}dB,aresample=192000,alimiter=limit={}:attack=2:release=60:level=false,aresample=48000", to_fixed(gain, 2), 10f64.powf(ceiling / 20.0));
-        ffmpeg(&strings!["-i", &glued, "-af", limit, output])?;
-        let level = listen::loudness(output)?;
-        let off = master.lufs - level.lufs;
-        let over = level.peak + 1.0;
-        if off.abs() < 0.4 && over <= 0.0 {
+// Glue, tone and loudness, in memory: shelves, a slow compressor, then a limiter that runs at 4x the sample rate (so
+// peaks between samples are caught too) and brings the song to the target loudness. FFmpeg only encodes what is not a
+// .wav (.mp3, .m4a ...).
+fn master_mix(mix: &[Vec<f32>], output: &str, master: &Master, folder: &Path) -> Result<()> {
+    let mut glued = mix.to_vec();
+    eq(&mut glued, &[("lowshelf", 100.0, 0.7, master.low), ("highshelf", 8000.0, 0.7, master.high)]);
+    master_compress(&mut glued, master.threshold, master.ratio);
+    // What the limited sound must measure: the master's loudness, true peaks under -1.2 dB on this meter (the ebur128
+    // crate), since FFmpeg's ebur128 (listen loudness) reads them up to 0.2 dB higher and must stay under -1 dB. An
+    // encode (.mp3, .m4a ...) changes both a little (an mp3 is about 0.4 LU quieter), so the encoded file is measured;
+    // only a miss of 0.5 LU or a true peak over the aim is encoded again, since each encode takes seconds.
+    const PEAK: f64 = -1.2;
+    let write = |sound: &[Vec<f32>]| -> Result<bool> {
+        if has_extension(output, &["wav"]) {
+            sound::write_wav_16(output, sound, RATE)?;
+            return Ok(false);
+        }
+        let wav = file_in(folder, "mastered.wav");
+        sound::write_wav(&wav, sound, RATE)?;
+        ffmpeg(&strings!["-i", wav, output])?;
+        Ok(true)
+    };
+    // Silence (parts at volume 0, notes that never sound) has no loudness to aim at: it is written as it is.
+    let level = lufs(&glued);
+    if level <= -90.0 {
+        return write(&glued).map(|_| ());
+    }
+    let (mut aim, mut start) = ((master.lufs, PEAK), (master.lufs - level, PEAK + 0.6));
+    for _ in 0..3 {
+        let (limited, gain, ceiling) = settle(&glued, aim, start)?;
+        if !write(&limited)? {
+            return Ok(());
+        }
+        let decoded = sound::decode(output, 0.0, None)?;
+        let heard = meter(&decoded, Mode::I | Mode::TRUE_PEAK)?;
+        let (off, over) = (master.lufs - loudness_of(&heard, decoded[0].len())?, true_peak(&heard)? - PEAK);
+        if off.abs() < 0.5 && over <= 0.0 {
             break;
         }
-        if over > 0.0 {
-            ceiling -= over + 0.1;
-        }
-        if off.abs() >= 0.4 {
-            gain += off;
-        }
+        aim = (aim.0 + off, if over > 0.0 { aim.1 - over - 0.05 } else { aim.1 });
+        start = (gain, ceiling);
     }
     Ok(())
+}
+
+// Limit the glued mix until it measures `aim` (LUFS within 0.1 LU, true peak under it in dB; at most 5 tries),
+// starting from (gain, ceiling) in dB. The limiter takes off loudness when it works, so the gain is corrected by a
+// secant step (the loudness the last change of gain gave); it keeps 10% (0.8 dB) of headroom under its ceiling, and
+// the true peak after the resample can still land over the aim, so the ceiling comes down until it does not. Out of
+// tries, a sound still over is turned down until it is under. Answers the sound and the gain and ceiling.
+fn settle(glued: &[Vec<f32>], (lufs, peak): (f64, f64), start: (f64, f64)) -> Result<(sound::Channels, f64, f64)> {
+    let ((mut gain, mut ceiling), mut tries, mut slope) = (start, 0, 1.0);
+    let mut last: Option<(f64, f64, f64)> = None; // the last try's gain, ceiling and loudness
+    loop {
+        tries += 1;
+        let mut limited = limit(glued, gain, ceiling)?;
+        let heard = meter(&limited, Mode::I | Mode::TRUE_PEAK)?;
+        let (loudness, over) = (loudness_of(&heard, limited[0].len())?, true_peak(&heard)? - peak);
+        let off = lufs - loudness;
+        if !off.is_finite() || !over.is_finite() {
+            bail!("The master could not measure the mix (loudness off by {off} LU, true peak {over} dB over).");
+        }
+        if (off.abs() < 0.1 && over <= 0.0) || tries == 5 {
+            if over > 0.0 {
+                scale(&mut limited, 10f64.powf(-(over + 0.01) / 20.0)); // a true peak goes down with the gain
+            }
+            return Ok((limited, gain, ceiling));
+        }
+        if let Some((g, c, l)) = last
+            && c == ceiling
+            && g != gain
+        {
+            slope = ((loudness - l) / (gain - g)).clamp(0.2, 1.0);
+        }
+        last = Some((gain, ceiling, loudness));
+        if over > 0.0 {
+            ceiling -= over + 0.05;
+        }
+        if off.abs() >= 0.1 {
+            gain += off / slope;
+        }
+    }
+}
+
+// The true peak (dBTP) a meter heard, the louder channel.
+fn true_peak(heard: &EbuR128) -> Result<f64> {
+    Ok(20.0 * heard.true_peak(0)?.max(heard.true_peak(1)?).log10())
+}
+
+// The master's glue: FFmpeg's acompressor as the master has always used it (RMS of both channels, 30 ms attack,
+// 250 ms release, a soft knee 12 dB wide), `ratio` above `threshold` dB. No maintained crate has this one.
+fn master_compress(channels: &mut [Vec<f32>], threshold: f64, ratio: f64) {
+    let rate = f64::from(RATE);
+    let (attack, release) = (4.0 / (0.03 * rate), 4.0 / (0.25 * rate));
+    let knee = 2.0; // the square root of FFmpeg's knee=4: the knee runs from threshold / 2 to threshold * 2
+    let (threshold, log_threshold) = (10f64.powf(threshold / 20.0), threshold / 20.0 * std::f64::consts::LN_10);
+    let (start, stop) = ((threshold / knee).ln(), (threshold * knee).ln());
+    let squashed_stop = (stop - log_threshold) / ratio + log_threshold;
+    let mut power = 0.0;
+    for i in 0..channels[0].len() {
+        let level = (f64::from(channels[0][i]).abs() + f64::from(channels[1][i]).abs()) / 2.0;
+        power += (level * level - power) * if level * level > power { attack } else { release };
+        if power <= (threshold / knee).powi(2) {
+            continue;
+        }
+        let x = 0.5 * power.ln();
+        let y = if x < stop {
+            // Inside the knee: a Hermite curve from no compression to `ratio`.
+            let (width, t) = (stop - start, (x - start) / (stop - start));
+            let (m0, m1) = (width, width / ratio);
+            (2.0 * start + m0 - 2.0 * squashed_stop + m1) * t.powi(3) + (-3.0 * start - 2.0 * m0 + 3.0 * squashed_stop - m1) * t * t + m0 * t + start
+        } else {
+            (x - log_threshold) / ratio + log_threshold
+        };
+        let gain = (y - x).exp() as f32;
+        channels[0][i] *= gain;
+        channels[1][i] *= gain;
+    }
+}
+
+// Turn a stereo sound up by `gain` dB and hold its peaks under `ceiling` dB: fundsp's look-ahead limiter (2 ms attack,
+// 60 ms release) at 4x the sample rate, where rubato takes it and back. Block by block, so the sound is never all in
+// memory at 192 kHz; the delays are taken off, so it stays in time.
+fn limit(channels: &[Vec<f32>], gain: f64, ceiling: f64) -> Result<sound::Channels> {
+    use fundsp::audionode::AudioNode as _;
+    use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
+    use rubato::{Fft, FixedSync, Resampler};
+    const BLOCK: usize = 1024;
+    let rate = RATE as usize;
+    let mut up = Fft::<f32>::new(rate, 4 * rate, BLOCK, 1, 2, FixedSync::Input)?;
+    let mut down = Fft::<f32>::new(4 * rate, rate, 4 * BLOCK, 1, 2, FixedSync::Input)?;
+    let mut limiter = fundsp::dynamics::Limiter::<fundsp::typenum::U2>::new(4.0 * f64::from(RATE), 0.002, 0.06);
+    let lookahead = (0.002 * 4.0 * f64::from(RATE)).round() as usize;
+    let delay = (up.output_delay() + lookahead) / 4 + down.output_delay();
+    let ceiling = 10f32.powf(ceiling as f32 / 20.0);
+    let gain = 10f32.powf(gain as f32 / 20.0) / ceiling; // the limiter holds peaks under 1
+    let size = channels[0].len();
+    let (mut low, mut high) = (vec![vec![0f32; BLOCK]; 2], vec![vec![0f32; 4 * BLOCK]; 2]);
+    let mut out: sound::Channels = (0..2).map(|_| Vec::with_capacity(size + delay + BLOCK)).collect();
+    for start in (0..size + delay).step_by(BLOCK) {
+        for (block, channel) in low.iter_mut().zip(channels) {
+            for (i, v) in block.iter_mut().enumerate() {
+                *v = channel.get(start + i).map_or(0.0, |x| x * gain);
+            }
+        }
+        up.process_into_buffer(&SequentialSliceOfVecs::new(&low, 2, BLOCK)?, &mut SequentialSliceOfVecs::new_mut(&mut high, 2, 4 * BLOCK)?, None)?;
+        let (left, right) = high.split_at_mut(1);
+        for (l, r) in left[0].iter_mut().zip(right[0].iter_mut()) {
+            let frame = limiter.tick(&[*l, *r].into());
+            (*l, *r) = (frame[0] * ceiling, frame[1] * ceiling);
+        }
+        down.process_into_buffer(&SequentialSliceOfVecs::new(&high, 2, 4 * BLOCK)?, &mut SequentialSliceOfVecs::new_mut(&mut low, 2, BLOCK)?, None)?;
+        for (channel, block) in out.iter_mut().zip(&low) {
+            channel.extend_from_slice(block);
+        }
+    }
+    for channel in out.iter_mut() {
+        channel.drain(..delay);
+        channel.truncate(size);
+    }
+    Ok(out)
 }
 
 

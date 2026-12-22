@@ -4,9 +4,10 @@
 //! gl-transitions (libs/gl-transitions) plus joEdit's own transitions, a gallery and a live preview.
 //! The agent can also write its own effect: a .glsl file with `vec4 effect(vec2 uv)`.
 //! CLI:     joedit fx <command> ...
-//! Library: fx::effect_frame, fx::transition_frame, fx::shader_frame
+//! Library: fx::effect_frame, fx::transition_frame, fx::shader_frame, fx::start_gpu
 //!
-//! OpenGL is used from one thread (the GPU context lives there): the first thread that draws owns the GPU.
+//! OpenGL is used from one thread (the GPU context lives there): the first thread that draws owns the GPU. On macOS
+//! that must be the main thread (GLFW opens windows only there).
 
 use crate::areas::look::{self, Tile};
 use crate::areas::video;
@@ -189,7 +190,7 @@ unsafe fn gl_function<T: Copy>(library: &Library, name: &str) -> Result<T> {
     unsafe { symbol(library, name) }
 }
 
-fn start_gpu() -> Result<Gpu> {
+fn load_gpu() -> Result<Gpu> {
     require_add_on("raylib")?;
     let file = raylib_file(platform(), arch());
     let gl_file = match platform() {
@@ -287,9 +288,16 @@ fn engine() -> Result<&'static Gpu> {
         }
         return Ok(found);
     }
-    let started: &'static Gpu = Box::leak(Box::new(start_gpu()?));
+    let started: &'static Gpu = Box::leak(Box::new(load_gpu()?));
     *gpu = Some((here, started));
     Ok(started)
+}
+
+/// Start the GPU now, on this thread, which then owns it (else the first effect starts it). On macOS call it from the
+/// program's main thread: raylib's window (GLFW) opens only there. A program that also draws text should start it
+/// first: on macOS raylib's window cannot open on a thread that has loaded fonts (Skia).
+pub fn start_gpu() -> Result<()> {
+    engine().map(|_| ())
 }
 
 // What is on the GPU already (only the GPU's thread uses it).

@@ -5,6 +5,7 @@ mod common;
 
 use common::*;
 use joedit::areas::{picture, video};
+use joedit::core::shared::{FrameOptions, read_frames};
 use serde_json::json;
 use std::fs;
 use std::sync::LazyLock;
@@ -194,23 +195,60 @@ fn animate_turns_a_picture_into_a_video_with_a_camera_move() {
 }
 
 #[test]
-fn animate_args_merge_a_gif_palette_into_the_camera_filter() {
+fn animate_glides_from_edge_to_edge_and_makes_gifs() {
     setup();
-    let options = picture::AnimateOptions { duration: Some(1.0), fps: Some(10.0), width: Some(160.0), height: Some(90.0), ..Default::default() };
-    let gif = picture::animate_args(&file("in.png"), &file("kb.gif"), &options).unwrap();
-    assert_eq!(gif.frames, 10);
-    let filter = &gif.args[3];
-    assert!(filter.starts_with("scale=640:360:") && filter.contains("zoompan=z='1+0.15*(0.5-0.5*cos(PI*on/9))'") && filter.ends_with("paletteuse"), "{filter}");
-    assert_eq!(gif.args.iter().filter(|a| *a == "-vf").count(), 1);
-    // The same arguments the TypeScript animateArgs gave.
-    let pan = picture::AnimateOptions { motion: Some("pan-right".into()), amount: Some(0.5), width: Some(320.0), height: Some(180.0), duration: Some(2.0), ..Default::default() };
-    let input = file("in.png");
-    let expected = [
-        "-i", &input, "-vf",
-        "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1,zoompan=z='1.5':x='(iw-iw/zoom)*(0.5-0.5*cos(PI*on/59))':y='(ih-ih/zoom)/2':d=60:s=320x180:fps=30,format=yuv420p",
-        "-frames:v", "60", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "faster", "-crf", "17", "-movflags", "+faststart", "x.mp4",
-    ];
-    assert_eq!(picture::animate_args(&input, "x.mp4", &pan).unwrap().args, expected);
+    // A gray ramp, black on the left and white on the right: the gray of a pixel says where the view is.
+    let ramp = file("ramp.png");
+    paint(&ramp, 640, 360, |x, _| {
+        let v = (x * 255 / 639) as u8;
+        [v, v, v, 255]
+    });
+    let options = picture::AnimateOptions { motion: Some("pan-right".into()), amount: Some(0.5), width: Some(320.0), height: Some(180.0), duration: Some(1.0), fps: Some(10.0) };
+    assert_eq!(picture::animate(&ramp, &file("ramp.mp4"), &options).unwrap().frames, 10);
+    // Zoomed in 1.5x, the view is 2/3 of the picture: it starts at the left edge and ends at the right one, and the
+    // middle of the frame moves on every frame (sub-pixel steps: no frame stands still).
+    let gray = |n: u32, x: u32| {
+        let still = file(&format!("ramp-{n}.png"));
+        frame_at(&file("ramp.mp4"), f64::from(n) / 10.0, &still);
+        channels(&pixel(&still, x, 90))[0]
+    };
+    let middles: Vec<f64> = (0..10).map(|n| gray(n, 160)).collect();
+    near(middles[0], 85.0, 4.0);
+    near(middles[9], 170.0, 4.0);
+    assert!(middles.windows(2).all(|pair| pair[1] > pair[0]), "{middles:?}");
+    near(gray(0, 0), 0.0, 4.0);
+    near(gray(9, 319), 255.0, 4.0);
+    // A .gif gets its own palette.
+    assert_eq!(picture::animate(&ramp, &file("ramp.gif"), &options).unwrap().frames, 10);
+    assert_eq!(info(&file("ramp.gif")), picture_info(320, 180, "GIF"));
+}
+
+#[test]
+fn animate_moves_a_slow_pan_by_fractions_of_a_pixel() {
+    setup();
+    // Black on the left half, white on the right: how much of a row is dark says where the edge is, to a fraction
+    // of a pixel.
+    let edge = file("edge.png");
+    paint(&edge, 320, 180, |x, _| if x < 160 { BLACK } else { WHITE });
+    // Zoomed in 1.02x, the pan moves the picture 6.4 pixels in 20 frames (never a whole pixel from one to the next):
+    // the edge eases from 163.2 to 156.8. A .mkv is encoded nearly lossless, so the encoder keeps the fractions.
+    let options = picture::AnimateOptions { motion: Some("pan-right".into()), amount: Some(0.02), width: Some(320.0), height: Some(180.0), duration: Some(2.0), fps: Some(10.0) };
+    assert_eq!(picture::animate(&edge, &file("edge.mkv"), &options).unwrap().frames, 20);
+    let rows = 60..120;
+    let edges: Vec<f64> = read_frames(&file("edge.mkv"), &FrameOptions::default())
+        .unwrap()
+        .map(|frame| {
+            let pixels = frame.unwrap().pixels;
+            let dark: f64 = pixels[rows.start * 320 * 4..rows.end * 320 * 4].chunks(4).map(|p| 1.0 - f64::from(p[0]) / 255.0).sum();
+            dark / rows.len() as f64
+        })
+        .collect();
+    assert_eq!(edges.len(), 20);
+    // Every frame's edge is where the smooth move puts it: frames cut at whole pixels would be up to 0.5 off.
+    for (n, found) in edges.iter().enumerate() {
+        let p = 0.5 - 0.5 * (std::f64::consts::PI * n as f64 / 19.0).cos();
+        near(*found, 163.2 - 6.4 * p, 0.15);
+    }
 }
 
 #[test]

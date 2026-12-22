@@ -1022,7 +1022,7 @@ fn installer(dir: &Path, release: &Path, lane: &str, stop_after: Option<u32>, pa
     command
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
         .env("JOEDIT_DIR", dir)
-        .env("JOEDIT_URL", format!("file://{}", release.display()))
+        .env("JOEDIT_URL", joedit::areas::sound::file_url(release).unwrap())
         .env("PATH", path)
         .env("MV_COUNT", &count)
         .env("MV_STOP", stop_after.unwrap_or(0).to_string())
