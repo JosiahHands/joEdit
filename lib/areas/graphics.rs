@@ -5,6 +5,7 @@
 
 use crate::areas::{listen, sound};
 use crate::core::shared::*;
+use percent_encoding::percent_decode_str;
 use rquickjs::loader::ImportAttributes;
 use rquickjs::module::Declared;
 use rquickjs::prelude::Rest;
@@ -3299,7 +3300,7 @@ fn image_from_text(library: &mut Library, text: &str) -> Result<Vec<f64>> {
         let bytes = if kind.ends_with(";base64") {
             base64::engine::general_purpose::STANDARD.decode(content.trim())?
         } else {
-            percent_decode(content)
+            percent_decode_str(content).collect()
         };
         return Ok(library.add_image(skia_image(&picture_from_bytes(&bytes)?)?));
     }
@@ -3307,25 +3308,6 @@ fn image_from_text(library: &mut Library, text: &str) -> Result<Vec<f64>> {
         bail!("joEdit works offline: download {text} first and load the file.");
     }
     library.load_image(text)
-}
-
-// "%3Csvg%20..." → the bytes it stands for.
-fn percent_decode(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(byte) = text.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
 }
 
 // The native side of the canvas classes and Node built-ins: functions on `__joedit`.
@@ -3458,7 +3440,7 @@ const NODE_BUILTINS: &[&str] = &["fs", "fs/promises", "path", "url"];
 
 // A file: URL as a path: file:///a%20b/c.mjs → /a b/c.mjs (Windows: file:///C:/x.mjs → C:\x.mjs).
 fn url_path(url: &str) -> String {
-    let path = String::from_utf8_lossy(&percent_decode(url.trim_start_matches("file://"))).into_owned();
+    let path = percent_decode_str(url.trim_start_matches("file://")).decode_utf8_lossy().into_owned();
     let path = path.split(['?', '#']).next().unwrap_or("").to_string();
     if cfg!(windows) { path.trim_start_matches('/').replace('/', "\\") } else { path }
 }

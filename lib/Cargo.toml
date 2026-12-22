@@ -42,6 +42,8 @@ ndarray = "0.17.2"
 # ONNX Runtime is not linked in: it is loaded at run time from libs/onnxruntime (`joedit install onnxruntime`,
 # core/pins.rs pins Microsoft's build of the version this ort needs; build.rs fetches it for a source checkout).
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+# canvas: data: URLs and file: URLs ("%20" → " ").
+percent-encoding = "2.3.2"
 regex = "1.13.2"
 resvg = "0.50.0"
 rquickjs = { version = "0.15.0", features = ["loader", "array-buffer"] }
