@@ -1862,8 +1862,8 @@ fn run_with_progress(program: &str, args: &[String], folder: &Path, total: usize
                 let made = fs::read_dir(folder).map(|d| d.count()).unwrap_or(0).min(total);
                 let left = if made > 0 { format!(", about {} s left", js_round(started.elapsed().as_secs_f64() * (total - made) as f64 / made as f64)) } else { String::new() };
                 let text = format!("{what}: {made} of {total} frames{left}");
-                eprintln!("{text}");
-                job_progress(&text);
+                // In a background job job_progress writes the line (once); otherwise it goes to stderr here.
+                if std::env::var_os("JOEDIT_JOB").is_some() { job_progress(&text) } else { eprintln!("{text}") }
             }
         });
         let result = run(program, args);
