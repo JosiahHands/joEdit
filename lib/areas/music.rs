@@ -12,6 +12,7 @@ use crate::areas::{listen, sound};
 use crate::core::shared::*;
 use biquad::{Biquad as _, Coefficients, DirectForm2Transposed, Type as FilterType};
 use ebur128::{EbuR128, Mode};
+use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -4512,8 +4513,8 @@ fn eq(channels: &mut [Vec<f32>], chain: &[(&str, f64, f64, f64)]) {
 
 /// Loudness in LUFS (ITU-R BS.1770: K-weighted, 400 ms blocks, gated; the ebur128 crate), the way streaming services
 /// measure it. Silence is left out, so a part that plays only in the chorus is measured where it plays.
-fn lufs(channels: &[Vec<f32>]) -> f64 {
-    meter(channels, Mode::I).and_then(|m| loudness_of(&m, channels[0].len())).ok().filter(|l| l.is_finite()).unwrap_or(-120.0)
+fn lufs(channels: &[impl AsRef<[f32]>]) -> f64 {
+    meter(channels, Mode::I).and_then(|m| loudness_of(&m, channels[0].as_ref().len())).ok().filter(|l| l.is_finite()).unwrap_or(-120.0)
 }
 
 // The loudness a meter heard (LUFS, -inf for silence). EBU R128 measures 400 ms blocks, so a shorter sound (a sting)
@@ -4524,8 +4525,8 @@ fn loudness_of(heard: &EbuR128, frames: usize) -> Result<f64> {
 }
 
 // An EBU R128 meter that has heard the sound (its first two channels).
-fn meter(channels: &[Vec<f32>], mode: Mode) -> Result<EbuR128> {
-    let channels: Vec<&[f32]> = channels.iter().take(2).map(Vec::as_slice).collect();
+fn meter(channels: &[impl AsRef<[f32]>], mode: Mode) -> Result<EbuR128> {
+    let channels: Vec<&[f32]> = channels.iter().take(2).map(AsRef::as_ref).collect();
     let mut meter = EbuR128::new(channels.len() as u32, RATE, mode)?;
     meter.add_frames_planar_f32(&channels)?;
     Ok(meter)
@@ -5205,12 +5206,12 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
         }
     }
     // The balance as heard: each stem's loudness after the dynamics, the ducking and the ending, where it plays, in
-    // the song and in each section (each stem measured on its own core).
+    // the song and in each section (the stems measured side by side on rayon's threads, one per core).
     let sections = if arranged.spans.is_some() { regions(&arranged, tempo, size) } else { Vec::new() };
-    let measured: Vec<(f64, Vec<f64>)> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = parts.iter().map(|stem| scope.spawn(|| (lufs(&stem.channels), sections.iter().map(|&(from, to)| lufs(&stretch(&stem.channels, from, to))).collect()))).collect();
-        jobs.into_iter().map(|job| job.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
-    });
+    let measured: Vec<(f64, Vec<f64>)> = parts
+        .par_iter()
+        .map(|stem| (lufs(&stem.channels), sections.iter().map(|&(from, to)| lufs(&stem.channels.iter().map(|c| &c[from.min(c.len())..to.min(c.len())]).collect::<Vec<_>>())).collect()))
+        .collect();
     let levels: Vec<(String, f64)> = parts.iter().zip(&measured).map(|(s, (level, _))| (s.name.clone(), *level)).collect();
     let reference = levels.iter().find(|(name, _)| name == "drums").map(|(_, l)| *l).unwrap_or_else(|| levels.iter().map(|(_, l)| *l).fold(-120.0, f64::max));
     let balance: Map<String, Value> = levels.iter().filter(|(_, l)| *l > -70.0).map(|(name, l)| (name.clone(), json!(round_to(l - reference, 1)))).collect();
