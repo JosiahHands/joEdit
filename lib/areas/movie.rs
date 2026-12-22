@@ -485,7 +485,7 @@ const BLENDS: &[(&str, BlendMode)] = &[
     ("luminosity", BlendMode::Luminosity),
 ];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 8; // bump to throw away old cached scenes after changing how scenes render
+const CACHE_VERSION: u32 = 9; // bump to throw away old cached scenes after changing how scenes render
 
 fn blend(name: &str) -> Option<BlendMode> {
     BLENDS.iter().find(|(n, _)| *n == name).map(|(_, mode)| *mode)
@@ -2676,7 +2676,7 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
     }
     if let Some(score_name) = &spec.score {
         let score_file = path_from(&ctx.base, score_name);
-        let file = ctx.cache_file(&format!("score-{}.wav", fingerprint(fs::read(&score_file)?)));
+        let file = ctx.cache_file(&format!("score-{}-{CACHE_VERSION}.wav", fingerprint(fs::read(&score_file)?)));
         let score: music::Score = read_json_as(&score_file)?;
         let beat_count = if Path::new(&file).exists() {
             music::score_to_midi(&score)?.beats
