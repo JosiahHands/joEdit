@@ -834,7 +834,7 @@ fn render_options_choose_codec_size_fps_quality_and_sound_only_outputs() {
 // ---------- 3.2 review fixes ----------
 
 #[test]
-fn a_3_1_movie_keeps_3_1s_cache_files_and_a_typed_movie_passes_validate() {
+fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
     let dir = folder("movie-cache-keys", &[]);
     let film = json!({
         "size": "320x180", "fps": 10,
@@ -846,11 +846,11 @@ fn a_3_1_movie_keeps_3_1s_cache_files_and_a_typed_movie_passes_validate() {
         ],
     });
     let movie = write(&dir, "keys.json", &film);
-    // The names joEdit 3.1.0 gave this movie's cached scenes and picture (a final and a draft).
+    // The names joEdit 3.2.0 (CACHE_VERSION 9) gives this movie's cached scenes and picture (a final and a draft).
     ok_json(&["movie", "render", &movie, &at(&dir, "keys.mp4")]);
     ok_json(&["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]);
-    for name in ["scene-e58ce1dd71b30a2d.mkv", "scene-e737042a6d1db29e.mkv", "picture-944c5bddcf4aa6d0.mp4", "scene-a1692d67a1367562.mkv", "picture-1418731e511d45e3.mp4"] {
-        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since 3.1");
+    for name in ["scene-705a386d5c4b5ca4.mkv", "scene-e51246027e3cf00e.mkv", "picture-77df3aec33f98e71.mp4", "scene-b256fd595a8f8b65.mkv", "picture-8ceeca0212e18052.mp4"] {
+        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 9");
     }
     // A movie written from the Rust types reads back as valid (fields not given are left out, not null).
     use joedit::areas::movie::{Movie, Scene, validate};

@@ -5,6 +5,7 @@ mod common;
 
 use common::*;
 use joedit::areas::{picture, video};
+use joedit::core::shared::{FrameOptions, read_frames};
 use serde_json::json;
 use std::fs;
 use std::sync::LazyLock;
@@ -220,6 +221,34 @@ fn animate_glides_from_edge_to_edge_and_makes_gifs() {
     // A .gif gets its own palette.
     assert_eq!(picture::animate(&ramp, &file("ramp.gif"), &options).unwrap().frames, 10);
     assert_eq!(info(&file("ramp.gif")), picture_info(320, 180, "GIF"));
+}
+
+#[test]
+fn animate_moves_a_slow_pan_by_fractions_of_a_pixel() {
+    setup();
+    // Black on the left half, white on the right: how much of a row is dark says where the edge is, to a fraction
+    // of a pixel.
+    let edge = file("edge.png");
+    paint(&edge, 320, 180, |x, _| if x < 160 { BLACK } else { WHITE });
+    // Zoomed in 1.02x, the pan moves the picture 6.4 pixels in 20 frames (never a whole pixel from one to the next):
+    // the edge eases from 163.2 to 156.8. A .mkv is encoded nearly lossless, so the encoder keeps the fractions.
+    let options = picture::AnimateOptions { motion: Some("pan-right".into()), amount: Some(0.02), width: Some(320.0), height: Some(180.0), duration: Some(2.0), fps: Some(10.0) };
+    assert_eq!(picture::animate(&edge, &file("edge.mkv"), &options).unwrap().frames, 20);
+    let rows = 60..120;
+    let edges: Vec<f64> = read_frames(&file("edge.mkv"), &FrameOptions::default())
+        .unwrap()
+        .map(|frame| {
+            let pixels = frame.unwrap().pixels;
+            let dark: f64 = pixels[rows.start * 320 * 4..rows.end * 320 * 4].chunks(4).map(|p| 1.0 - f64::from(p[0]) / 255.0).sum();
+            dark / rows.len() as f64
+        })
+        .collect();
+    assert_eq!(edges.len(), 20);
+    // Every frame's edge is where the smooth move puts it: frames cut at whole pixels would be up to 0.5 off.
+    for (n, found) in edges.iter().enumerate() {
+        let p = 0.5 - 0.5 * (std::f64::consts::PI * n as f64 / 19.0).cos();
+        near(*found, 163.2 - 6.4 * p, 0.15);
+    }
 }
 
 #[test]

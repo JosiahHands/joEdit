@@ -6,7 +6,8 @@
 //! CLI:     joedit fx <command> ...
 //! Library: fx::effect_frame, fx::transition_frame, fx::shader_frame, fx::start_gpu
 //!
-//! OpenGL is used from one thread (the GPU context lives there): the first thread that draws owns the GPU.
+//! OpenGL is used from one thread (the GPU context lives there): the first thread that draws owns the GPU. On macOS
+//! that must be the main thread (GLFW opens windows only there).
 
 use crate::areas::look::{self, Tile};
 use crate::areas::video;
@@ -292,8 +293,9 @@ fn engine() -> Result<&'static Gpu> {
     Ok(started)
 }
 
-/// Start the GPU now, on this thread, which then owns it (else the first effect starts it). A program that also
-/// draws text should start it first: on macOS raylib's window cannot open on a thread that has loaded fonts (Skia).
+/// Start the GPU now, on this thread, which then owns it (else the first effect starts it). On macOS call it from the
+/// program's main thread: raylib's window (GLFW) opens only there. A program that also draws text should start it
+/// first: on macOS raylib's window cannot open on a thread that has loaded fonts (Skia).
 pub fn start_gpu() -> Result<()> {
     engine().map(|_| ())
 }
