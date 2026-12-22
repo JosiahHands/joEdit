@@ -865,26 +865,11 @@ const DESIGN_PRELUDE: &str = r##"
 
   // ---------- Node built-ins: URL, node:url, node:path, node:fs ----------
 
-  // Enough of URL for files: new URL("./kick.wav", import.meta.url).
+  // URL as the url crate reads it (the WHATWG standard, as in Node): new URL("./kick.wav", import.meta.url).
   class URL {
     constructor(url, base) {
-      url = String(url);
-      if (/^[a-z][a-z\d+.-]+:/i.test(url)) this.href = url; // a scheme has 2+ letters, so "C:\" is not one
-      else if (base === undefined) throw new TypeError(`Invalid URL: ${url}`);
-      else {
-        const root = String(base instanceof URL ? base.href : base);
-        const origin = root.match(/^[a-z][a-z\d+.-]*:\/\/[^/]*/i)?.[0] ?? "";
-        const folder = url.startsWith("/") ? "" : root.slice(origin.length).replace(/[?#].*$/, "").replace(/[^/]*$/, "");
-        const parts = [];
-        for (const part of (folder + url).split("/")) {
-          if (part === "..") parts.length > 1 && parts.pop();
-          else if (part !== ".") parts.push(part);
-        }
-        this.href = origin + parts.join("/");
-      }
+      [this.href, this.protocol, this.pathname] = studio.url("parse", base === undefined ? [String(url)] : [String(url), String(base)]);
     }
-    get protocol() { return this.href.slice(0, this.href.indexOf(":") + 1); }
-    get pathname() { return this.href.replace(/^[a-z][a-z\d+.-]*:(\/\/[^/]*)?/i, "").replace(/[?#].*$/, ""); }
     toString() { return this.href; }
     toJSON() { return this.href; }
   }
@@ -905,17 +890,8 @@ const DESIGN_PRELUDE: &str = r##"
     relative: (from, to) => studio.path("relative", [String(from), String(to)]),
   };
 
-  const fileURLToPath = (url) => {
-    const href = url instanceof URL ? url.href : String(url);
-    if (!href.startsWith("file:")) throw new TypeError(`The URL must be of scheme file: ${href}`);
-    const file = decodeURIComponent(new URL(href).pathname);
-    return studio.windows ? file.replace(/^\/([A-Za-z]:)/, "$1").replaceAll("/", "\\") : file;
-  };
-  const pathToFileURL = (file) => {
-    let absolute = path.resolve(String(file)).replaceAll("\\", "/");
-    if (!absolute.startsWith("/")) absolute = `/${absolute}`;
-    return new URL(`file://${encodeURI(absolute).replaceAll("?", "%3F").replaceAll("#", "%23")}`);
-  };
+  const fileURLToPath = (url) => studio.url("fileURLToPath", [String(url)])[0];
+  const pathToFileURL = (file) => new URL(studio.url("pathToFileURL", [path.resolve(String(file))])[0]);
   const toPath = (file) => (file instanceof URL ? fileURLToPath(file) : String(file));
 
   const fs = {
@@ -1421,6 +1397,36 @@ pub(crate) fn node_path(action: &str, parts: &[String]) -> std::result::Result<S
     })
 }
 
+// node:url and URL for scripts, with the url crate (the WHATWG URL standard, as in Node): "parse" [url, base?] →
+// [href, protocol, pathname], "pathToFileURL" [path] → [href], "fileURLToPath" [url] → [path].
+pub(crate) fn node_url(action: &str, parts: &[String]) -> Answered<Vec<String>> {
+    let first = parts.first().map_or("", String::as_str);
+    Ok(match action {
+        "parse" => {
+            let base = parts.get(1).map(|base| url::Url::parse(base).map_err(|_| format!("Invalid base URL: {base}"))).transpose()?;
+            let url = url::Url::options().base_url(base.as_ref()).parse(first).map_err(|_| format!("Invalid URL: {first}"))?;
+            vec![url.to_string(), format!("{}:", url.scheme()), url.path().to_string()]
+        }
+        "pathToFileURL" => vec![file_url(first)?],
+        "fileURLToPath" => vec![path_string(url_file(first)?)],
+        _ => return Err(format!("node:url has no {action}.")),
+    })
+}
+
+/// A file's path as a file: URL, with the url crate: /a b/c#1.js → file:///a%20b/c%231.js, C:\x.js → file:///C:/x.js,
+/// \\server\share\x.js → file://server/share/x.js (import.meta.url, pathToFileURL, the pages Chrome opens).
+pub fn file_url(path: impl AsRef<Path>) -> Answered<String> {
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    url::Url::from_file_path(&path).map(String::from).map_err(|()| format!("{} cannot be written as a file: URL.", path.display()))
+}
+
+/// A file: URL's path, with the url crate: the ?query and #fragment come off before the %-escapes are decoded
+/// (file:///a%23b.js → /a#b.js; Windows: file:///C:/x.js → C:\x.js, file://server/share/x.js → \\server\share\x.js).
+pub fn url_file(url: &str) -> Answered<std::path::PathBuf> {
+    let file = url::Url::parse(url).ok().filter(|parsed| parsed.scheme() == "file");
+    file.and_then(|file| file.to_file_path().ok()).ok_or_else(|| format!("The URL must be of scheme file and name a file on this computer: {url}"))
+}
+
 // Decode a sound file's bytes at RATE, keeping its channels (ctx.decodeAudioData).
 fn decode_bytes(bytes: &[u8]) -> Result<Channels> {
     with_temp_dir(|folder| {
@@ -1565,6 +1571,7 @@ fn studio_object<'js>(js: &Ctx<'js>, studio: &Rc<RefCell<Studio>>) -> rquickjs::
     )?;
     object.set("mkdir", Function::new(js.clone(), |js: Ctx<'_>, path: String| guard(&js, || fs::create_dir_all(&path).map_err(|e| file_error(e, "mkdir", &path))))?)?;
     object.set("path", Function::new(js.clone(), |js: Ctx<'_>, action: String, parts: Vec<String>| guard(&js, || node_path(&action, &parts)))?)?;
+    object.set("url", Function::new(js.clone(), |js: Ctx<'_>, action: String, parts: Vec<String>| guard(&js, || node_url(&action, &parts)))?)?;
     // console.log goes to stderr (stdout is joEdit's JSON answer).
     object.set("log", Function::new(js.clone(), |text: String| eprintln!("{text}"))?)?;
     Ok(object)
@@ -1588,26 +1595,10 @@ fn script_error(js: &Ctx<'_>, error: rquickjs::Error) -> Error {
     }
 }
 
-// A file's path as a file: URL (import.meta.url): /a b/c.js → file:///a%20b/c.js, C:\x.js → file:///C:/x.js.
-fn file_url(path: &str) -> String {
-    let mut path = path.replace('\\', "/");
-    if !path.starts_with('/') {
-        path.insert(0, '/');
-    }
-    let mut url = String::from("file://");
-    for byte in path.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => url.push(byte as char),
-            _ => url.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    url
-}
-
 // import.meta.url, .filename and .dirname of a script file, as in Node.
 pub(crate) fn set_import_meta(module: &Module<'_>, path: &str) -> rquickjs::Result<()> {
     let meta = module.meta()?;
-    meta.set("url", file_url(path))?;
+    meta.set("url", file_url(path).map_err(|_| rquickjs::Error::new_loading(path))?)?;
     meta.set("filename", path)?;
     meta.set("dirname", Path::new(path).parent().map(path_string).unwrap_or_default())?;
     Ok(())

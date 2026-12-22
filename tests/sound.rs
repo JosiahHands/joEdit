@@ -245,6 +245,27 @@ fn write_wav_refuses_no_channels_and_a_0_hz_rate_before_making_a_file() {
 }
 
 #[test]
+fn file_urls_escape_a_hash_and_read_percent_23_back_as_one() {
+    // The url crate: %23 is a '#' in the name, a real '#' starts the fragment (left out of the path).
+    #[cfg(unix)]
+    {
+        assert_eq!(sound::file_url("/tmp/a#b c.mjs").unwrap(), "file:///tmp/a%23b%20c.mjs");
+        assert_eq!(sound::url_file("file:///tmp/a%23b.mjs").unwrap(), std::path::Path::new("/tmp/a#b.mjs"));
+        assert_eq!(sound::url_file("file:///tmp/a.mjs?v=1#top").unwrap(), std::path::Path::new("/tmp/a.mjs"));
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(sound::file_url(r"C:\a#b c.mjs").unwrap(), "file:///C:/a%23b%20c.mjs");
+        assert_eq!(sound::file_url(r"\\?\C:\a.mjs").unwrap(), "file:///C:/a.mjs");
+        assert_eq!(sound::url_file("file:///C:/a%23b.mjs").unwrap(), std::path::Path::new(r"C:\a#b.mjs"));
+        // A UNC path keeps its server and share.
+        assert_eq!(sound::file_url(r"\\server\share\a#b c.mjs").unwrap(), "file://server/share/a%23b%20c.mjs");
+        assert_eq!(sound::url_file("file://server/share/a%23b.mjs").unwrap(), std::path::Path::new(r"\\server\share\a#b.mjs"));
+    }
+    assert!(sound::url_file("https://example.com/a.mjs").is_err());
+}
+
+#[test]
 fn timeline_places_loops_and_pans_clips_from_json() {
     let _ = (&*DUCK_FILES, &*TONE);
     let clips = serde_json::json!([

@@ -53,7 +53,7 @@ ndarray = "0.17.2"
 # ONNX Runtime is not linked in: it is loaded at run time from libs/onnxruntime (`joedit install onnxruntime`,
 # core/pins.rs pins Microsoft's build of the version this ort needs; build.rs fetches it for a source checkout).
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
-# canvas: data: URLs and file: URLs ("%20" → " ").
+# canvas: data: URLs ("%20" → " ").
 percent-encoding = "2.3.2"
 # Work on every processor core (picture animate makes many frames at once).
 rayon = "1.12.0"
@@ -82,6 +82,8 @@ tar = { version = "0.4.46", default-features = false }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tungstenite = "0.30.0"
 ureq = "3.5.2"
+# file: URLs and paths (import.meta.url, node:url, imports written as URLs, Chrome's pages), as the WHATWG URL standard says.
+url = "2.5.9"
 web-audio-api = { version = "1.8.0", default-features = false }
 # .webp pictures: libwebp, built from source with its SIMD code (far faster than the bundled ffmpeg's).
 webp = { version = "0.3.1", default-features = false }
