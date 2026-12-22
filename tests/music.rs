@@ -157,12 +157,13 @@ fn master_every_preset_lands_on_its_loudness_with_peaks_under_minus_1_db_a_riser
     if !has_instruments() {
         return skip("instruments asset missing");
     }
-    for (master, lufs) in [("edm", -14.0), ("cinematic", -16.0)] {
+    // An .mp3 too: its encode can raise the peaks, so the master measures the encoded file.
+    for (master, lufs, out) in [("edm", -14.0, "master.wav"), ("cinematic", -16.0, "master.wav"), ("edm", -14.0, "master.mp3")] {
         write_json("master.json", &build_and_drop(master));
-        ok(&["music", "compose", &file("master.json"), &file("master.wav"), "--stems", &file("master-stems")]);
-        let level = ok_json(&["listen", "loudness", &file("master.wav")]);
+        ok(&["music", "compose", &file("master.json"), &file(out), "--stems", &file("master-stems")]);
+        let level = ok_json(&["listen", "loudness", &file(out)]);
         let (measured, peak) = (level["lufs"].as_f64().unwrap(), level["peak"].as_f64().unwrap());
-        assert!((measured - lufs).abs() < 0.6 && peak <= -0.9, "{master}: {measured} LUFS, peak {peak}");
+        assert!((measured - lufs).abs() <= 0.2 && peak <= -1.0, "{master} {out}: {measured} LUFS, peak {peak}");
     }
     let riser = sound::decode(&file("master-stems/riser.wav"), 0.0, None).unwrap().remove(0);
     let at = |s: f64| riser[(s * 48000.0).round() as usize..((s + 0.2) * 48000.0).round() as usize].iter().fold(0f32, |m, v| m.max(v.abs()));
