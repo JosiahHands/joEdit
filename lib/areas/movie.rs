@@ -2676,7 +2676,7 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
     }
     if let Some(score_name) = &spec.score {
         let score_file = path_from(&ctx.base, score_name);
-        let file = ctx.cache_file(&format!("score-{}-{CACHE_VERSION}.wav", fingerprint(fs::read(&score_file)?)));
+        let file = ctx.cache_file(&format!("score-{}-{CACHE_VERSION}-v{}.wav", fingerprint(fs::read(&score_file)?), music::COMPOSE_VERSION));
         let score: music::Score = read_json_as(&score_file)?;
         let beat_count = if Path::new(&file).exists() {
             music::score_to_midi(&score)?.beats

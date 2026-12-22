@@ -180,6 +180,45 @@ fn an_unknown_master_is_explained() {
     write_json("master-tweak.json", &with(&build_and_drop("edm"), json!({ "master": { "preset": "edm", "punch": 3 } })));
     let result = cli(&["music", "compose", &file("master-tweak.json"), &file("master-tweak.wav")]);
     assert!(result.stderr.contains("master takes \"preset\" and the numbers"), "{}", result.stderr);
+    // A compressor setting outside FFmpeg's ranges (ratio 0 divided by zero) is explained, not a crash.
+    for (key, value) in [("ratio", 0.0), ("threshold", 6.0), ("lufs", 3.0)] {
+        write_json("master-range.json", &with(&build_and_drop("edm"), json!({ "master": { "preset": "edm", key: value } })));
+        let result = cli(&["music", "compose", &file("master-range.json"), &file("master-range.wav")]);
+        assert!(result.stderr.contains(&format!("master {key} is from")), "{key}: {}", result.stderr);
+    }
+}
+
+#[test]
+fn a_silent_or_very_short_score_is_mastered_without_a_crash() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
+    // Parts at volume 0 and notes that never sound: nothing to measure, so a silent file (the meter read -inf).
+    for (name, track) in [("muted", json!({ "instrument": "piano", "chords": "C G", "volume": 0 })), ("unplayed", json!({ "instrument": "piano", "notes": [[60, 0, 1, 0]] }))] {
+        write_json(&format!("{name}.json"), &json!({ "tempo": 120, "bars": 2, "tracks": [track] }));
+        ok(&["music", "compose", &file(&format!("{name}.json")), &file(&format!("{name}.wav"))]);
+        assert!(ok_json(&["listen", "loudness", &file(&format!("{name}.wav"))])["lufs"].as_f64().unwrap() <= -60.0, "{name} is silent");
+    }
+    // A one-beat sting at 180 BPM with no tail (0.33 s, under EBU R128's 0.4 s block) is still leveled and limited.
+    write_json("sting.json", &json!({ "tempo": 180, "beatsPerBar": 1, "tail": 0, "tracks": [{ "instrument": "piano", "notes": [[60, 0, 1, 110], [64, 0, 1, 110]] }] }));
+    ok(&["music", "compose", &file("sting.json"), &file("sting.wav")]);
+    let level = ok_json(&["listen", "loudness", &file("sting.wav")]);
+    let peak = level["peak"].as_f64().unwrap();
+    assert!(peak <= -1.0 && peak > -12.0, "{level}");
+}
+
+#[test]
+fn a_peaky_mix_lands_on_a_loud_aim_with_peaks_under_minus_1_db() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
+    // Two hard piano stabs a bar: the limiter takes off loudness as it works, so the gain has to find the aim.
+    let stabs = json!({ "tempo": 90, "bars": 4, "master": { "preset": "jazz", "lufs": -12 }, "tracks": [{ "instrument": "piano", "volume": 1, "notes": [[48, 0, 0.25, 127], [60, 2, 0.25, 127]] }] });
+    write_json("stabs.json", &stabs);
+    ok(&["music", "compose", &file("stabs.json"), &file("stabs.wav")]);
+    let level = ok_json(&["listen", "loudness", &file("stabs.wav")]);
+    let (measured, peak) = (level["lufs"].as_f64().unwrap(), level["peak"].as_f64().unwrap());
+    assert!((measured + 12.0).abs() <= 0.15 && peak <= -1.0, "{measured} LUFS, peak {peak}");
 }
 
 #[test]
@@ -262,6 +301,10 @@ fn a_movie_can_use_composed_music_and_cut_on_its_beat() {
         return skip("instruments asset missing");
     }
     write_json("score.json", &score());
+    // A silent file where an older joEdit cached this score's music (its key was the score alone): it is not reused.
+    let old_key = &joedit::core::shared::sha256_of(std::path::Path::new(&file("score.json"))).unwrap()[..16];
+    fs::create_dir_all(file(".joedit-cache")).unwrap();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "10", &file(&format!(".joedit-cache/score-{old_key}.wav"))]);
     write_json(
         "music-movie.json",
         &json!({
@@ -273,6 +316,7 @@ fn a_movie_can_use_composed_music_and_cut_on_its_beat() {
     );
     ok(&["movie", "render", &file("music-movie.json"), &file("music-movie.mp4")]);
     assert!(joedit::areas::video::info(&file("music-movie.mp4")).unwrap().has_audio);
+    assert!(loudness(&file("music-movie.mp4"), 0.0) > -40.0, "the music is heard, not the old cached file");
     let cuts = ok_json(&["look", "scenes", &file("music-movie.mp4")])["cuts"].as_array().unwrap().clone();
     assert_eq!(cuts.len(), 2);
     for cut in cuts {
