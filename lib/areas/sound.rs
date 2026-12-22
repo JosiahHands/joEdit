@@ -94,6 +94,13 @@ pub fn write_wav_16(output: &str, channels: &[Vec<f32>], rate: u32) -> Result<()
 
 // write_wav for borrowed channels (a rendered Web Audio buffer), with hound. sixteen: 16-bit whole numbers, not 32-bit floats.
 fn write_wav_slices(output: &str, channels: &[&[f32]], rate: u32, sixteen: bool) -> Result<()> {
+    // hound panics on no channels or a 0 Hz rate, and keeps a frame's bytes in 16 bits and a second's in 32:
+    // refuse what it cannot write before the file is made.
+    let frame_bytes = channels.len() * 4;
+    let fits = frame_bytes > 0 && frame_bytes <= usize::from(u16::MAX) && rate > 0 && (frame_bytes as u64) * u64::from(rate) <= u64::from(u32::MAX);
+    if !fits {
+        bail!("A WAV file needs 1 to 16383 channels and a sample rate above 0 Hz, not {} channels at {rate} Hz.", channels.len());
+    }
     let (bits_per_sample, sample_format) = if sixteen { (16, hound::SampleFormat::Int) } else { (32, hound::SampleFormat::Float) };
     let mut wav = hound::WavWriter::create(output, hound::WavSpec { channels: channels.len() as u16, sample_rate: rate, bits_per_sample, sample_format })?;
     // Channels interleaved: left, right, left, right ...

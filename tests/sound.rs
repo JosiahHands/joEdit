@@ -234,6 +234,17 @@ fn a_mono_sound_decodes_and_joins_at_full_level_in_both_channels() {
 }
 
 #[test]
+fn write_wav_refuses_no_channels_and_a_0_hz_rate_before_making_a_file() {
+    // hound would panic on both (a modulo and a division by zero).
+    let run = |name: &str, channels: &[Vec<f32>], rate: u32| (sound::write_wav(&file(name), channels, rate).unwrap_err().to_string(), fs::exists(file(name)).unwrap());
+    let (error, made) = run("no-channels.wav", &[], 48000);
+    assert!(error.contains("1 to 16383 channels") && !made, "{error}");
+    let (error, made) = run("no-rate.wav", &[vec![0.0; 10]], 0);
+    assert!(error.contains("above 0 Hz") && !made, "{error}");
+    assert!(sound::write_wav_16(&file("no-rate-16.wav"), &[vec![0.0; 10]], 0).is_err());
+}
+
+#[test]
 fn timeline_places_loops_and_pans_clips_from_json() {
     let _ = (&*DUCK_FILES, &*TONE);
     let clips = serde_json::json!([
