@@ -450,8 +450,8 @@ fn hear_covers_short_sounds_sound_that_ends_early_and_refuses_tiny_windows() {
         assert!(run.stderr.contains("--window"), "{}", run.stderr);
     }
     // 30 ms of sound is one stretch.
-    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.03", &file("blip.wav")]);
-    let blip = ok_json(&["listen", "hear", &file("blip.wav"), "--output", &file("heard-blip")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.03", &file("hear-blip.wav")]);
+    let blip = ok_json(&["listen", "hear", &file("hear-blip.wav"), "--output", &file("heard-blip")]);
     assert_eq!(blip["sounds"].as_array().unwrap().len(), 1, "{blip}");
     // 4 s of picture with 2 s of sound: the rest is silence, and the shares add up to all of it.
     run_ffmpeg(&[
