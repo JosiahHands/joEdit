@@ -5434,27 +5434,40 @@ fn master_mix(mix: &[Vec<f32>], output: &str, master: &Master, folder: &Path) ->
 }
 
 // Limit the glued mix until it measures `aim` (LUFS within 0.1 LU, true peak under it in dB; at most 5 tries),
-// starting from (gain, ceiling) in dB. The limiter takes off a little loudness when it works, so the gain is
-// corrected; it keeps 10% (0.8 dB) of headroom under its ceiling, and the true peak after the resample can still land
-// over the aim, so the ceiling comes down until it does not. Answers the sound and the gain and ceiling.
+// starting from (gain, ceiling) in dB. The limiter takes off loudness when it works, so the gain is corrected by a
+// secant step (the loudness the last change of gain gave); it keeps 10% (0.8 dB) of headroom under its ceiling, and
+// the true peak after the resample can still land over the aim, so the ceiling comes down until it does not. Out of
+// tries, a sound still over is turned down until it is under. Answers the sound and the gain and ceiling.
 fn settle(glued: &[Vec<f32>], (lufs, peak): (f64, f64), start: (f64, f64)) -> Result<(sound::Channels, f64, f64)> {
-    let ((mut gain, mut ceiling), mut tries) = (start, 0);
+    let ((mut gain, mut ceiling), mut tries, mut slope) = (start, 0, 1.0);
+    let mut last: Option<(f64, f64, f64)> = None; // the last try's gain, ceiling and loudness
     loop {
         tries += 1;
-        let limited = limit(glued, gain, ceiling)?;
+        let mut limited = limit(glued, gain, ceiling)?;
         let heard = meter(&limited, Mode::I | Mode::TRUE_PEAK)?;
-        let (off, over) = (lufs - loudness_of(&heard, limited[0].len())?, true_peak(&heard)? - peak);
+        let (loudness, over) = (loudness_of(&heard, limited[0].len())?, true_peak(&heard)? - peak);
+        let off = lufs - loudness;
         if !off.is_finite() || !over.is_finite() {
             bail!("The master could not measure the mix (loudness off by {off} LU, true peak {over} dB over).");
         }
         if (off.abs() < 0.1 && over <= 0.0) || tries == 5 {
+            if over > 0.0 {
+                scale(&mut limited, 10f64.powf(-(over + 0.01) / 20.0)); // a true peak goes down with the gain
+            }
             return Ok((limited, gain, ceiling));
         }
+        if let Some((g, c, l)) = last
+            && c == ceiling
+            && g != gain
+        {
+            slope = ((loudness - l) / (gain - g)).clamp(0.2, 1.0);
+        }
+        last = Some((gain, ceiling, loudness));
         if over > 0.0 {
             ceiling -= over + 0.05;
         }
         if off.abs() >= 0.1 {
-            gain += off;
+            gain += off / slope;
         }
     }
 }

@@ -208,6 +208,20 @@ fn a_silent_or_very_short_score_is_mastered_without_a_crash() {
 }
 
 #[test]
+fn a_peaky_mix_lands_on_a_loud_aim_with_peaks_under_minus_1_db() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
+    // Two hard piano stabs a bar: the limiter takes off loudness as it works, so the gain has to find the aim.
+    let stabs = json!({ "tempo": 90, "bars": 4, "master": { "preset": "jazz", "lufs": -12 }, "tracks": [{ "instrument": "piano", "volume": 1, "notes": [[48, 0, 0.25, 127], [60, 2, 0.25, 127]] }] });
+    write_json("stabs.json", &stabs);
+    ok(&["music", "compose", &file("stabs.json"), &file("stabs.wav")]);
+    let level = ok_json(&["listen", "loudness", &file("stabs.wav")]);
+    let (measured, peak) = (level["lufs"].as_f64().unwrap(), level["peak"].as_f64().unwrap());
+    assert!((measured + 12.0).abs() <= 0.15 && peak <= -1.0, "{measured} LUFS, peak {peak}");
+}
+
+#[test]
 fn feel_swing_moves_the_off_beats_natural_playing_drifts_a_few_ms_the_same_seed_plays_the_same() {
     let groove = json!({ "tempo": 120, "bars": 2, "drums": { "style": "rock" }, "tracks": [{ "instrument": "piano", "chords": "C G", "rhythm": "pulse" }] });
     let exact = onsets(&midi_of(with(&groove, json!({ "feel": "exact" }))).midi, 0, None);
