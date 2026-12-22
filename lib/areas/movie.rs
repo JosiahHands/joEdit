@@ -1420,12 +1420,6 @@ fn movie_uses_gpu(movie: &Movie) -> bool {
         || movie.scenes.iter().any(|scene| scene.fx.is_some() || made_on_gpu(scene) || transition_of(scene).is_some_and(|t| is_gpu_transition(&t.kind)))
 }
 
-// Start the GPU on this thread before any text is drawn on it: on macOS, raylib's window cannot open on a thread
-// that has already loaded fonts (Skia's FontMgr); the program would abort.
-fn start_gpu() -> Result<()> {
-    fx::prepare_effects(&["invert".to_string()], &IndexMap::new(), None).map(|_| ())
-}
-
 // Work for the GPU thread, sent by the threads that render scenes.
 type GpuWork<'a> = Box<dyn FnOnce() + Send + 'a>;
 
@@ -2918,8 +2912,10 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
     let cache = path_string(Path::new(&base).join(".joedit-cache"));
     fs::create_dir_all(&cache)?;
 
+    // Start the GPU on this thread before any text is drawn on it: on macOS, raylib's window cannot open on a thread
+    // that has already loaded fonts (Skia's FontMgr); the program would abort.
     if movie_uses_gpu(&movie) {
-        start_gpu()?;
+        fx::start_gpu()?;
     }
     with_temp_dir(|temp| {
         let brand = load_brand(movie.brand.as_ref().map(|b| path_from(&base, b)).as_deref())?;
