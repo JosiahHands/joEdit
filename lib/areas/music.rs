@@ -5340,6 +5340,12 @@ fn check_master(master: &Value) -> Result<()> {
         if !["duck", "ratio", "threshold", "low", "high", "lufs"].contains(&key.as_str()) || !value.is_number() {
             bail!("master takes \"preset\" and the numbers duck, ratio, threshold, low, high, lufs (got {key}).");
         }
+        // FFmpeg's ranges, from when acompressor and loudnorm made the master.
+        if let Some((_, low, high)) = [("ratio", 1.0, 20.0), ("threshold", -60.0, 0.0), ("lufs", -70.0, -5.0)].into_iter().find(|(name, ..)| name == key)
+            && !(low..=high).contains(&value.as_f64().unwrap_or(f64::NAN))
+        {
+            bail!("master {key} is from {low} to {high} (got {}).", js_value(value));
+        }
     }
     Ok(())
 }

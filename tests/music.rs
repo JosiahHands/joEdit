@@ -180,6 +180,12 @@ fn an_unknown_master_is_explained() {
     write_json("master-tweak.json", &with(&build_and_drop("edm"), json!({ "master": { "preset": "edm", "punch": 3 } })));
     let result = cli(&["music", "compose", &file("master-tweak.json"), &file("master-tweak.wav")]);
     assert!(result.stderr.contains("master takes \"preset\" and the numbers"), "{}", result.stderr);
+    // A compressor setting outside FFmpeg's ranges (ratio 0 divided by zero) is explained, not a crash.
+    for (key, value) in [("ratio", 0.0), ("threshold", 6.0), ("lufs", 3.0)] {
+        write_json("master-range.json", &with(&build_and_drop("edm"), json!({ "master": { "preset": "edm", key: value } })));
+        let result = cli(&["music", "compose", &file("master-range.json"), &file("master-range.wav")]);
+        assert!(result.stderr.contains(&format!("master {key} is from")), "{key}: {}", result.stderr);
+    }
 }
 
 #[test]
