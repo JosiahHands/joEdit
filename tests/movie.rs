@@ -808,3 +808,137 @@ fn render_options_choose_codec_size_fps_quality_and_sound_only_outputs() {
     let run = cli(&["movie", "render", &movie, &at(&dir, "x.wav"), "--sheet", &at(&dir, "s.png")]);
     assert!(run.code == 1 && run.stderr.contains("--sheet needs a picture"), "{}", run.stderr);
 }
+
+// ---------- 3.2 review fixes ----------
+
+#[test]
+fn a_3_1_movie_keeps_3_1s_cache_files_and_a_typed_movie_passes_validate() {
+    let dir = folder("movie-cache-keys", &[]);
+    let film = json!({
+        "size": "320x180", "fps": 10,
+        "effects": { "vignette": 0.3 },
+        "layers": [{ "text": "film", "style": { "size": 20 }, "keys": [{ "time": 0, "opacity": 0 }, { "time": 1, "opacity": 1 }] }],
+        "scenes": [
+            { "color": "navy", "duration": 1, "text": [{ "text": "Hi", "style": "lower-third" }], "layers": [{ "text": "x", "x": 0.2, "style": { "size": 16, "color": "gold" } }] },
+            { "title": "End", "subtitle": "bye", "duration": 1, "layout": { "align": "left" }, "transition": { "type": "fade", "duration": 0.3 } },
+        ],
+    });
+    let movie = write(&dir, "keys.json", &film);
+    // The names joEdit 3.1.0 gave this movie's cached scenes and picture (a final and a draft).
+    ok_json(&["movie", "render", &movie, &at(&dir, "keys.mp4")]);
+    ok_json(&["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]);
+    for name in ["scene-e58ce1dd71b30a2d.mkv", "scene-e737042a6d1db29e.mkv", "picture-944c5bddcf4aa6d0.mp4", "scene-a1692d67a1367562.mkv", "picture-1418731e511d45e3.mp4"] {
+        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since 3.1");
+    }
+    // A movie written from the Rust types reads back as valid (fields not given are left out, not null).
+    use joedit::areas::movie::{Movie, Scene, validate};
+    let typed = Movie { scenes: vec![Scene { color: Some("red".into()), ..Scene::default() }], ..Movie::default() };
+    let result = validate(&serde_json::to_value(&typed).unwrap(), &dir);
+    assert!(result.valid, "{:?}", result.errors);
+}
+
+#[test]
+fn a_resized_render_lays_text_out_again_and_never_reuses_other_sizes() {
+    let dir = folder("movie-resized", &[]);
+    // The same film twice: made at 320x180 and rendered at 160x90, or made at 160x90 with half the sizes.
+    let film = |size: &str, unit: f64| {
+        json!({
+            "size": size,
+            "scenes": [{ "title": "Big", "duration": 1, "layout": { "size": 60.0 * unit, "animation": "none" },
+                         "layers": [{ "text": "x", "y": 0.85, "style": { "size": 40.0 * unit, "shadow": 20.0 * unit } }] }],
+        })
+    };
+    let resized = at(&dir, "resized.mp4");
+    ok_json(&["movie", "render", &write(&dir, "big.json", &film("320x180", 1.0)), &resized, "--size", "160x90"]);
+    // The film at 160x90 has the same scene as the resized one would have with the big sizes: it must not be reused.
+    let mut small = film("160x90", 1.0);
+    let native = at(&dir, "native.mp4");
+    assert_eq!(ok_json(&["movie", "render", &write(&dir, "small.json", &small), &at(&dir, "other.mp4")])["cached"], 0);
+    small = film("160x90", 0.5);
+    ok_json(&["movie", "render", &write(&dir, "small.json", &small), &native]);
+    let (a, b) = (at(&dir, "resized.png"), at(&dir, "native.png"));
+    frame_at(&resized, 0.9, &a);
+    frame_at(&native, 0.9, &b);
+    let diff = region_diff(&a, &b, "160x90+0+0");
+    assert!(diff < 0.05, "the resized title and text are not laid out at the new size ({diff})");
+}
+
+#[test]
+fn sound_only_output_keeps_the_movies_timing_and_needs_no_gpu() {
+    let dir = folder("movie-sound-only", &["sound.mp3"]);
+    let film = json!({
+        "size": "320x180", "fps": 25, "fx": "vignette",
+        "scenes": [{ "color": "#000000", "duration": 1.04 }, { "color": "#ffffff", "duration": 1, "transition": { "type": "cube", "duration": 0.4 } }],
+        "audio": [{ "file": "sound.mp3" }],
+    });
+    let movie = write(&dir, "heard.json", &film);
+    let wav = at(&dir, "heard.wav");
+    // Picture options do not apply: the length stays 1.04 + 1 - 0.4 at the movie's 25 fps, and any size is fine.
+    let result = ok_json(&["movie", "render", &movie, &wav, "--fps", "10", "--size", "100x100"]);
+    near(result["duration"].as_f64().unwrap(), 1.64, 0.001);
+    near(video::info(&wav).unwrap().duration, 1.64, 0.01);
+    // MP3 goes up to 320 kbit/s.
+    let run = cli(&["movie", "render", &movie, &at(&dir, "x.mp3"), "--audio-bitrate", "512"]);
+    assert!(run.code == 1 && run.stderr.contains("32 to 320"), "{}", run.stderr);
+}
+
+#[test]
+fn hevc_quality_0_is_lossless() {
+    let dir = folder("movie-lossless", &[]);
+    let movie = write(&dir, "l.json", &json!({ "size": "160x90", "scenes": [{ "color": "#203040", "duration": 0.5 }] }));
+    let output = at(&dir, "l.mp4");
+    ok_json(&["movie", "render", &movie, &output, "--codec", "hevc", "--quality", "0"]);
+    // x265 writes its settings into the file.
+    let bytes = String::from_utf8_lossy(&fs::read(&output).unwrap()).into_owned();
+    assert!(bytes.contains(" lossless") && !bytes.contains(" no-lossless"), "x265 did not encode losslessly");
+}
+
+#[test]
+fn validate_reports_bad_transitions_and_too_short_tracks_and_render_reports_unreadable_ones() {
+    let dir = folder("movie-review", &["sound.mp3"]);
+    let bad = json!({
+        "scenes": [{ "color": "red" }, { "color": "blue", "transition": { "type": "bad", "duration": "1" } }],
+        "audio": [{ "file": "sound.mp3", "duration": 0.005 }],
+    });
+    has_all(&errors(&write(&dir, "bad.json", &bad)), &["scene 2: transition is a name", r#"audio 1: "duration".*0\.01"#]);
+    // A sound file that cannot be read is an error, not "no sound".
+    fs::write(at(&dir, "broken.mp3"), "not a sound").unwrap();
+    let film = json!({ "size": "160x90", "scenes": [{ "color": "red", "duration": 0.5 }], "audio": [{ "file": "broken.mp3" }] });
+    let run = cli(&["movie", "render", &write(&dir, "broken.json", &film), &at(&dir, "x.mp4")]);
+    assert!(run.code == 1 && !run.stdout.contains("has no sound"), "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn an_empty_crop_hides_nothing_and_the_cache_clean_up_keeps_other_files() {
+    let dir = folder("movie-crop-empty", &[]);
+    let render = |name: &str, crop: Option<Value>| {
+        let mut layer = json!({ "text": "Hi", "style": { "size": 40, "shadow": 30, "box": "#ff0000", "padding": 20 } });
+        if let Some(crop) = crop {
+            layer["crop"] = crop;
+        }
+        let output = at(&dir, &format!("{name}.mp4"));
+        ok_json(&["movie", "render", &write(&dir, &format!("{name}.json"), &json!({ "size": "160x90", "scenes": [{ "color": "#000000", "duration": 0.5, "layers": [layer] }] })), &output]);
+        let still = at(&dir, &format!("{name}.png"));
+        frame_at(&output, 0.2, &still);
+        still
+    };
+    fs::create_dir_all(at(&dir, ".joedit-cache")).unwrap();
+    let backup = at(&dir, ".joedit-cache/picture-my-backup.mp4");
+    fs::write(&backup, "keep me").unwrap();
+    let (plain, cropped) = (render("plain", None), render("cropped", Some(json!({}))));
+    assert!(region_diff(&plain, &cropped, "160x90+0+0") < 0.01, "crop {{}} cut the text's box or shadow");
+    // Four pictures made (the clean-up keeps 3): a file the cache did not name is left alone.
+    render("third", Some(json!({ "left": 0.1 })));
+    render("fourth", Some(json!({ "left": 0.2 })));
+    assert!(Path::new(&backup).exists(), "the clean-up deleted picture-my-backup.mp4");
+}
+
+#[test]
+fn a_movie_render_job_reports_its_progress() {
+    let dir = folder("movie-progress", &[]);
+    let movie = write(&dir, "p.json", &json!({ "size": "160x90", "scenes": [{ "color": "red", "duration": 0.5 }, { "color": "blue", "duration": 0.5 }] }));
+    let jobs = jobs_folder();
+    let run = cli_in(&lib(), Path::new(&dir), &["movie", "render", &movie, &at(&dir, "p.mp4")], &[("JOEDIT_JOB", "none"), ("JOEDIT_JOBS", jobs.to_str().unwrap())]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stderr.contains("movie: 1/2 scenes ready"), "{}", run.stderr);
+}
