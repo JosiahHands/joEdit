@@ -1108,7 +1108,7 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
     if truthy(get("effects")) {
         let graph = serde_json::from_value::<Effects>(movie["effects"].clone())
             .map_err(Error::from)
-            .and_then(|effects| video::effects_graph(&effects, "in", "out"));
+            .and_then(|effects| video::effects_graph(&effects, "in", "out", ""));
         if let Err(error) = graph {
             check.error(format!("effects: {}", error.to_string().replace("--", "")));
         }
@@ -1328,18 +1328,6 @@ fn sdr_filter(clip: &str) -> String {
 fn ffmpeg_color(color: &str) -> Result<String> {
     let [r, g, b, _] = color_rgba(color)?;
     Ok(format!("0x{r:02x}{g:02x}{b:02x}"))
-}
-
-// A filter graph with its inner labels made unique (so the same graph can be used for several scenes in one
-// ffmpeg run). The labels `from` and `to` stay as they are.
-fn unique_labels(graph: &str, from: &str, to: &str, tag: &str) -> String {
-    static LABEL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9_]+)\]").expect("label pattern"));
-    LABEL
-        .replace_all(graph, |found: &regex::Captures| {
-            let name = &found[1];
-            if name == from || name == to || name.contains(':') { found[0].to_string() } else { format!("[{name}_{tag}]") }
-        })
-        .into_owned()
 }
 
 // Files a canvas module or html page uses (what it imports, pictures, data, styles), found by the names written in
@@ -1610,12 +1598,12 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     }
     // The film's look, under the text.
     if let Some((look, strength)) = graded {
-        graphs.push(unique_labels(&video::grade_graph(look, *strength, &label, "film")?, &label, "film", "film"));
+        graphs.push(video::grade_graph(look, *strength, &label, "film", "_film")?);
         label = "film".into();
     }
     // The film's effects (vignette, grain ...), also under the text.
     if let Some(effects) = effects {
-        graphs.push(unique_labels(&video::effects_graph(effects, &label, "filmfx")?, &label, "filmfx", "filmfx"));
+        graphs.push(video::effects_graph(effects, &label, "filmfx", "_filmfx")?);
         label = "filmfx".into();
     }
     for (k, overlay) in scene.text.iter().flatten().enumerate() {
@@ -1634,7 +1622,7 @@ fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a
     }
     // The scene's own color grade.
     if let Some(look) = &scene.look {
-        graphs.push(unique_labels(&video::grade_graph(look, 1.0, &label, "graded")?, &label, "graded", "look"));
+        graphs.push(video::grade_graph(look, 1.0, &label, "graded", "_look")?);
         label = "graded".into();
     }
     if label != "v" {
@@ -2516,7 +2504,7 @@ fn finish_picture(movie: &Movie, joined: &Joined, output: &str, length: f64, len
     let mut graphs = joined.picture.clone();
     let mut label = "joined".to_string();
     if let (_, Some(frame)) = split_effects(movie.effects.as_ref(), ctx.unit) {
-        graphs.push(video::effects_graph(&frame, &label, "fx")?);
+        graphs.push(video::effects_graph(&frame, &label, "fx", "")?);
         label = "fx".into();
     }
     for (k, overlay) in caption_overlays(movie, words, length, lengths, ctx)?.into_iter().enumerate() {

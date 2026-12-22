@@ -683,20 +683,21 @@ fn apply_graph(input: &str, output: &str, graph: &str) -> Result<()> {
     ffmpeg(&args)
 }
 
-/// The filter graph for a color grade, from label `from` to label `to` (used by grade and by movie).
-pub fn grade_graph(look_name: &str, strength: f64, from: &str, to: &str) -> Result<String> {
+/// The filter graph for a color grade, from label `from` to label `to` (used by grade and by movie). `tag` ends
+/// the graph's inner labels, so several graphs can share one ffmpeg run ("" when there is only one).
+pub fn grade_graph(look_name: &str, strength: f64, from: &str, to: &str, tag: &str) -> Result<String> {
     let Some(filter) = look(look_name) else { bail!("Unknown look \"{look_name}\". Looks: {}", look_names().join(", ")) };
     let amount = strength.clamp(0.0, 1.0);
     Ok(if amount >= 1.0 {
         format!("[{from}]{filter}[{to}]")
     } else {
-        format!("[{from}]format=gbrp,split[ga][gb];[gb]{filter},format=gbrp[gg];[ga][gg]blend=all_mode=normal:all_opacity={amount}[{to}]")
+        format!("[{from}]format=gbrp,split[ga{tag}][gb{tag}];[gb{tag}]{filter},format=gbrp[gg{tag}];[ga{tag}][gg{tag}]blend=all_mode=normal:all_opacity={amount}[{to}]")
     })
 }
 
 /// Apply a color grade. strength 0..1 mixes it with the original.
 pub fn grade(input: &str, output: &str, look_name: &str, strength: f64) -> Result<()> {
-    apply_graph(input, output, &grade_graph(look_name, strength, "src", "done")?)
+    apply_graph(input, output, &grade_graph(look_name, strength, "src", "done", "")?)
 }
 
 /// Film effects; each is only applied if given.
@@ -716,21 +717,22 @@ pub struct Effects {
     pub sharpen: Option<f64>, // 0..1
 }
 
-/// The filter graph for film effects, from label `from` to label `to` (used by effects and by movie).
-pub fn effects_graph(chosen: &Effects, from: &str, to: &str) -> Result<String> {
+/// The filter graph for film effects, from label `from` to label `to` (used by effects and by movie). `tag` ends
+/// the graph's inner labels, as in grade_graph.
+pub fn effects_graph(chosen: &Effects, from: &str, to: &str, tag: &str) -> Result<String> {
     let given = |value: Option<f64>| value.filter(|v| *v != 0.0 && !v.is_nan());
     let mut steps: Vec<String> = Vec::new();
     let mut label = from.to_string();
     let mut n = 0;
-    // Each step reads the last label and writes e0, e1, ...
+    // Each step reads the last label and writes e0, e1, ... (then the tag)
     let mut add = |filter: String| {
-        steps.push(format!("[{label}]{filter}[e{n}]"));
-        label = format!("e{n}");
+        steps.push(format!("[{label}]{filter}[e{n}{tag}]"));
+        label = format!("e{n}{tag}");
         n += 1;
     };
     if let Some(glow) = given(chosen.glow) {
         // The glow is always the first step (e0).
-        add(format!("format=gbrp,split[ga0][gb0];[gb0]gblur=sigma=18[gc0];[ga0][gc0]blend=all_mode=screen:all_opacity={glow}"));
+        add(format!("format=gbrp,split[ga0{tag}][gb0{tag}];[gb0{tag}]gblur=sigma=18[gc0{tag}];[ga0{tag}][gc0{tag}]blend=all_mode=screen:all_opacity={glow}"));
     }
     if let Some(chromatic) = given(chosen.chromatic) {
         let px = js_round(chromatic);
@@ -758,7 +760,7 @@ pub fn effects_graph(chosen: &Effects, from: &str, to: &str) -> Result<String> {
 
 /// Add film effects. Each effect is only applied if given.
 pub fn effects(input: &str, output: &str, chosen: &Effects) -> Result<()> {
-    apply_graph(input, output, &effects_graph(chosen, "src", "done")?)
+    apply_graph(input, output, &effects_graph(chosen, "src", "done", "")?)
 }
 
 // ---------- Captions ----------

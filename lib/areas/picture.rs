@@ -1444,7 +1444,7 @@ void main() {
 /// See-through parts stay see-through, and any picture joEdit reads works (SVG, HEIC, phone photos turned upright).
 pub fn grade(input: &str, output: &str, look: &str, strength: f64) -> Result<()> {
     if strength <= 0.0 {
-        video::grade_graph(look, 1.0, "0:v", "out")?; // still refuse an unknown look
+        video::grade_graph(look, 1.0, "0:v", "out", "")?; // still refuse an unknown look
         return convert(input, output, 0);
     }
     through_ffmpeg(input, output, None, |from, to| video::grade(from, to, look, strength))
@@ -1452,7 +1452,7 @@ pub fn grade(input: &str, output: &str, look: &str, strength: f64) -> Result<()>
 
 /// Film effects on a picture (see video::effects). See-through parts stay see-through; letterbox bars are solid black.
 pub fn effects(input: &str, output: &str, chosen: &video::Effects) -> Result<()> {
-    video::effects_graph(chosen, "0:v", "out")?; // refuse "no effect given" before any work
+    video::effects_graph(chosen, "0:v", "out", "")?; // refuse "no effect given" before any work
     through_ffmpeg(input, output, chosen.letterbox.filter(|l| *l > 0.0), |from, to| video::effects(from, to, chosen))
 }
 
