@@ -3626,7 +3626,7 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
 /// What must be accepted before a model with licence conditions is installed: (name, the conditions in short).
 /// `joedit install <name>` prints them and stops until --accept-licence is given; the acceptance is kept in
 /// .models/licences.json.
-const LICENCE_CONDITIONS: &[(&str, &str)] = &[(
+pub const LICENCE_CONDITIONS: &[(&str, &str)] = &[(
     "stable-audio",
     "Stable Audio 3 is under the Stability AI Community License (https://stability.ai/license). In short: \
      commercial use is free while you and your affiliates earn under US$1M a year (above that you need an enterprise licence); \
@@ -3635,11 +3635,9 @@ const LICENCE_CONDITIONS: &[(&str, &str)] = &[(
      The sfx model (Apache-2.0) does the same job without conditions, slower.",
 )];
 
-// Stop until the conditions of a model were accepted (now, or in an earlier install).
-fn check_licence(name: &str, accepted: bool) -> Result<()> {
-    let Some((_, conditions)) = LICENCE_CONDITIONS.iter().find(|(n, _)| *n == name) else { return Ok(()) };
-    let file = MODELS.join("licences.json");
-    let mut record = if file.exists() { read_json(&path_string(&file))? } else { json!({}) };
+/// Stop until the conditions of a model were accepted: now, or earlier (written in the `file`).
+pub fn check_licence(name: &str, conditions: &str, accepted: bool, file: &Path) -> Result<()> {
+    let mut record = if file.exists() { read_json(&path_string(file))? } else { json!({}) };
     if !record[name].is_null() {
         return Ok(());
     }
@@ -3647,7 +3645,9 @@ fn check_licence(name: &str, accepted: bool) -> Result<()> {
         bail!("{conditions}\nTo accept these conditions and install it: {CLI} install {name} --accept-licence");
     }
     record[name] = json!({ "accepted": iso_now(), "conditions": conditions });
-    fs::create_dir_all(&*MODELS)?;
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
     write_json_file(file, &record)
 }
 
@@ -3715,10 +3715,14 @@ fn download_once(url: &str, part: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Add a model to .models/ (the only step that goes online), and the add-on it runs on (onnxruntime or audio).
-pub fn install_model(name: &str) -> Result<Answer> {
+// Add a model to .models/ (the only step that goes online), and the add-on it runs on (onnxruntime or audio).
+// Nothing is downloaded before the model's licence conditions, if it has some, are accepted.
+fn install_model(name: &str, accept_licence: bool) -> Result<Answer> {
     let folder = model_folder(name)?;
     let model = &AI_MODELS[name];
+    if let Some((_, conditions)) = LICENCE_CONDITIONS.iter().find(|(n, _)| *n == name) {
+        check_licence(name, conditions, accept_licence, &MODELS.join("licences.json"))?;
+    }
     if model.engine == "audio" {
         audio_engine_here()?;
     }
@@ -3726,7 +3730,7 @@ pub fn install_model(name: &str) -> Result<Answer> {
         install_add_on(model.engine)?;
     }
     if let Some(with) = model.with {
-        install_model(with)?;
+        install_model(with, false)?; // its own conditions are asked on their own
     }
     for file in &model.files {
         let target = folder.join(file);
@@ -4174,12 +4178,11 @@ pub fn unzip(zip: &Path, folder: &Path) -> Result<()> {
 /// Install an add-on, an AI model, an asset or a pack by name.
 /// accept_licence: the user accepts the conditions of a model that has some (see LICENCE_CONDITIONS).
 pub fn install(name: &str, extra: &str, accept_licence: bool) -> Result<Answer> {
-    check_licence(name, accept_licence)?;
     if ADD_ONS.iter().any(|a| a.name == name) {
         return install_add_on(name);
     }
     if AI_MODELS.contains_key(name) {
-        return install_model(name);
+        return install_model(name, accept_licence);
     }
     if ASSET_LIST.iter().any(|a| a.name == name) {
         return install_asset(name);

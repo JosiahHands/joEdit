@@ -124,7 +124,7 @@ fn tags_and_styles_without_the_expressive_voice_still_speak_and_say_so() {
     let result = ok_json(&["voice", "speak", &file("tagged.wav"), "--text", "[laugh] Good evening. [door slams]", "--voice", "af_heart", "--style", "warm"]);
     assert_eq!(result["engine"], "kokoro");
     let warnings = result["warnings"].to_string();
-    assert!(warnings.contains("--style was left out") && warnings.contains("[door slams]"), "{warnings}");
+    assert!(warnings.contains("style was left out") && warnings.contains("[door slams]"), "{warnings}");
     if has_whisper() {
         let heard = ok_json(&["listen", "transcribe", &file("tagged.wav"), &words, "--model", "base"]);
         assert_eq!(heard["text"].as_str().unwrap().trim().to_lowercase().trim_end_matches('.'), "good evening", "{heard}");
@@ -407,4 +407,43 @@ fn speak_with_say_writes_word_times_too() {
     assert_eq!(result["words"], 9);
     let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file("say-words.json")).unwrap()).unwrap();
     assert_eq!(saved["words"][8]["word"], "dog.");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_talking_photo_is_made_in_every_video_format() {
+    let home = fake_home("talk-formats-home");
+    paint(&file("face.png"), 64, 48, |_, _| [200, 160, 140, 255]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=1", &file("words.wav")]);
+    fake_audio_engine(&home, "talk", &file("words.wav"), 64, 48);
+    for (name, codecs) in [("talk.mp4", ["h264", "aac"]), ("talk.webm", ["vp9", "opus"]), ("talk.mov", ["h264", "aac"])] {
+        let made = cli_in(&home, &home, &["video", "talk", &file("face.png"), &file("words.wav"), name, "--consent", "A drawn test picture, nobody real"], &[]);
+        assert_eq!(made.code, 0, "{name}: {}", made.stderr);
+        let info = joedit::core::shared::probe(&home.join(name).to_string_lossy()).unwrap();
+        near(info.duration(), 1.0, 0.1);
+        let codec = |stream: Option<&joedit::core::shared::Stream>| stream.map(|s| s.codec_name.clone()).unwrap_or_default();
+        assert_eq!([codec(info.video()), codec(info.audio())], codecs, "{name}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn the_only_voice_installed_speaks_plain_text() {
+    let home = fake_home("expressive-only-home");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=1", &file("take.wav")]);
+    fake_audio_engine(&home, "expressive", &file("take.wav"), 2, 2);
+    let speak = |args: &[&str]| cli_in(&home, &home, &[&["voice", "speak", "said.wav", "--text", "Good evening."][..], args].concat(), &[]);
+    let plain = speak(&[]);
+    assert_eq!(plain.code, 0, "{}", plain.stderr);
+    assert!(plain.stdout.contains(r#""engine": "expressive""#) || plain.stdout.contains(r#""engine":"expressive""#), "{}", plain.stdout);
+    // A plain voice asked for by name still needs its own model.
+    let named = speak(&["--voice", "af_heart"]);
+    assert!(named.code == 1 && named.stderr.contains("install kokoro"), "{}", named.stderr);
+}
+
+#[test]
+fn a_mistyped_voice_is_an_error_also_without_the_expressive_voice() {
+    let home = fake_home("mistyped-home");
+    let result = cli_in(&home, &home, &["voice", "speak", "x.wav", "--text", "Hello.", "--voice", "zz_nobody"], &[]);
+    assert!(result.code == 1 && result.stderr.contains("Unknown voice \"zz_nobody\""), "{}", result.stderr);
 }

@@ -272,6 +272,37 @@ pub fn cli_in(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> R
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 
+/// A stand-in audio engine with a model in a fake home (macOS and Linux: it is a shell script): every sound it is asked
+/// for is a copy of `sound`, and a talking photo is one second of black frames of `width` x `height`.
+#[cfg(unix)]
+pub fn fake_audio_engine(home: &Path, model: &str, sound: &str, width: u32, height: u32) {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let engine = home.join("libs").join("audio");
+    std::fs::create_dir_all(&engine).expect("fake engine");
+    symlink(lib().join("libs").join("ffmpeg"), home.join("libs").join("ffmpeg")).expect("ffmpeg link");
+    let bytes = width * height * 3;
+    let script = format!(
+        r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) cp '{sound}' "$2" ;;
+    --out-dir) for n in 00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do head -c {bytes} /dev/zero > "$2/talkinghead_video_0000$n.rgb"; done ;;
+  esac
+  shift
+done
+"#
+    );
+    let program = engine.join("audiocpp_cli");
+    std::fs::write(&program, script).expect("fake engine");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("fake engine");
+    let made = &joedit::core::shared::AI_MODELS[model];
+    for name in made.files.iter().map(String::as_str).chain(["voices/james.safetensors"]) {
+        let file = home.join(".models").join(made.repo).join(name);
+        std::fs::create_dir_all(file.parent().expect("folder")).expect("fake model");
+        std::fs::write(file, "stand-in").expect("fake model");
+    }
+}
+
 /// A stand-in "image" pack in a fake home: a real Python environment made by uv (no libraries) and a run.py that
 /// writes a 1x1 PNG with joedit_pack's worker plumbing, reporting progress `--steps` times, 0.1 s apart.
 /// It also notes where it ran (seen-from.txt, written to a relative path) and the file it was asked to make

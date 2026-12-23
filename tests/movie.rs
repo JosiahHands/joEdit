@@ -985,3 +985,66 @@ fn a_gpu_transition_keeps_the_cuts_after_it_on_their_frames() {
     };
     assert!(!green(85.0) && green(86.0));
 }
+
+#[test]
+fn b_roll_and_ambience_stay_under_a_voice_but_not_in_a_mix_kept_as_given() {
+    // A 1000 Hz "voice" in bursts like syllables, over a clip whose own sound is a loud 500 Hz tone.
+    let dir = folder("movie-clear-voice", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.2*sin(2*PI*1000*t)*lt(mod(t,0.25),0.15)':s=48000:d=3", &at(&dir, "voice.wav")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.6*sin(2*PI*500*t)':s=48000:d=6", &at(&dir, "hum.wav")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=160x90:r=30:d=6", "-i", &at(&dir, "hum.wav"), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &at(&dir, "hum.mp4")]);
+    // How far the hum goes down while the voice speaks, in dB.
+    let dip = |name: &str, scene: Value, more: Vec<Value>, master: Option<&str>| {
+        let tracks = [vec![json!({ "file": "voice.wav", "at": 2, "role": "voice" })], more].concat();
+        let mut film = json!({ "size": "160x90", "scenes": [scene], "audio": tracks });
+        if let Some(master) = master {
+            film["master"] = json!(master);
+        }
+        let output = at(&dir, &format!("{name}.wav"));
+        ok(&["movie", "render", &write(&dir, &format!("{name}.json"), &film), &output]);
+        band_level(&output, 500, 0.3, 1.3) - band_level(&output, 500, 2.5, 4.5)
+    };
+    let clip = || json!({ "video": "hum.mp4" });
+    let card = || json!({ "color": "#000000", "duration": 6 });
+    let hum = |role: &str| vec![json!({ "file": "hum.wav", "role": role })];
+    assert!(dip("broll", clip(), vec![], None) > 15.0, "the clip's own sound buries the voice");
+    assert!(dip("ambience", card(), hum("ambience"), None) > 15.0, "ambience buries the voice");
+    near(dip("effect", card(), hum("effect"), None), 0.0, 1.0);
+    near(dip("broll-given", clip(), vec![], Some("none")), 0.0, 1.0);
+    near(dip("ambience-given", card(), hum("ambience"), Some("none")), 0.0, 1.0);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_voice_over_takes_a_style_and_an_engine() {
+    let dir = folder("movie-voice-style", &[]);
+    let film = |voiceover: Value| write(&dir, "film.json", &json!({ "size": "160x90", "scenes": [{ "color": "red", "duration": 3 }], "voiceover": voiceover }));
+    for (voiceover, words) in [
+        (json!({ "text": "Hi.", "engine": "opera" }), "Unknown engine"),
+        (json!({ "text": "Hi.", "style": 5 }), "\"style\" is text"),
+        (json!({ "text": "Hi.", "voice": "zz_nobody" }), "Unknown voice"),
+        (json!({ "text": "Hi.", "voice": "james", "engine": "kokoro" }), "Unknown voice"),
+        (json!({ "text": "Hi.", "voice": "af_heart", "engine": "expressive" }), "not an expressive voice"),
+    ] {
+        has_all(&errors(&film(voiceover)), &[words]);
+    }
+    if !has_whisper() {
+        return skip("whisper model not installed"); // it finds when each word is said
+    }
+    let home = fake_home("voice-style-home");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=1", &at(&dir, "take.wav")]);
+    fake_audio_engine(&home, "expressive", &at(&dir, "take.wav"), 2, 2);
+    for real in [Path::new("libs").join("onnxruntime"), Path::new(".models").join(joedit::core::shared::AI_MODELS["whisper"].repo)] {
+        fs::create_dir_all(home.join(&real).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(lib().join(&real), home.join(&real)).unwrap();
+    }
+    let movie = film(json!({ "text": "Good evening.", "voice": "james", "style": "warm, unhurried", "engine": "expressive" }));
+    // The stand-in voice says a tone, not the words: what the voice could not do is told with the film, also when the
+    // voice-over comes from the cache.
+    for _ in 0..2 {
+        let made = cli_in(&home, &home, &["movie", "render", &movie, &at(&dir, "said.wav")], &[]);
+        assert_eq!(made.code, 0, "{}", made.stderr);
+        assert!(made.stdout.contains("voiceover: Listening back"), "{}", made.stdout);
+        assert!(level(&at(&dir, "said.wav"), 0.2, 0.8) > -30.0);
+    }
+}

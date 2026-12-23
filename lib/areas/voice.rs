@@ -835,12 +835,16 @@ fn expressive_speak(text: &str, untagged: &str, output: &str, voice: &str, langu
     })
 }
 
+// The plain voices can speak here.
+fn kokoro_here() -> bool {
+    is_model_installed("kokoro") && require_add_on("onnxruntime").is_ok()
+}
+
 /// Can `speak` run here: { installed, engine (the best one here), install, expressive, secondsPerItem (its last line) }.
 pub fn can_generate() -> Value {
     let expressive = require_audio_model("expressive").is_ok();
-    let kokoro = is_model_installed("kokoro") && require_add_on("onnxruntime").is_ok();
     json!({
-        "installed": expressive || kokoro,
+        "installed": expressive || kokoro_here(),
         "engine": if expressive { "expressive" } else { "kokoro" },
         "install": format!("{CLI} install {}", if audio_engine_here().is_ok() { "expressive" } else { "kokoro" }),
         "expressive": expressive,
@@ -848,23 +852,46 @@ pub fn can_generate() -> Value {
     })
 }
 
-// Which engine "auto" is, and a warning when the expressive one is needed but not here.
-fn choose_engine(text: &str, options: &SpeakOptions) -> (&'static str, Option<String>) {
-    let voice_name = options.voice.as_deref().unwrap_or("");
-    let (tagged, _, _) = read_tags(text);
-    let needs = !voice_name.is_empty() && voice(voice_name).is_none()
-        || options.style.is_some()
-        || options.language.is_some()
-        || tagged.contains('[') && VOICE_TAGS.iter().any(|(tag, _)| tagged.contains(&format!("[{tag}]")))
-        || script_language(text) != "en";
-    if !needs || voice(voice_name).is_some() {
-        return ("kokoro", options.style.as_ref().map(|_| format!("{voice_name} is a Kokoro voice, which takes no direction: --style was left out. Use an expressive voice ({}).", expressive_names())));
+// One of the expressive voices, or a description of one ("an elderly British man, deep and slow").
+fn is_expressive_voice(name: &str) -> bool {
+    voice(name).is_none() && (name.contains(' ') || EXPRESSIVE_VOICES.iter().any(|(n, ..)| *n == name))
+}
+
+/// Who speaks a text with these options: the engine, the voice (None: the engine's own first one), and a warning when
+/// not all of it can be done here. "auto" is a plain voice (Kokoro) for plain text and the expressive one for what only
+/// it can do; with one of the two installed, that one speaks. Fails when there is no such engine or voice.
+pub fn choose_engine(text: &str, options: &SpeakOptions) -> Result<(&'static str, Option<String>, Option<String>)> {
+    let name = options.voice.as_deref().map(str::trim).filter(|name| !name.is_empty());
+    let chosen = name.map(str::to_string);
+    let plain = name.is_some_and(|name| voice(name).is_some());
+    let style = options.style.as_deref().filter(|style| !style.trim().is_empty());
+    let no_direction = |engine: &str| style.map(|_| format!("{engine} takes no direction: the style was left out. Use an expressive voice ({}).", expressive_names()));
+    match options.engine.as_deref().unwrap_or("auto") {
+        "say" => return Ok(("say", chosen, no_direction("The say engine"))),
+        "kokoro" if name.is_none() || plain => return Ok(("kokoro", chosen, no_direction("The kokoro engine"))),
+        "kokoro" => bail!("Unknown voice \"{}\". See: {CLI} voice voices", name.unwrap_or_default()),
+        "expressive" if name.is_none_or(is_expressive_voice) => return Ok(("expressive", chosen, None)),
+        "expressive" => bail!("\"{}\" is not an expressive voice. Voices: {}, or describe one: --voice \"an elderly British man, deep and slow\".", name.unwrap_or_default(), expressive_names()),
+        "auto" => {}
+        other => bail!("Unknown engine \"{other}\". Engines: auto (the default), kokoro, expressive, say (macOS)."),
     }
-    if require_audio_model("expressive").is_ok() {
-        return ("expressive", None);
+    if let Some(name) = name.filter(|_| plain) {
+        return Ok(("kokoro", chosen.clone(), no_direction(&format!("{name} is a Kokoro voice, which"))));
+    }
+    if let Some(name) = name.filter(|name| !is_expressive_voice(name)) {
+        bail!("Unknown voice \"{name}\". See: {CLI} voice voices");
+    }
+    let (tagged, _, _) = read_tags(text);
+    let needs_expressive = name.is_some() || style.is_some() || options.language.is_some() || VOICE_TAGS.iter().any(|(tag, _)| tagged.contains(&format!("[{tag}]"))) || script_language(text) != "en";
+    let expressive_here = require_audio_model("expressive").is_ok();
+    if expressive_here && (needs_expressive || !kokoro_here()) {
+        return Ok(("expressive", chosen, None));
+    }
+    if !needs_expressive {
+        return Ok(("kokoro", None, None));
     }
     let missing = audio_engine_here().err().map_or_else(|| format!("add it with: {CLI} install expressive"), |error| format!("{error:#}"));
-    ("kokoro", Some(format!("Spoken by the plain Kokoro voice, without direction or tags: the expressive voice is not here ({missing}).")))
+    Ok(("kokoro", None, Some(format!("Spoken by the plain Kokoro voice, without direction or tags: the expressive voice is not here ({missing})."))))
 }
 
 /// Speak text into a sound file. Answers { engine, ... }.
@@ -878,27 +905,12 @@ pub fn speak(output: &str, text: &str, options: &SpeakOptions) -> Result<Answer>
         bail!("--speed must be between 0.5 (slower) and 2 (faster), got {}.", json_text(&speed));
     }
     let mut warnings = Vec::new();
-    let mut voice_name = options.voice.clone();
-    let engine = match options.engine.as_deref().unwrap_or("auto") {
-        "auto" => {
-            let (engine, warning) = choose_engine(text, options);
-            // An expressive voice's words, said by Kokoro's own voice while the expressive model is not here.
-            if engine == "kokoro" && warning.is_some() && voice_name.as_deref().is_some_and(|name| voice(name).is_none()) {
-                voice_name = None;
-            }
-            warnings.extend(warning);
-            engine
-        }
-        engine @ ("kokoro" | "expressive" | "say") => engine,
-        other => bail!("Unknown engine \"{other}\". Engines: auto (the default), kokoro, expressive, say (macOS)."),
-    };
+    let (engine, voice_name, warning) = choose_engine(text, options)?;
+    warnings.extend(warning);
     let (tagged, untagged, unknown) = read_tags(text);
     if !unknown.is_empty() {
         let tags: Vec<String> = VOICE_TAGS.iter().map(|(tag, _)| format!("[{tag}]")).collect();
         warnings.push(format!("Left out {}: no voice can say it. Tags: {}. Put a mood in --style and a sound effect in sound generate.", unknown.join(" "), tags.join(" ")));
-    }
-    if engine != "expressive" && options.engine.is_some() && options.style.is_some() {
-        warnings.push(format!("The {engine} engine takes no direction: --style was left out. Use --engine expressive."));
     }
     let started = std::time::Instant::now();
     with_temp_dir(|folder| {
@@ -922,10 +934,7 @@ pub fn speak(output: &str, text: &str, options: &SpeakOptions) -> Result<Answer>
             }
             "expressive" => {
                 require_audio_model("expressive")?;
-                let name = voice_name.as_deref().map(str::trim).unwrap_or("james");
-                if voice(name).is_some() || !name.contains(' ') && !EXPRESSIVE_VOICES.iter().any(|(n, ..)| *n == name) {
-                    bail!("\"{name}\" is not an expressive voice. Voices: {}, or describe one: --voice \"an elderly British man, deep and slow\".", expressive_names());
-                }
+                let name = voice_name.as_deref().unwrap_or("james");
                 let language = options.language.as_deref().unwrap_or_else(|| script_language(&untagged));
                 let Some(language) = EXPRESSIVE_LANGUAGES.iter().find(|l| **l == language) else {
                     bail!("The expressive voice speaks {}. Kokoro also speaks Italian and Portuguese; on macOS, --engine say speaks many more.", EXPRESSIVE_LANGUAGES.join(", "));
@@ -944,9 +953,6 @@ pub fn speak(output: &str, text: &str, options: &SpeakOptions) -> Result<Answer>
             }
             _ => {
                 let voice_name = voice_name.as_deref().unwrap_or("af_heart");
-                if voice(voice_name).is_none() {
-                    bail!("Unknown voice \"{voice_name}\". See: {CLI} voice voices");
-                }
                 let (spoken, warnings) = speakable(&untagged, voice_name, true)?;
                 let speech = kokoro_speak(&spoken, voice_name, speed)?;
                 crate::areas::sound::write_wav(&raw, std::slice::from_ref(&speech), 24000)?;
@@ -1127,11 +1133,12 @@ pub fn talk(photo: &str, speech: &str, output: &str, consent: &str, options: &Ta
         if let Some(emotion) = &options.emotion {
             args.extend(strings!["--request-option", format!("emotion={emotion}")]);
         }
-        let silent = file_in(folder, "talk.mp4");
+        // In the output's own format, so the finished file is a copy of it: a .webm holds other codecs than a .mp4.
+        let made = file_in(folder, &format!("talk.{}", extension(output)));
         // On the GPU; when that fails for another reason than the photo, once more on the processor.
-        talk_frames(&args, folder, &silent, speech, width, height, duration, "")
-            .or_else(|error| if error.to_string().contains("face") { Err(error) } else { talk_frames(&args, folder, &silent, speech, width, height, duration, "cpu") })?;
-        ffmpeg(&strings!["-i", silent, "-map", "0", "-c", "copy", "-metadata", format!("comment=AI talking photo (TalkingHead). Consent: {consent}"), output])
+        talk_frames(&args, folder, &made, speech, width, height, duration, "")
+            .or_else(|error| if error.to_string().contains("face") { Err(error) } else { talk_frames(&args, folder, &made, speech, width, height, duration, "cpu") })?;
+        ffmpeg(&strings!["-i", made, "-map", "0", "-c", "copy", "-metadata", format!("comment=AI talking photo (TalkingHead). Consent: {consent}"), output])
             .map(|()| (width, height))
     })?;
     let seconds = started.elapsed().as_secs_f64();
