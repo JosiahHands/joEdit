@@ -1,7 +1,7 @@
 //! Picture editing: resize, crop, rotate, flip, colors, blur, text, fit, compose (layers of pictures, text and
-//! shapes), batch, animate (Ken Burns), AI generate (image pack), upscale (upscaler asset), cutout and depth
-//! (ONNX models) and parallax (a GPU shader via fx). Pictures are `image::RgbaImage`s (see shared.rs);
-//! drawing (text, design layers, rotation, blur) is Skia.
+//! shapes), batch, animate (Ken Burns), AI generate and edit (image pack, with reference pictures and depth maps),
+//! upscale (image pack's SeedVR2, or the upscaler asset), cutout and depth (ONNX models) and parallax (a GPU shader
+//! via fx). Pictures are `image::RgbaImage`s (see shared.rs); drawing (text, design layers, rotation, blur) is Skia.
 //! CLI:     joedit picture <command> <input> <output> [--flags]
 //! Library: picture::resize, picture::fit, picture::compose ...
 

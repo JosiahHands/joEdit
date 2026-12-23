@@ -586,7 +586,7 @@ fn tools() -> Commands {
         ),
         (
             "install",
-            Command::new("install <add-on, model, asset or pack> [--extra sft,base,xl]  (--extra: the song pack's bigger models)", |a| install(a.arg(0), a.flag("extra").unwrap_or(""))),
+            Command::new("install <add-on, model, asset or pack> [--extra sft,base,xl]  (--extra: more models of a pack: song has sft,base,xl; image has z-image,upscale)", |a| install(a.arg(0), a.flag("extra").unwrap_or(""))),
         ),
         (
             "bench",

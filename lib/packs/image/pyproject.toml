@@ -5,10 +5,13 @@ description = "Pictures from a description, kept the same from shot to shot with
 requires-python = ">=3.11,<3.13"
 dependencies = [
   "mflux>=0.25,<0.26; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "jinja2",  # the models' prompt templates need it; it used to come along with torch
   "diffusers>=0.43; sys_platform != 'darwin'",
   "torch>=2.5; sys_platform != 'darwin'",
   "transformers>=5.5; sys_platform != 'darwin'",
   "accelerate; sys_platform != 'darwin'",
+  # 4-bit models for GPUs under 20 GB (NVIDIA only).
+  "bitsandbytes>=0.45; sys_platform != 'darwin'",
 ]
 
 [tool.uv]

@@ -150,21 +150,25 @@ def load_mflux(name, folder):
     return model
 
 
-def load_diffusers(name, folder):
-    """NVIDIA (or the CPU, slowly): PyTorch through diffusers, at the models' full precision."""
+def load_diffusers(name, folder, device=None):
+    """NVIDIA (or the CPU, slowly): PyTorch through diffusers. Cards of 20 GB and more hold the models at full precision."""
     import torch
-    from diffusers import Flux2KleinPipeline, ZImagePipeline
+    from diffusers import Flux2KleinPipeline, PipelineQuantizationConfig, ZImagePipeline
 
-    pipe = {"klein": Flux2KleinPipeline, "z-image": ZImagePipeline}[name].from_pretrained(folder, torch_dtype=torch.bfloat16)
-    if not torch.cuda.is_available():
-        return pipe
-    if torch.cuda.get_device_properties(0).total_memory < 20 * 1024**3:
-        # Cards under 20 GB (8-16 GB is common) can't hold the whole model: the weights stay in RAM and each layer
-        # moves onto the GPU only while it runs. Layer by layer fits where whole parts (enable_model_cpu_offload) spill over.
-        pipe.enable_group_offload(onload_device=torch.device("cuda"), offload_device=torch.device("cpu"), offload_type="leaf_level")
-        pipe.vae.enable_tiling()
-        return pipe
-    return pipe.to("cuda")
+    pipeline = {"klein": Flux2KleinPipeline, "z-image": ZImagePipeline}[name]
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    if device == "cpu" or (device == "cuda" and torch.cuda.get_device_properties(0).total_memory >= 20 * 1024**3):
+        return pipeline.from_pretrained(folder, torch_dtype=torch.bfloat16).to(device)
+    # Smaller cards (8 GB and up): 4-bit weights, as on a Mac, and only the part at work (reading the prompt, drawing,
+    # developing the picture) on the GPU. The rest waits in RAM, about 5 GB of it.
+    small = PipelineQuantizationConfig(
+        quant_backend="bitsandbytes_4bit", components_to_quantize=["transformer", "text_encoder"],
+        quant_kwargs={"load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": torch.bfloat16},
+    )
+    pipe = pipeline.from_pretrained(folder, quantization_config=small, torch_dtype=torch.bfloat16)
+    pipe.enable_model_cpu_offload(device=device)
+    pipe.vae.enable_tiling()
+    return pipe
 
 
 class StepReport:
