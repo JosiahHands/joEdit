@@ -760,20 +760,30 @@ impl Project {
         if Path::new(name).is_absolute() { name.to_string() } else { path_string(Path::new(&self.base).join(name)) }
     }
 
-    // Change the record: read it again first, so a job running beside this one loses nothing.
+    // Change the record: read it again first, one program at a time, so a job running beside this one loses nothing.
     fn change(&mut self, work: impl FnOnce(&mut State)) -> Result<()> {
+        let name = self.path(".joedit-cache/state.lock");
+        make_folder(&name)?;
+        let lock = fs::OpenOptions::new().create(true).append(true).open(&name).with_context(|| format!("Could not write {name}"))?;
+        // It is let go when `lock` is dropped, also by a program that stops. Some network disks have no locks.
+        if let Err(error) = lock.lock()
+            && error.kind() != std::io::ErrorKind::Unsupported
+        {
+            bail!("Could not lock {name}: {error}");
+        }
         self.state = read_state(&self.base)?;
         self.state.version = 1;
         work(&mut self.state);
         write_json_file(file_in(&self.base, "state.json"), &self.state)
     }
 
-    // Stop when film.json cannot be read as a film.
+    // Stop when film.json cannot be read as a film, or a shot's id cannot be a file's name: nothing is written before this.
     fn readable(&self) -> Result<()> {
-        if self.broken.is_empty() && !self.film.shots.is_empty() {
+        let bad_id = (0..self.film.shots.len()).find_map(|n| id_fault(&self.film, n));
+        if self.broken.is_empty() && bad_id.is_none() && !self.film.shots.is_empty() {
             return Ok(());
         }
-        let first = self.broken.first().map(|f| format!("{} ({})", f.evidence, f.fix)).unwrap_or_else(|| "it has no shots".into());
+        let first = self.broken.first().or(bad_id.as_ref()).map(|f| format!("{} ({})", f.evidence, f.fix)).unwrap_or_else(|| "it has no shots".into());
         bail!("film.json is not ready: {first}. See everything: {CLI} film check {}", quoted(&self.folder))
     }
 
@@ -811,11 +821,15 @@ impl Project {
         if let Some((name, _)) = people.iter().find(|(_, who)| who.picture.is_some() && agreed(who).is_none()) {
             return missing(format!("the picture of a real person (\"{name}\") is made to speak"), "add who agreed and when to the cast member: \"consent\": \"Ana Miller agreed by mail, 2 May 2026\"");
         }
-        if let Some(said) = people.iter().find_map(|(_, who)| agreed(who)) {
-            return Ok(said);
+        // The one who speaks has to agree. When the line does not say who that is, everyone in the shot has to.
+        let speakers: Vec<&String> = speaker.as_ref().map_or_else(|| shot.cast.iter().collect(), |name| vec![name]);
+        let said: Option<Vec<String>> = speakers.iter().map(|name| agreed(&self.film.cast.get(*name)?.full())).collect();
+        if let Some(said) = said.filter(|said| !said.is_empty()) {
+            return Ok(said.join("; "));
         }
         if self.has_given_face(shot) {
-            return missing("the shot's picture is yours, or was made from one of yours, so its face may be a real person's".into(), "name the speaker in `cast`, with \"consent\": who agreed and when, or that no real person is pictured");
+            let names = if speakers.is_empty() { String::new() } else { format!(" ({} speaks)", speakers.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(" or ")) };
+            return missing(format!("the shot's picture is yours, or was made from one of yours, so its face may be a real person's{names}"), "name the speaker in `cast` and as the line's `by`, with \"consent\": who agreed and when, or that no real person is pictured");
         }
         Ok("The face was made by a picture model: no real person is pictured.".into())
     }
@@ -899,7 +913,7 @@ fn read_state(base: &str) -> Result<State> {
 // Every text in film.json that looks like a file name.
 fn names_of_files(value: &Value) -> Vec<String> {
     match value {
-        Value::String(text) if text.len() < 300 && !text.contains('\n') && is_file_name(text) => vec![text.clone()],
+        Value::String(text) if !text.contains('\n') && is_file_name(text) => vec![text.clone()],
         Value::Array(items) => items.iter().flat_map(names_of_files).collect(),
         Value::Object(map) => map.values().flat_map(names_of_files).collect(),
         _ => Vec::new(),
@@ -1149,6 +1163,11 @@ impl Project {
         }
     }
 
+    // How long footage has a picture: its sound may go on after it. None: it cannot be read.
+    fn footage_length(&self, clip: &str) -> Option<f64> {
+        Some(look::picture_length(&self.path(clip))).filter(|length| *length > 0.0)
+    }
+
     // The length a shot asks for by itself. None: nothing says.
     fn asked_length(&self, shot: &Shot) -> Option<f64> {
         if shot.duration.is_some_and(|d| d > 0.0) {
@@ -1159,7 +1178,7 @@ impl Project {
             Some(FromSpec::Seconds(from)) => from,
             _ => 0.0,
         };
-        let to = shot.to.or_else(|| video::info(&self.path(&clip)).ok().map(|info| info.duration))?;
+        let to = shot.to.or_else(|| self.footage_length(&clip))?;
         Some((to - from) / shot.speed.unwrap_or(1.0)).filter(|length| *length > 0.0)
     }
 
@@ -1510,6 +1529,20 @@ fn missing_file(project: &Project, shot: Option<&str>, name: Option<&str>, path:
     true
 }
 
+// A shot's id names its files.
+fn id_fault(film: &Film, n: usize) -> Option<Fault> {
+    let id = &film.shots[n].id;
+    let simple = !id.is_empty() && id.len() <= 40 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && !id.starts_with('-');
+    let (evidence, fix) = if !simple {
+        (format!("shot {} has the id \"{id}\"", n + 1), "a short name of letters, digits and dashes, like \"slap\" (files and commands use it)")
+    } else if film.shots[..n].iter().any(|other| other.id.eq_ignore_ascii_case(id)) {
+        (format!("two shots are called \"{id}\""), "give each shot its own id")
+    } else {
+        return None;
+    };
+    Some(fault("bad-id", Some(id), evidence, fix).path(format!("/shots/{n}/id")))
+}
+
 fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults: &mut Vec<Fault>) {
     let film = &project.film;
     let slot = &time.slots[n];
@@ -1518,12 +1551,7 @@ fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults
     let value = |key: &str, evidence: String, fix: &str| fault("wrong-value", id, evidence, fix).path(at(key));
 
     // Its name and its job.
-    let simple = !shot.id.is_empty() && shot.id.len() <= 40 && shot.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && !shot.id.starts_with('-');
-    if !simple {
-        faults.push(fault("bad-id", id, format!("shot {} has the id \"{}\"", n + 1, shot.id), "a short name of letters, digits and dashes, like \"slap\" (files and commands use it)").path(at("id")));
-    } else if film.shots[..n].iter().any(|other| other.id.eq_ignore_ascii_case(&shot.id)) {
-        faults.push(fault("bad-id", id, format!("two shots are called \"{}\"", shot.id), "give each shot its own id").path(at("id")));
-    }
+    faults.extend(id_fault(film, n));
     if shot.see.trim().is_empty() {
         faults.push(fault("missing-see", id, "`see` is empty", "write what a stranger could say after one look: \"Hands slam dough onto a steel table\"").path(at("see")));
     }
@@ -1552,21 +1580,20 @@ fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults
     }
     match shot.source() {
         Source::Footage(clip) if Path::new(&project.path(&clip)).is_file() => {
-            if let Ok(info) = video::info(&project.path(&clip)) {
-                let from = match shot.from {
-                    Some(FromSpec::Seconds(from)) => from,
-                    _ => 0.0,
-                };
-                let until = from + slot.length() * shot.speed.unwrap_or(1.0);
-                let to = shot.to.filter(|to| *to < info.duration);
-                if until > to.unwrap_or(info.duration) + 0.05 || from < 0.0 {
-                    let last = to.map_or_else(|| format!("the file is {} s", round(info.duration)), |to| format!("`to` is {to}, so its last frame would be held"));
-                    let evidence = format!("it needs {clip} from {from} to {} s, {last}", round(until));
-                    faults.push(fault("footage-short", id, evidence, "start earlier, end later, make the shot shorter, or slow it down with `speed`").path(at("from")));
-                }
-                if shot.to.is_some_and(|to| to <= from) {
-                    faults.push(value("to", format!("`to` ({}) is not after `from` ({from})", shot.to.unwrap_or(0.0)), "seconds in the footage where the shot ends"));
-                }
+            let length = project.footage_length(&clip).unwrap_or(0.0);
+            let from = match shot.from {
+                Some(FromSpec::Seconds(from)) => from,
+                _ => 0.0,
+            };
+            let until = from + slot.length() * shot.speed.unwrap_or(1.0);
+            let to = shot.to.filter(|to| *to < length);
+            if until > to.unwrap_or(length) + 0.05 || from < 0.0 {
+                let last = to.map_or_else(|| format!("its picture is {} s long", round(length)), |to| format!("`to` is {to}, so its last frame would be held"));
+                let evidence = format!("it needs {clip} from {from} to {} s, {last}", round(until));
+                faults.push(fault("footage-short", id, evidence, "start earlier, end later, make the shot shorter, or slow it down with `speed`").path(at("from")));
+            }
+            if shot.to.is_some_and(|to| to <= from) {
+                faults.push(value("to", format!("`to` ({}) is not after `from` ({from})", shot.to.unwrap_or(0.0)), "seconds in the footage where the shot ends"));
             }
         }
         Source::Color(color) if color_rgba(&role_color(film, &color)).is_err() => faults.push(value("color", format!("\"{color}\" is not a color"), "use ground, light, ink or a color like \"#14202B\"")),
@@ -1669,7 +1696,7 @@ fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults
         if !(0.0..slot.length()).contains(&event.at) {
             faults.push(fault("event-outside", id, format!("\"{}\" is at {} s in a shot of {} s", event.id, event.at, round(slot.length())), "times are from the start of the shot, not of the film").path(&path));
         }
-        if event.region.is_some_and(|[left, top, width, height]| left < 0.0 || top < 0.0 || width <= 0.0 || height <= 0.0 || left + width > 1.001 || top + height > 1.001) {
+        if event.region.is_some_and(|[left, top, width, height]| !(0.0..1.0).contains(&left) || !(0.0..1.0).contains(&top) || width <= 0.0 || height <= 0.0 || left + width > 1.001 || top + height > 1.001) {
             faults.push(fault("wrong-value", id, "the event's region is outside the frame", "[left, top, width, height] as parts of the frame, 0 to 1").path(&path));
         }
     }
@@ -2413,7 +2440,7 @@ impl Project {
                     scene["from"] = json!(from);
                 }
                 // Under a transition, or a line that made the shot longer, the last frame before `to` is held.
-                if let Some(to) = shot.to.filter(|to| video::info(&self.path(&clip)).is_ok_and(|info| *to < info.duration)) {
+                if let Some(to) = shot.to.filter(|to| self.footage_length(&clip).is_some_and(|length| *to < length)) {
                     scene["to"] = json!(to);
                 }
                 for (key, value) in [("speed", shot.speed), ("volume", shot.volume)] {
@@ -2460,9 +2487,9 @@ impl Project {
             if unchosen {
                 faults.push(not_chosen(&self.folder, shot, "clip", take));
             }
-            let stale = matches!(shot.source(), Source::Generated | Source::Continue(_)) && take.recipe != "given" && take.recipe != self.clip_recipe(shot, time);
+            let stale = matches!(shot.source(), Source::Generated | Source::Continue(_) | Source::Scene3d(_)) && take.recipe != "given" && take.recipe != self.clip_recipe(shot, time);
             if stale || take.duration < need - 0.1 {
-                let evidence = if stale { "the shot, or its still, changed after this clip was made".to_string() } else { format!("the clip is {} s and the shot needs {} s: its last frame is held", round(take.duration), round(need)) };
+                let evidence = if stale { "the shot, its scene or its still changed after this clip was made".to_string() } else { format!("the clip is {} s and the shot needs {} s: its last frame is held", round(take.duration), round(need)) };
                 faults.push(fault("take-out-of-date", Some(&shot.id), evidence, format!("{CLI} film shoot {} {}", quoted(&self.folder), shot.id)));
             }
             faults.extend(faults_in_film(shot, slot, take, from));
@@ -2653,7 +2680,7 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
 
     // A fault that would break the engine stops here, by name. The others are said and rendered.
     let plan = plan_faults(&project, engines);
-    let breaks = ["wrong-value", "bad-id", "two-pictures", "unknown-name"];
+    let breaks = ["wrong-value", "two-pictures", "unknown-name"];
     if let Some(first) = plan.iter().find(|f| breaks.contains(&f.code.as_str())) {
         bail!("film.json cannot be rendered: {}{}. Fix: {}. See everything: {CLI} film check {}", first.shot.as_ref().map(|s| format!("shot \"{s}\": ")).unwrap_or_default(), first.evidence, first.fix, quoted(&project.folder));
     }
@@ -2733,7 +2760,8 @@ fn takes_folder(clip: bool) -> &'static str {
 
 // The take a file in stills/ or clips/ is, by its name: "slap-2.png" is take 2 of "slap".
 fn take_number(id: &str, file: &str) -> Option<u32> {
-    file.to_lowercase().strip_prefix(&id.to_lowercase())?.strip_prefix('-')?.split_once('.')?.0.parse().ok()
+    let number = file.to_lowercase().strip_prefix(&id.to_lowercase())?.strip_prefix('-')?.split_once('.')?.0.parse().ok();
+    number.filter(|number| *number < 1_000_000) // more is a date or a camera's number, not a count of takes
 }
 
 impl Project {
@@ -2746,8 +2774,13 @@ impl Project {
         fingerprint(&json!([still_prompt(film, shot, &[]), film.shape, given]))
     }
 
-    // What a clip is made from: the words, the frame it starts from, its last picture, and the line it speaks.
+    // What a clip is made from: the words, the frame it starts from, its last picture, and the line it speaks. A 3D scene:
+    // its script, and the length, shape and frame rate it is rendered at.
     fn clip_recipe(&self, shot: &Shot, time: &Timeline) -> String {
+        if let Source::Scene3d(script) = shot.source() {
+            let need = self.film.shots.iter().zip(&time.slots).find(|(s, _)| s.id == shot.id).map(|(_, slot)| round(slot.length() + slot.under));
+            return fingerprint(&json!([self.named(&script), need, self.film.shape, time.fps]));
+        }
         let start = self.clip_start(shot, time).map(|(file, at)| json!([self.named(&file), at]));
         let line = shot.spoken().filter(|_| shot.speaks).map(|line| {
             let sound = line.file.clone().or_else(|| self.state.lines.get(&shot.id).map(|made| made.file.clone()));
@@ -2801,6 +2834,9 @@ impl Project {
             *given = takes.iter().map(|t| t.take).max().unwrap_or(0).max(last_file).max(*given).saturating_add(1);
             number = *given;
         })?;
+        if number == u32::MAX {
+            bail!("state.json has a take of \"{id}\" with the number {number}. Move state.json away to start a new record (the takes stay in stills/ and clips/).");
+        }
         Ok(number)
     }
 
@@ -3226,14 +3262,23 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
         };
         let slot = &time.slots[n];
         let need = slot.length() + slot.under;
-        let recipe = match &scene3d {
-            Some(script) => fingerprint(&json!([fs::read_to_string(project.path(script)).with_context(|| format!("{script} is not there"))?, round(need), film.shape, time.fps])),
-            None => project.clip_recipe(shot, &time),
-        };
+        if let Some(script) = scene3d.as_ref().filter(|script| !Path::new(&project.path(script)).is_file()) {
+            bail!("{script} is not there");
+        }
+        let recipe = project.clip_recipe(shot, &time);
         let long_enough = |t: &&Take| t.duration >= need - 0.1;
         let fresh = project.fresh(&shot.id, true, &recipe).into_iter().filter(long_enough).count();
         let named = wanted.contains(&shot.id);
-        if fresh > 0 && !named {
+        if scene3d.is_some() && !named {
+            if project.stage(shot, true, &time) == Stage::Ready {
+                continue;
+            }
+            // Edited back to what an earlier render shows: that one is its clip again.
+            if let Some(number) = project.fresh(&shot.id, true, &recipe).iter().rev().find(|t| t.recipe == recipe).map(|t| t.take) {
+                project.change(|state| state.shots.entry(shot.id.clone()).or_default().clip = Some(rendered_from_scene(number)))?;
+                continue;
+            }
+        } else if fresh > 0 && !named {
             continue;
         }
         // The cap counts every take of this recipe, long enough or not.
@@ -3338,7 +3383,7 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
                 let shot = state.shots.entry(shot.id.clone()).or_default();
                 if of_3d {
                     // A 3D scene is exact: its newest render is the one.
-                    shot.clip = Some(Pick { take: number, why: "rendered from its scene".into(), at: iso_now() });
+                    shot.clip = Some(rendered_from_scene(number));
                 }
                 shot.clips.push(take);
             })?;
@@ -3362,6 +3407,10 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
     }
     out.insert("next".into(), json!(next_step(&project, engines)));
     Ok(out)
+}
+
+fn rendered_from_scene(take: u32) -> Pick {
+    Pick { take, why: "rendered from its scene".into(), at: iso_now() }
 }
 
 // ---------- pick ----------
@@ -3421,6 +3470,9 @@ pub fn pick(folder: &str, id: &str, take: &str, why: &str, engines: &Engines) ->
         let has = if list.is_empty() { format!("it has no {kind}s yet") } else { format!("it has {}", list.iter().map(|t| format!("{kind}-{}", t.take)).collect::<Vec<_>>().join(", ")) };
         bail!("\"{id}\" has no {kind}-{number}: {has}.");
     };
+    if !Path::new(&project.path(&chosen.file)).is_file() {
+        bail!("{} is gone, so nothing was changed: pick another take of \"{id}\", or make a new one.", chosen.file);
+    }
     let mut out = answer(json!({ "shot": id, "picked": format!("{}-{number}", if clip { "clip" } else { "still" }), "file": project.path(&chosen.file) }))?;
     if !chosen.faults.is_empty() {
         out.insert("faults".into(), json!(chosen.faults));
@@ -3451,22 +3503,27 @@ const FINAL_ROUNDS: usize = 2; // reviews of a full render before it is delivere
 pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
     let mut project = Project::open(folder)?;
     project.readable()?;
-    let film = project.film.clone();
     let Some(render) = project.state.render.clone().filter(|r| Path::new(&r.file).is_file()) else {
         bail!("There is no film to review yet. Render it: {CLI} film render {} --draft", quoted(&project.folder));
     };
+    // The film is measured against the plan it was rendered from, whatever film.json says now.
+    let again = || format!("{CLI} film render {}{}", quoted(&project.folder), if render.draft { " --draft" } else { "" });
+    let current = render.plan == project.plan_key();
+    let Some(plan) = read_json(&project.rendered_plan(&render.id)).ok().or_else(|| current.then(|| project.raw.clone())) else {
+        bail!("film.json changed after this render, and the plan it was made from is gone from .joedit-cache. Render it again: {}", again());
+    };
+    let film: Film = without_blanks(serde_json::from_value(plan.clone()).with_context(|| format!("The plan of this render cannot be read. Render it again: {}", again()))?);
     // The same render reviewed again keeps its round.
     let reviewed = stamp_of(&render.file);
     let whole = render.is_whole();
     let round = render.review.filter(|_| whole).unwrap_or_else(|| project.state.reviews.iter().map(|r| r.round).max().unwrap_or(0) + 1);
     let place = project.path(&format!("review/round-{round}"));
     fs::create_dir_all(&place)?;
-    let plan = read_json(&project.rendered_plan(&render.id)).ok().or_else(|| (render.plan == project.plan_key()).then(|| project.raw.clone()));
     let shots: Vec<ReviewShot> = render
         .shots
         .iter()
         .map(|placed| {
-            let shot = project.shot(&placed.id).cloned().unwrap_or_default();
+            let shot = film.shots.iter().find(|s| s.id == placed.id).cloned().unwrap_or_default();
             let words: Vec<String> = shot.texts().into_iter().map(|t| t.words).collect();
             // A plain card holds its words: that is dead time only after DEAD_TIME, as in check.
             let hold = if placed.picture == "color" { Some(shot.hold.unwrap_or(0.0).max(DEAD_TIME)) } else { shot.hold };
@@ -3486,15 +3543,15 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
             faults.push(found);
         }
     }
-    let (events, missed) = events_seen(&project, &render)?;
+    let (events, missed) = events_seen(&film, &render)?;
     faults.extend(missed);
     if !whole {
-        faults.push(fault("film-out-of-date", None, "the file was changed after joEdit rendered it", format!("{CLI} film render {}{}", quoted(&project.folder), if render.draft { " --draft" } else { "" })));
-    } else if render.plan == project.plan_key() {
+        faults.push(fault("film-out-of-date", None, "the file was changed after joEdit rendered it", again()));
+    } else if current {
         // What the plan gets wrong is wrong in the film too. A missing engine shows as a card.
         faults.extend(plan_faults(&project, engines).into_iter().filter(|f| f.level == "P0" && f.code != "engine-missing"));
     } else {
-        faults.push(fault("film-out-of-date", None, "film.json, a pick or a file changed after this render", format!("{CLI} film render {}{}", quoted(&project.folder), if render.draft { " --draft" } else { "" })));
+        faults.push(fault("film-out-of-date", None, "film.json, a pick or a file changed after this render", again()));
     }
     let (faults, allowed) = without_allowed(&film, faults);
 
@@ -3503,18 +3560,16 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
     let findings = file_in(&place, "findings.json");
     // A render that finished meanwhile was not looked at: nothing is written about it.
     let moved = |state: &State| state.render.as_ref().is_none_or(|now| now.id != render.id) || stamp_of(&render.file) != reviewed;
-    let again = || anyhow!("The film was rendered again during this review, so nothing was recorded. Review the new one: {CLI} film review {}", quoted(folder));
+    let too_late = || anyhow!("The film was rendered again during this review, so nothing was recorded. Review the new one: {CLI} film review {}", quoted(folder));
     if moved(&read_state(&project.base)?) {
-        return Err(again());
+        return Err(too_late());
     }
     // What the agent wrote into this round stays.
     let yours = read_json(&findings).ok().map(|old| old["yours"].clone()).filter(Value::is_array).unwrap_or_else(|| json!([]));
     let see: IndexMap<&str, &str> = shots.iter().map(|s| (s.id.as_str(), s.see.as_str())).collect();
     write_json_file(&findings, &json!({ "round": round, "film": render.file, "idea": film.idea, "faults": faults, "events": events, "allowed": allowed, "unseen": unseen, "see": see, "questions": QUESTIONS, "yours": yours }))?;
     // This round's plan (as it was rendered) and film are kept as files of their own, so a worse one can be undone.
-    if let Some(plan) = &plan {
-        fs::write(file_in(&place, "film.json"), json_pretty(plan))?;
-    }
+    fs::write(file_in(&place, "film.json"), json_pretty(&plan))?;
     let mut kept = file_in(&place, &format!("film.{}", extension(&render.file)));
     let real = |file: &str| dunce::canonicalize(file).ok();
     if real(&kept).is_some_and(|kept| Some(kept) == real(&render.file)) {
@@ -3539,7 +3594,7 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
         }
     })?;
     if late {
-        return Err(again());
+        return Err(too_late());
     }
 
     let mut out = answer(json!({ "round": round, "film": render.file, "draft": render.draft, "look": measured["pictures"], "counts": counts(&faults), "faults": faults }))?;
@@ -3563,13 +3618,13 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
 }
 
 // Look at the finished film where each event should be: (what was measured, what did not happen).
-fn events_seen(project: &Project, render: &Rendered) -> Result<(Vec<Value>, Vec<Fault>)> {
+fn events_seen(film: &Film, render: &Rendered) -> Result<(Vec<Value>, Vec<Fault>)> {
     let (mut seen, mut faults) = (Vec::new(), Vec::new());
     let frame = 1.0 / video::info(&render.file)?.fps.max(1.0);
     let sound = sound::info(&render.file).is_ok();
     for placed in &render.shots {
         // A card has no events to look for: it is a fault of its own.
-        let Some(shot) = project.shot(&placed.id).filter(|_| placed.picture != "card") else { continue };
+        let Some(shot) = film.shots.iter().find(|s| s.id == placed.id && placed.picture != "card") else { continue };
         for event in shot.events.iter().filter(|e| (0.0..placed.end - placed.start).contains(&e.at)) {
             let at = placed.start + event.at;
             let (happened, evidence) = if event.expect == "sound" {
@@ -3596,7 +3651,7 @@ fn light_at(file: &str, time: f64, region: Option<[f64; 4]>) -> Result<Vec<f64>>
     let frame = grab_frame(file, time.max(0.0), Some(160))?.with_context(|| format!("The frame at {time} s could not be read."))?;
     let (w, h) = (f64::from(frame.width), f64::from(frame.height));
     let [left, top, width, height] = region.unwrap_or([0.0, 0.0, 1.0, 1.0]);
-    let (x0, y0) = ((left * w) as usize, (top * h) as usize);
+    let (x0, y0) = (((left * w) as usize).min(frame.width as usize - 1), ((top * h) as usize).min(frame.height as usize - 1));
     let (x1, y1) = ((((left + width) * w).ceil() as usize).clamp(x0 + 1, frame.width as usize), (((top + height) * h).ceil() as usize).clamp(y0 + 1, frame.height as usize));
     let mut light = Vec::with_capacity((x1 - x0) * (y1 - y0));
     for y in y0..y1 {
@@ -3621,7 +3676,9 @@ const LIGHT_CHANGE: f64 = 0.04; // of the full range, over the event's region
 const MOTION: f64 = 0.006; // between frames a tenth of a second apart
 
 fn picture_event(file: &str, event: &Event, at: f64, placed: &Placed, frame: f64) -> Result<(bool, String)> {
-    let inside = |time: f64| time.clamp(placed.start + frame / 2.0, (placed.end - 1.5 * frame).max(placed.start + frame / 2.0));
+    // From the shot's first frame to its last (a time gives the first frame at or after it).
+    let first = placed.start - frame / 2.0;
+    let inside = |time: f64| time.clamp(first, (placed.end - 1.5 * frame).max(first));
     let percent = |value: f64| round_to(value * 100.0, 1);
     if event.expect == "moves" || event.expect == "still" {
         let mut most: f64 = 0.0;
@@ -3730,14 +3787,12 @@ impl Project {
     }
 
     fn stage(&self, shot: &Shot, clip: bool, time: &Timeline) -> Stage {
-        // A 3D scene's clip has a recipe of its own, and its newest render is approved: only a missing one counts.
-        if clip && matches!(shot.source(), Source::Scene3d(_)) {
-            return if self.take(&shot.id, true).is_some() { Stage::Ready } else { Stage::Missing };
-        }
         let recipe = self.recipe(shot, clip, time);
+        // A 3D scene leaves nothing to choose: shoot approves the render of the scene as it is.
+        let exact = matches!(shot.source(), Source::Scene3d(_));
         if self.take(&shot.id, clip).is_some_and(|t| t.recipe == recipe || t.recipe == "given") {
             Stage::Ready
-        } else if self.fresh(&shot.id, clip, &recipe).is_empty() {
+        } else if exact || self.fresh(&shot.id, clip, &recipe).is_empty() {
             Stage::Missing
         } else {
             Stage::Choose
@@ -3933,9 +3988,6 @@ pub fn new_film(folder: &str, request: &str, kind: Option<&str>, shape: Option<&
         bail!("--length is 3 to 600 seconds.");
     }
     let file = file_in(folder, "film.json");
-    if Path::new(&file).exists() {
-        bail!("There is a film in {folder} already. Go on with it: {CLI} film status {}", quoted(folder));
-    }
     let mut shots = Vec::new();
     let mut before = 0.0;
     for (beat, part, about) in layout(kind) {
@@ -3969,7 +4021,11 @@ pub fn new_film(folder: &str, request: &str, kind: Option<&str>, shape: Option<&
     for sub in ["refs", "stills", "clips", "sound", "review"] {
         fs::create_dir_all(file_in(folder, sub)).with_context(|| format!("Could not make {folder}"))?;
     }
-    write_json_file(&file, &film)?;
+    // Only a new file: of two at the same time, one makes it.
+    match fs::File::create_new(&file) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => bail!("There is a film in {folder} already. Go on with it: {CLI} film status {}", quoted(folder)),
+        made => std::io::Write::write_all(&mut made.with_context(|| format!("Could not write {file}"))?, json_text(&film).as_bytes()).with_context(|| format!("Could not write {file}"))?,
+    }
     answer(json!({
         "folder": folder, "film": file, "kind": kind, "shape": shape, "length": length, "shots": shots.len(), "engines": engine_list(engines),
         "write": "idea (one sentence with a because or a so), look, places, and for every shot `see`: what a stranger could say after one look. The shots given are only a rhythm: rename, cut and add.",
