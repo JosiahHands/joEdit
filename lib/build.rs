@@ -3,7 +3,8 @@
 //   works like a release with the ffmpeg add-on (core/pins.rs pins the build, the same one `joedit setup` installs).
 //   It is fetched once, at build time. JOEDIT_SKIP_FFMPEG=1 skips the fetch (joEdit then uses an ffmpeg on the PATH).
 // - ONNX Runtime (Microsoft's build, pinned in core/pins.rs) in libs/onnxruntime/, where the program loads it from,
-//   so AI models and their tests run in a source checkout (a release gets the onnxruntime add-on).
+//   so AI models and their tests run in a source checkout (a release gets the onnxruntime add-on), with its GPU
+//   plug-in where there is one (Macs).
 // - The pack recipes (packs/, see pack_files.rs) built into the program, so a release needs no packs/ folders.
 // - The SHA-256 of every file of the raylib and three add-ons (libs/raylib, libs/three; see add_on_files.rs), which
 //   `joedit install` checks the downloaded add-on against.
@@ -35,6 +36,10 @@ fn main() {
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     // Without it the program still builds; AI models then ask for `joedit install onnxruntime`.
     if let Err(error) = fetch_onnxruntime(&manifest.join("libs").join("onnxruntime"), &os, &arch) {
+        println!("cargo:warning={error}");
+    }
+    // Without it AI models run on the CPU.
+    if let Err(error) = fetch_onnx_gpu(&manifest.join("libs").join("onnxruntime"), &os, &arch) {
         println!("cargo:warning={error}");
     }
     if std::env::var("JOEDIT_SKIP_FFMPEG").is_ok_and(|v| !v.is_empty()) {

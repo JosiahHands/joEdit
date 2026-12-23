@@ -267,13 +267,177 @@ pub struct Scenes {
     pub count: usize,
 }
 
-/// Find the cuts between shots (where the picture suddenly changes). threshold: 0.1 (sensitive) .. 0.6 (only hard cuts).
+/// Find the cuts between shots (where the picture suddenly becomes another one, on dark cards too).
+/// threshold: 0.1 (sensitive) .. 0.6 (only hard cuts).
 pub fn scenes(input: &str, threshold: f64) -> Result<Scenes> {
     require_video(input)?;
-    let log = analyze(input, "video", &format!("select='gt(scene,{threshold})',showinfo"))?;
-    let pattern = regex::Regex::new(r"pts_time:([\d.]+)")?;
-    let cuts: Vec<f64> = pattern.captures_iter(&log).map(|c| round(js_number(&c[1]))).collect();
+    let mut reader = read_frames(input, &FrameOptions { fps: steady_fps(input)?, width: Some(160), ..Default::default() })?;
+    let (fps, width, height) = (reader.fps, reader.width as usize, reader.height as usize);
+    let (mut meter, mut pixels) = (CutMeter::default(), Vec::new());
+    while reader.read_into(&mut pixels)?.is_some() {
+        meter.add(small_light(&pixels, width, height));
+    }
+    // A picture that starts within the first moments (one black frame, a title that appears) is the first shot's start.
+    let cuts: Vec<f64> = meter.cuts(threshold).into_iter().map(|frame| round(frame as f64 / fps)).filter(|time| *time >= 0.1).collect();
     Ok(Scenes { count: cuts.len(), cuts })
+}
+
+// The frame rate to read a video at: its own (None), or its average when the rate changes (phones), so a frame's
+// number gives its time.
+fn steady_fps(input: &str) -> Result<Option<f64>> {
+    Ok(probe(input)?.video().filter(|video| video.is_vfr()).map(|video| round_to(video.avg_fps(), 3)))
+}
+
+// The brightness (0..255) of a frame as a small picture, SMALL wide.
+#[derive(Default)]
+struct SmallLight {
+    light: Vec<f32>,
+    rows: usize,
+}
+
+const SMALL: usize = 80;
+
+fn small_light(rgba: &[u8], width: usize, height: usize) -> SmallLight {
+    let rows = ((SMALL * height) as f64 / width as f64).round().max(2.0) as usize;
+    let mut light = Vec::with_capacity(SMALL * rows);
+    for row in 0..rows {
+        let (top, bottom) = (row * height / rows, ((row + 1) * height / rows).max(row * height / rows + 1));
+        for column in 0..SMALL {
+            let (left, right) = (column * width / SMALL, ((column + 1) * width / SMALL).max(column * width / SMALL + 1));
+            let mut sum = 0u32;
+            for y in top..bottom {
+                sum += rgba[(y * width + left) * 4..(y * width + right) * 4].chunks_exact(4).map(|p| (u32::from(p[0]) * 54 + u32::from(p[1]) * 183 + u32::from(p[2]) * 19) >> 8).sum::<u32>();
+            }
+            light.push(sum as f32 / ((bottom - top) * (right - left)) as f32);
+        }
+    }
+    SmallLight { light, rows }
+}
+
+impl SmallLight {
+    // The middle brightness (a card's background) and how far the picture is from it in all.
+    fn spread(&self) -> f32 {
+        let mut sorted = self.light.clone();
+        let middle = sorted.len() / 2;
+        let (_, median, _) = sorted.select_nth_unstable_by(middle, f32::total_cmp);
+        let median = *median;
+        self.light.iter().map(|v| (v - median).abs()).sum()
+    }
+
+    // How much edge there is in each block of 4 x 4 (noise left out): a small movement stays in its block.
+    fn edges(&self) -> Vec<f32> {
+        let (across, down) = ((SMALL - 1) / 4, (self.rows - 1).div_ceil(4));
+        let mut blocks = vec![0f32; across * down];
+        for y in 0..self.rows - 1 {
+            for x in 0..across * 4 {
+                let at = y * SMALL + x;
+                let edge = (self.light[at] - self.light[at + 1]).abs() + (self.light[at] - self.light[at + SMALL]).abs();
+                blocks[y / 4 * across + x / 4] += (edge - 3.0).max(0.0) / 16.0;
+            }
+        }
+        blocks
+    }
+}
+
+// How different two pictures are, 0..1: `light` and `edges` out of the most they could be (`all_light`, `all_edges`),
+// which is what both pictures hold, not white. So a cut between two dark cards counts as much as one between two
+// bright shots.
+#[derive(Clone, Copy)]
+struct Change {
+    light: f32,
+    all_light: f32,
+    edges: f32,
+    all_edges: f32,
+}
+
+impl Change {
+    fn between(a: &Look, b: &Look) -> Change {
+        let light = a.small.light.iter().zip(&b.small.light).map(|(a, b)| (a - b).abs()).sum();
+        let (mut edges, mut all_edges) = (0.0, 0.05 * a.edges.len() as f32);
+        for (a, b) in a.edges.iter().zip(&b.edges) {
+            edges += (a - b).abs();
+            all_edges += a.max(*b);
+        }
+        Change { light, all_light: a.spread + b.spread + 0.6 * a.small.light.len() as f32, edges, all_edges }
+    }
+
+    fn size(&self) -> f32 {
+        self.size_in(self)
+    }
+
+    // This change, measured against what another change's pictures hold.
+    fn size_in(&self, other: &Change) -> f32 {
+        ((self.light / self.all_light.max(other.all_light)).min(1.0) + self.edges / self.all_edges.max(other.all_edges)) / 2.0
+    }
+}
+
+// A frame as the cut meter sees it.
+struct Look {
+    small: SmallLight,
+    spread: f32,
+    edges: Vec<f32>,
+}
+
+// Finds cuts, frame by frame. A cut is a picture that is suddenly another one: it stands out from the frames around it,
+// so fast movement and a caption that changes are not cuts. A short transition (a flash, a whip) changes many frames in
+// a row: it counts when the pictures before and after it differ.
+#[derive(Default)]
+struct CutMeter {
+    recent: std::collections::VecDeque<Look>, // the last 4 frames
+    changes: Vec<Change>,                     // how each frame differs from the one before it
+    busy: Option<(usize, Look)>,              // frames that change a lot in a row: the first, and the picture before it
+    transitions: Vec<(usize, usize, f64)>,    // the first and last frame of short transitions, and how different the pictures around them are
+}
+
+impl CutMeter {
+    const BUSY: f32 = 0.15; // a frame that changes more than this is part of a transition (or of fast movement)
+    const LONGEST: usize = 24; // frames of a transition: longer is a scene that moves
+
+    fn add(&mut self, small: SmallLight) {
+        let now = Look { spread: small.spread(), edges: small.edges(), small };
+        if let Some(last) = self.recent.back() {
+            let change = Change::between(last, &now);
+            let frame = self.changes.len() + 1;
+            self.changes.push(change);
+            if self.busy.is_none() && change.size() > Self::BUSY {
+                self.busy = self.recent.pop_back().map(|before| (frame, before));
+            }
+            // Three calm frames: whatever it was is over.
+            let calm = self.changes.len() >= 3 && self.changes[self.changes.len() - 3..].iter().all(|c| c.size() <= Self::BUSY);
+            if calm && let Some((first, before)) = self.busy.take() {
+                let end = frame - 3;
+                let fierce = self.changes[first - 1..end].iter().any(|c| c.size() > 0.6); // text that fades in is not
+                if fierce && end > first && end - first < Self::LONGEST {
+                    self.transitions.push((first, end, f64::from(Change::between(&before, &now).size())));
+                }
+            }
+        }
+        self.recent.push_back(now);
+        if self.recent.len() > 4 {
+            self.recent.pop_front();
+        }
+    }
+
+    // How suddenly the picture becomes another one at a frame (counted from 0): about 0 inside a shot, up to 1 at a cut.
+    fn suddenness(&self, frame: usize) -> f64 {
+        let Some(step) = frame.checked_sub(1).filter(|step| *step < self.changes.len()) else { return 0.0 };
+        let change = &self.changes[step];
+        let around = (step.saturating_sub(2)..(step + 3).min(self.changes.len())).filter(|n| *n != step).map(|n| self.changes[n].size_in(change)).fold(0f32, f32::max);
+        f64::from((change.size() - around).max(0.0))
+    }
+
+    // The first frame of every new shot. 1.35: puts the usual threshold, 0.3, where it finds the most cuts and the
+    // fewest false ones.
+    fn cuts(&self, threshold: f64) -> Vec<usize> {
+        let mut cuts: Vec<usize> = (1..=self.changes.len()).filter(|frame| self.suddenness(*frame) * 1.35 >= threshold).collect();
+        for (first, last, change) in &self.transitions {
+            if change * 1.35 >= threshold * 2.0 && !cuts.iter().any(|cut| (*first..=*last + 1).contains(cut)) {
+                cuts.push((first + last) / 2);
+            }
+        }
+        cuts.sort_unstable();
+        cuts
+    }
 }
 
 /// How different two pictures are.
