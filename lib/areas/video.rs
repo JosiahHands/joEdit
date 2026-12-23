@@ -1727,7 +1727,7 @@ pub fn follow_filter(input: &str, aspect: &str, folder: &str, options: &FollowOp
     })
 }
 
-/// What `generate` makes. Defaults: seconds 5, 1280x720, a new seed every time, model "auto", upscale "fast", memory "auto".
+/// What `generate` makes. Defaults: seconds 5, 1280x720, a new seed every time, model "auto", upscale "sharp", memory "auto".
 #[derive(Debug, Clone, Default)]
 pub struct GenerateVideo {
     pub prompt: String,
@@ -1740,7 +1740,7 @@ pub struct GenerateVideo {
     pub model: Option<String>, // auto | wan-5b | wan-14b
     pub sound: bool,
     pub draft: bool,
-    pub upscale: Option<String>, // fast | photo | art | none
+    pub upscale: Option<String>, // sharp | photo | art | fast | none
     pub memory: Option<String>,  // NVIDIA: auto | full | gpu | offload | small
 }
 
@@ -1764,7 +1764,8 @@ pub fn can_generate() -> Value {
 
 /// Bring a picture to life, go from a first picture to a last one, or make a clip from a description alone (videogen
 /// pack: Wan 2.2, see packs/videogen/run.py). It renders as big as this computer does well, then the clip is upscaled to
-/// width x height (upscale: "fast", "photo", "art" with the upscaler asset, or "none" to keep it as rendered).
+/// width x height (upscale: "sharp", a clean resize that stays true to photographed clips; "photo", "art" or "fast" with
+/// the upscaler asset: "fast" and "art" draw outlines, which suits drawn clips only; or "none" to keep it as rendered).
 /// Longer than 5 seconds: made in 5-second pieces that continue from each other; "a | b | c" gives each piece its own prompt.
 /// sound: the words after "Sound:" in the prompt become the clip's sound (`sound generate`).
 /// Answers the pack's result plus { rendered, width, height, upscaled, duration } (bench reads seconds, loadSeconds, ramGb, vramGb).
@@ -1782,9 +1783,9 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
     let width = even(options.width.unwrap_or(1280.0));
     let height = even(options.height.unwrap_or(720.0));
     let seconds = options.seconds.unwrap_or(5.0);
-    let style = options.upscale.as_deref().unwrap_or("fast");
-    if !["fast", "photo", "art", "none"].contains(&style) {
-        bail!("--upscale must be fast, photo, art or none.");
+    let style = options.upscale.as_deref().unwrap_or("sharp");
+    if !["sharp", "photo", "art", "fast", "none"].contains(&style) {
+        bail!("--upscale must be sharp, photo, art, fast or none.");
     }
     with_temp_dir(|folder| {
         let frames = folder.join("frames");
@@ -1828,7 +1829,9 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
         let (w, h) = (f64::from(width), f64::from(height));
         let bigger = (w / rendered_width).max(h / rendered_height); // 1280x704 for 1280x720 is as good as there
         if bigger > 1.1 && style != "none" && !options.draft {
-            if is_asset_installed("upscaler") {
+            if style == "sharp" {
+                upscaled = style.to_string();
+            } else if is_asset_installed("upscaler") {
                 let big = file_in(folder, "big.mp4");
                 upscale(&clip, &big, &UpscaleOptions { width: Some(rendered_width * bigger.min(4.0)), style: Some(style.to_string()), scale: None })?;
                 clip = big;
@@ -1845,7 +1848,8 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
         if style == "none" || (rendered_width == w && rendered_height == h) {
             finish.extend(strings!["-c:v", "copy"]);
         } else {
-            let fill = format!("scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}");
+            let sharpen = if upscaled == "sharp" { ",cas=0.6" } else { "" };
+            let fill = format!("scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}{sharpen}");
             finish.extend(strings!["-vf", fill, "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"]);
         }
         finish.push(output.to_string());
@@ -1991,7 +1995,7 @@ pub struct UpscaleOptions {
 
 /// Make a video bigger with AI-restored detail, frame by frame (upscaler asset, Real-ESRGAN on the GPU).
 /// Give scale (2-4) or the final width. style: "photo" (real footage, best), "art" (drawn, anime, graphics) or
-/// "fast" (a small video model: about 10x quicker, a little softer). Answers { width, height, style, seconds }.
+/// "fast" (a small model trained on animation: about 10x quicker, and it draws outlines on real footage). Answers { width, height, style, seconds }.
 pub fn upscale(input: &str, output: &str, options: &UpscaleOptions) -> Result<Answer> {
     let source = require_picture(input)?;
     let program = asset_program("upscaler", "realesrgan-ncnn-vulkan", "Upscaling")?;
@@ -2362,7 +2366,7 @@ pub fn commands() -> Commands {
         (
             "generate",
             Command::new(
-                r#"generate <output.mp4> --prompt "what happens, camera move, style" [--image first.png] [--end-image last.png] [--seconds 5] [--width 1280] [--height 720] [--seed N] [--model auto|wan-14b|wan-5b] [--draft] [--sound] [--upscale fast|photo|art|none] [--memory auto|full|gpu|offload|small]  (with --image and wan-14b the clip stays true to the picture: make a still first, then bring it to life; --end-image needs wan-14b; --draft: small and quick, to judge the motion; --sound: from the words after "Sound:" in the prompt; --memory: NVIDIA only; needs: install videogen [--extra 14b], a Mac with Apple Silicon or an NVIDIA GPU with 8 GB+)"#,
+                r#"generate <output.mp4> --prompt "what happens, camera move, style" [--image first.png] [--end-image last.png] [--seconds 5] [--width 1280] [--height 720] [--seed N] [--model auto|wan-14b|wan-5b] [--draft] [--sound] [--upscale sharp|photo|art|fast|none] [--memory auto|full|gpu|offload|small]  (with --image and wan-14b the clip stays true to the picture: make a still first, then bring it to life; --end-image needs wan-14b; --draft: small and quick, to judge the motion; --sound: from the words after "Sound:" in the prompt; --memory: NVIDIA only; needs: install videogen [--extra 14b], a Mac with Apple Silicon or an NVIDIA GPU with 8 GB+)"#,
                 |a| {
                     if a.arg(0).is_empty() {
                         bail!("Missing output path.");

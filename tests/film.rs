@@ -328,6 +328,27 @@ fn clips_come_from_approved_stills_and_last_longer_than_their_shots() {
 }
 
 #[test]
+fn only_a_drawn_film_gets_the_drawn_finish() {
+    let engines = Engines {
+        video: |output, options| {
+            move_bar(output, options);
+            fs::write(format!("{output}.finish"), options.upscale.as_deref().unwrap_or("default")).unwrap();
+            Ok(Answer::new())
+        },
+        ..studio()
+    };
+    for (name, medium, finish) in [("photographed", "35mm film photograph", "default"), ("drawn", "ink and watercolour illustration", "fast")] {
+        let mut film = bakery();
+        film["look"]["medium"] = json!(medium);
+        let folder = film_folder(&format!("film-{name}"), &film);
+        film::stills(&folder, &["slap".into()], 1, &engines).unwrap();
+        film::pick(&folder, "slap", "still-1", "it shows what it must", &engines).unwrap();
+        film::shoot(&folder, &["slap".into()], 1, &engines).unwrap();
+        assert_eq!(fs::read_to_string(at(&folder, "clips/slap-1.mp4.finish")).unwrap(), finish, "{medium}");
+    }
+}
+
+#[test]
 fn a_shot_can_carry_on_from_the_clip_before_it() {
     let mut film = bakery();
     film["shots"][1] = json!({ "id": "fire", "beat": "work", "from": "slap", "see": "The dough is folded", "action": "hands fold it", "duration": 1.4 });

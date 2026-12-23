@@ -2979,6 +2979,8 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
                     height: Some(f64::from(time.height)),
                     seed: Some(f64::from(seed)),
                     sound: shot.volume.is_some_and(|v| v > 0.0),
+                    // This upscaler was trained on animation: right for a drawn film, ink lines on a photographed one.
+                    upscale: phrase_in(&film.look.medium, DRAWN).map(|_| "fast".into()),
                     ..Default::default()
                 };
                 (engines.video)(&file, &options).with_context(failed)?;
