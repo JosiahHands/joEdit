@@ -653,11 +653,9 @@ fn fingerprint(value: &Value) -> String {
 // from files, and a film's folder that is copied or moved keeps its takes.
 fn contents_of(file: &str) -> String {
     static KNOWN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
-    let stamp = stamp_of(file);
-    if stamp.is_empty() {
-        return stamp;
-    }
-    let key = format!("{file}:{stamp}");
+    // The time to the last digit: a file can be written twice within a millisecond.
+    let Some((size, time)) = fs::metadata(file).ok().and_then(|stats| Some((stats.len(), stats.modified().ok()?))) else { return String::new() };
+    let key = format!("{file}:{size}:{time:?}");
     if let Some(sum) = KNOWN.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
         return sum.clone();
     }
