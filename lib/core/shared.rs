@@ -4173,6 +4173,8 @@ pub struct AddOn {
     /// What needs it, for the one-line message when it is missing: "Live previews need the raylib add-on: ...".
     pub needed_by: &'static str,
     pub license: &'static str,
+    /// There is a build for this system.
+    pub supported: fn() -> bool,
     /// It is in libs/<name> and can be used.
     pub found: fn() -> bool,
     /// It is there and exactly the one this program pins (else setup brings it up to date).
@@ -4190,6 +4192,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "FFmpeg 8 (ffmpeg and ffprobe): video, sound, look, listen, movie and check, almost everything",
         needed_by: "Video and sound",
         license: "GPL-3.0-or-later (jellyfin-ffmpeg)",
+        supported: || true,
         found: || ["ffmpeg", "ffprobe"].iter().all(|name| LIBS.join("ffmpeg").join(exe_name(name)).exists()),
         current: || ffmpeg_ready(&LIBS.join("ffmpeg"), std::env::consts::OS, std::env::consts::ARCH),
         wanted: || true,
@@ -4200,6 +4203,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "ONNX Runtime 1.31 (Microsoft): runs the AI models (speech to text, voices, cutout, depth, search by meaning ...); added with any model",
         needed_by: "AI models",
         license: "MIT",
+        supported: || true,
         found: || onnxruntime_file().exists(),
         current: || {
             let (folder, os, arch) = (LIBS.join("onnxruntime"), std::env::consts::OS, std::env::consts::ARCH);
@@ -4214,6 +4218,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "audio.cpp 0.9.9: runs the sound effect, expressive voice and talking photo models on the GPU; added with any of them",
         needed_by: "Generated sounds, the expressive voice and talking photos",
         license: "Apache-2.0",
+        supported: || audiocpp_build(std::env::consts::OS, std::env::consts::ARCH).is_some(),
         found: || LIBS.join("audio").join(exe_name("audiocpp_cli")).exists(),
         current: || audiocpp_ready(&LIBS.join("audio"), std::env::consts::OS, std::env::consts::ARCH),
         wanted: || AI_MODELS.iter().any(|(name, model)| model.engine == "audio" && is_model_installed(name)),
@@ -4227,6 +4232,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "raylib 6.2: the window of the live preview (fx preview), for a person to watch",
         needed_by: "Live previews",
         license: "zlib",
+        supported: || true,
         found: || LIBS.join("raylib").join(raylib_library(platform(), arch())).exists(),
         current: || add_on_matches("raylib", &LIBS.join("raylib")),
         wanted: || false,
@@ -4237,6 +4243,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "Three.js: real-time 3D in HTML pages (graphics render and still, movie scenes with \"html\")",
         needed_by: "3D in HTML pages",
         license: "MIT",
+        supported: || true,
         found: || LIBS.join("three").join("three.module.js").exists(),
         current: || add_on_matches("three", &LIBS.join("three")),
         wanted: || false,
@@ -4259,11 +4266,11 @@ pub fn require_add_on(name: &str) -> Result<PathBuf> {
     Ok(LIBS.join(name))
 }
 
-/// Every add-on: { name, does, license, installed, current }.
+/// Every add-on: { name, does, license, supported (there is a build for this system), installed, current }.
 pub fn list_add_ons() -> Vec<Value> {
     ADD_ONS
         .iter()
-        .map(|a| json!({ "name": a.name, "does": a.does, "license": a.license, "installed": (a.found)(), "current": (a.current)() }))
+        .map(|a| json!({ "name": a.name, "does": a.does, "license": a.license, "supported": (a.supported)(), "installed": (a.found)(), "current": (a.current)() }))
         .collect()
 }
 
@@ -4384,6 +4391,9 @@ pub fn install_add_on(name: &str) -> Result<Answer> {
     if (add_on.current)() {
         return answer(json!({ "addOn": name, "installed": true, "note": "already installed" }));
     }
+    if !(add_on.supported)() {
+        bail!("There is no {name} add-on for this system ({} {}). It is only needed for: {}.", std::env::consts::OS, std::env::consts::ARCH, add_on.needed_by.to_lowercase());
+    }
     if is_source_checkout() {
         bail!("This is a source checkout: lib/libs/{name} comes with the source (ffmpeg and onnxruntime: `cargo build --release` fetches them). It is never downloaded here.");
     }
@@ -4450,6 +4460,8 @@ pub fn setup_folder() -> Result<Answer> {
         let found = (add_on.found)();
         let state = if (add_on.current)() {
             "ready"
+        } else if !(add_on.supported)() {
+            "not made for this system"
         } else if !found && !(add_on.wanted)() {
             "not installed"
         } else if is_source_checkout() {

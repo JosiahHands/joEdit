@@ -160,7 +160,9 @@ pub fn doctor() -> Result<Answer> {
         .map(|a| {
             let (found, current) = ((a.found)(), (a.current)());
             let mut entry = json!({ "name": a.name, "found": found, "neededFor": a.does, "optional": true });
-            if !found {
+            if !(a.supported)() {
+                entry["note"] = json!("not made for this system");
+            } else if !found {
                 entry["fix"] = json!(format!("{CLI} install {}", a.name));
             } else if !current && !is_source_checkout() {
                 entry["fix"] = json!(format!("{CLI} setup (brings it up to this version)"));
