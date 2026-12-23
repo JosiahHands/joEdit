@@ -671,8 +671,10 @@ fn many_requests_at_once_share_one_worker_and_jobs_stop_stops_it() {
         let run = run.join().unwrap();
         assert_eq!(run.code, 0, "{}", run.stderr);
     }
-    // One Python worker for the pack (uv, which starts it, is not counted).
-    let workers = processes_with(&marker).into_iter().filter(|pid| python_process(*pid)).count();
+    // One Python worker for the pack. uv, which starts it, is not counted, and neither is the second python.exe on
+    // Windows: a virtual environment's python.exe only starts the real one, with the same command line.
+    let pythons: Vec<u32> = processes_with(&marker).into_iter().filter(|pid| python_process(*pid)).collect();
+    let workers = pythons.iter().filter(|pid| !parent_of(**pid).is_some_and(|parent| pythons.contains(&parent))).count();
     assert_eq!(workers, 1, "workers running: {workers}");
     let stopped = cli_in(&home, &home, &["jobs", "stop"], &[]);
     assert!(stopped.stdout.contains("image"), "{}", stopped.stdout);
@@ -685,6 +687,14 @@ fn python_process(pid: u32) -> bool {
     let pid = sysinfo::Pid::from_u32(pid);
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     system.process(pid).is_some_and(|p| p.name().to_string_lossy().to_lowercase().contains("python"))
+}
+
+// The id of the program that started this one.
+fn parent_of(pid: u32) -> Option<u32> {
+    let mut system = sysinfo::System::new();
+    let pid = sysinfo::Pid::from_u32(pid);
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    system.process(pid)?.parent().map(|parent| parent.as_u32())
 }
 
 #[test]
@@ -737,7 +747,9 @@ fn a_cancelled_pack_job_leaves_no_temporary_files_or_answers() {
 
 #[test]
 fn the_image_pack_keeps_small_pictures_whole_and_stops_at_the_next_step_when_cancelled() {
-    let system = ["python3", "python"].into_iter().find(|p| joedit::core::shared::has_program(p)).map(String::from);
+    // Tried, not only looked for: on Windows, python3.exe can be a shortcut to the Microsoft Store that runs nothing.
+    let runs = |program: &&str| std::process::Command::new(program).args(["-c", "print(1)"]).output().is_ok_and(|o| o.status.success());
+    let system = ["python3", "python"].into_iter().find(runs).map(String::from);
     let Some(python) = any_python().or(system) else { return skip("no Python") };
     // run.py's own helpers, without its AI libraries (they load only when a picture is made).
     let script = format!(
