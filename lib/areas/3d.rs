@@ -555,7 +555,7 @@ fn python_color(value: &str) -> Result<String> {
     Ok(python_string(&format!("#{r:02X}{g:02X}{b:02X}")))
 }
 
-/// A model (.glb, .obj, .fbx, .stl) turning on a stand. background default "#0B0B0F" (the brand background, like
+/// A model (.glb, .obj, .fbx, .stl) turning on a stand. background default "#101213" (the brand background, like
 /// the 3D title), turns default 1. For products, characters, generated models.
 pub fn turntable(model: &str, output: &str, options: &RenderOptions, background: Option<&str>, turns: f64) -> Result<Answer> {
     require_file(model)?;
@@ -711,7 +711,7 @@ pub fn commands() -> Commands {
         ),
         (
             "turntable",
-            Command::new(format!("turntable <model.glb|.gltf|.obj|.fbx|.stl|.ply> <output.mp4|.mov|.webm|.png> [--duration 6] [--turns 1] [--background \"#0B0B0F\"] {RENDER_FLAGS}"), |a| {
+            Command::new(format!("turntable <model.glb|.gltf|.obj|.fbx|.stl|.ply> <output.mp4|.mov|.webm|.png> [--duration 6] [--turns 1] [--background \"#101213\"] {RENDER_FLAGS}"), |a| {
                 let (input, output) = in_out(a)?;
                 turntable(&input, &output, &render_flags(a, 6.0)?, a.flag("background"), optional_number_flag(a, "turns", 1.0)?)
             }),
@@ -720,7 +720,7 @@ pub fn commands() -> Commands {
             "title",
             Command::new(
                 format!(
-                    "title <output.mp4|.png> --text \"TITLE\" [--subtitle \"...\"] [--color \"#7C5CFF\"] [--background \"#0B0B0F\"] [--font \"Bebas Neue\"] [--brand brand.json] [--duration 4] [--frame 60] {RENDER_FLAGS}"
+                    "title <output.mp4|.png> --text \"TITLE\" [--subtitle \"...\"] [--color \"#D8362A\"] [--background \"#101213\"] [--font \"Bebas Neue\"] [--brand brand.json] [--duration 4] [--frame 60] {RENDER_FLAGS}"
                 ),
                 |a| {
                     if a.arg(0).is_empty() {

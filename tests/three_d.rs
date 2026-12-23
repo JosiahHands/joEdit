@@ -170,13 +170,13 @@ fn title_letters_have_no_spikes() {
     }
     // Bebas Neue's "A" has a tiny back-and-forth step in its outline, which a bevel turned into a spike hanging
     // below the letter. Now there is no purple below the letters' last full row, only the white backdrop.
-    ok(&["3d", "title", &file("ava.png"), "--text", "AVA", "--background", "#FFFFFF", "--width", "640", "--height", "360"]);
+    ok(&["3d", "title", &file("ava.png"), "--text", "AVA", "--color", "#7C5CFF", "--background", "#FFFFFF", "--width", "640", "--height", "360"]);
     let (_, bottom, _, last) = letter_rows(&purple_rows(&file("ava.png")));
     assert!(last - bottom <= 4, "purple reaches {} rows below the letters (a spike)", last - bottom);
     // A rough hand-drawn font (thousands of tiny wiggles) stays inside its letters too.
     let rough = ["/System/Library/Fonts/Supplemental/Chalkduster.ttf", "C:\\Windows\\Fonts\\CHILLER.TTF"].into_iter().find(|f| Path::new(f).exists());
     if let Some(font) = rough {
-        ok(&["3d", "title", &file("rough.png"), "--text", "BRAND", "--font", font, "--background", "#FFFFFF", "--width", "640", "--height", "360"]);
+        ok(&["3d", "title", &file("rough.png"), "--text", "BRAND", "--color", "#7C5CFF", "--font", font, "--background", "#FFFFFF", "--width", "640", "--height", "360"]);
         let (top, bottom, first, last) = letter_rows(&purple_rows(&file("rough.png")));
         assert!(top - first <= 12 && last - bottom <= 12, "spikes: purple from row {first} to {last}, the letters from {top} to {bottom}");
     }

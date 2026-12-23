@@ -378,7 +378,7 @@ fn compose_draws_a_design_from_layers() {
     assert_eq!((result["width"].as_u64(), result["height"].as_u64(), result["layers"].as_u64()), (Some(300), Some(200), Some(3)));
     assert_eq!(pixel(&file("design.png"), 10, 90), "srgb(255,0,0)"); // the picture
     assert_eq!(pixel(&file("design.png"), 250, 10), "srgb(255,255,255)"); // background
-    assert_eq!(pixel(&file("design.png"), 225, 165), "srgb(124,92,255)"); // brand primary color
+    assert_eq!(pixel(&file("design.png"), 225, 165), "srgb(216,54,42)"); // the brand's primary colour
     fs::write(file("bad-design.json"), json!({ "layers": [{ "x": 1 }] }).to_string()).unwrap();
     assert!(cli(&["picture", "compose", &file("bad-design.json"), &file("x.png")]).stderr.contains("needs an image, a text or a color"));
 }

@@ -11,16 +11,18 @@
 //! CLI:     joedit movie <command> ...
 //! Library: movie::render_movie
 
-use crate::areas::graphics::{self, CaptionLayout, CaptionStyle, CaptionWord, TemplateLayout};
+use crate::areas::graphics::{self, CaptionLayout, CaptionPainter, CaptionPicture, CaptionStyle, CaptionWord, TemplateLayout};
 use crate::areas::look::{self, TrackPoint};
 use crate::areas::sound::{self, Clip, MixOptions};
-use crate::areas::video::{self, Effects};
+use crate::areas::video::{self, Effects, Look, LookPainter, LookSpec};
 use crate::areas::{fx, listen, music, picture, voice};
 use crate::cli::{PictureMoments, Problem, check, picture_moments};
+use crate::core::gpu::{self, Blend, Colour, Curve, Format, Gamut, Matrix, Packing, Picture, Place, Reader, Shader};
 use crate::core::shared::*;
 use sha2::{Digest, Sha256};
-use skia_safe::{AlphaType, BlendMode, ColorType, FilterMode, MipmapMode, Paint, Rect, SamplingOptions};
+use skia_safe::{Rect, Surface};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -220,7 +222,7 @@ pub struct Scene {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>, // html: window.joedit.data; canvas: info.data
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub look: Option<String>, // a color grade for this scene only
+    pub look: Option<LookSpec>, // this scene's own look, instead of the film's
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<TransitionSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,13 +417,15 @@ pub struct Movie {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brand: Option<String>, // brand.json
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub look: Option<String>,
+    pub look: Option<LookSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_strength: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<Effects>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<FxSpec>, // GPU effects over the whole film
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_blur: Option<f64>, // how long the shutter is open, as a part of a frame (0.5; 0: no blur)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<Layer>>, // drawn over the whole film ("at" = seconds from the start of the film)
     pub scenes: Vec<Scene>,
@@ -478,7 +482,7 @@ const SCENE_KEYS: &[&str] = &[
     "subtitle", "layout", "data", "look", "transition", "text", "layers", "fx",
 ];
 const MOVIE_KEYS: &[&str] = &[
-    "size", "fps", "brand", "look", "lookStrength", "effects", "fx", "layers", "scenes", "audio", "sfx", "captions", "voiceover", "music", "beatSync", "master", "notes",
+    "size", "fps", "brand", "look", "lookStrength", "effects", "fx", "motionBlur", "layers", "scenes", "audio", "sfx", "captions", "voiceover", "music", "beatSync", "master", "notes",
 ];
 const TEXT_KEYS: &[&str] = &["text", "subtitle", "at", "duration", "style", "layout"];
 const CAPTION_KEYS: &[&str] = &[
@@ -490,32 +494,8 @@ const LAYER_KEYS: &[&str] = &[
 ];
 const KEY_VALUES: &[&str] = &["x", "y", "width", "scale", "rotate", "opacity", "amount"];
 const FX_KEYS: &[&str] = &["effect", "set", "amount", "lut", "keys"];
-// Layer blend modes, as Skia names them. "add" is canvas "lighter" (Skia's Plus).
-const BLENDS: &[(&str, BlendMode)] = &[
-    ("normal", BlendMode::SrcOver),
-    ("add", BlendMode::Plus),
-    ("multiply", BlendMode::Multiply),
-    ("screen", BlendMode::Screen),
-    ("overlay", BlendMode::Overlay),
-    ("darken", BlendMode::Darken),
-    ("lighten", BlendMode::Lighten),
-    ("color-dodge", BlendMode::ColorDodge),
-    ("color-burn", BlendMode::ColorBurn),
-    ("hard-light", BlendMode::HardLight),
-    ("soft-light", BlendMode::SoftLight),
-    ("difference", BlendMode::Difference),
-    ("exclusion", BlendMode::Exclusion),
-    ("hue", BlendMode::Hue),
-    ("saturation", BlendMode::Saturation),
-    ("color", BlendMode::Color),
-    ("luminosity", BlendMode::Luminosity),
-];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 9; // bump to throw away old cached scenes after changing how scenes render
-
-fn blend(name: &str) -> Option<BlendMode> {
-    BLENDS.iter().find(|(n, _)| *n == name).map(|(_, mode)| *mode)
-}
+const CACHE_VERSION: u32 = 10; // bump to throw away old cached parts after changing how films are drawn
 
 // Flat moves (Ken Burns) and 2.5D moves that use the picture's depth.
 fn image_motions() -> Vec<String> {
@@ -777,6 +757,22 @@ impl Checker<'_> {
         }
     }
 
+    // A look: a name, a .cube file, or settings of its own.
+    fn look(&mut self, place: &str, look: Option<&Value>) {
+        let Some(look) = look.filter(|look| truthy(Some(look))) else { return };
+        match serde_json::from_value::<LookSpec>(look.clone()) {
+            Err(_) => self.error(format!("{place}look is a name, a .cube file, or settings: {}.", video::LOOK_SETTINGS)),
+            Ok(spec) => {
+                if let Some(lut) = spec.lut() {
+                    self.file(&format!("{place}look"), Some(&json!(lut)));
+                }
+                if let Err(error) = spec.look() {
+                    self.error(format!("{place}{error}"));
+                }
+            }
+        }
+    }
+
     // A number setting, when given, must be a number that passes `ok`; `rule` says what is allowed.
     fn number(&mut self, place: &str, item: &Value, key: &str, ok: impl Fn(f64) -> bool, rule: &str) {
         if let Some(value) = item.get(key)
@@ -898,8 +894,8 @@ impl Checker<'_> {
         let known: Vec<&str> = LAYER_KEYS.iter().copied().filter(|k| !film || (*k != "track" && *k != "anchor")).collect();
         self.unknown_keys(place, layer, &known);
         self.files(place, layer, &["image", "video", "track"]);
-        if truthy(layer.get("blend")) && layer["blend"].as_str().and_then(blend).is_none() {
-            let names: Vec<&str> = BLENDS.iter().map(|(n, _)| *n).collect();
+        if truthy(layer.get("blend")) && layer["blend"].as_str().and_then(Blend::named).is_none() {
+            let names: Vec<&str> = Blend::NAMES.iter().map(|(n, _)| *n).collect();
             self.error(format!("{place}: unknown blend \"{}\". Blends: {}.", shown(layer.get("blend")), names.join(", ")));
         }
         if truthy(layer.get("anchor")) && !["top", "center", "bottom"].contains(&layer["anchor"].as_str().unwrap_or("")) {
@@ -995,9 +991,7 @@ impl Checker<'_> {
         if scene.get("speech").is_some() && !scene["speech"].is_boolean() {
             self.error(format!("{place}: speech is true (people speak: music ducks) or false (music stays up)."));
         }
-        if truthy(scene.get("look")) && scene["look"].as_str().and_then(video::look).is_none() {
-            self.error(format!("{place}: unknown look \"{}\". Looks: {}.", shown(scene.get("look")), video::look_names().join(", ")));
-        }
+        self.look(&format!("{place}: "), scene.get("look"));
         if let Some(transition) = scene.get("transition").filter(|t| !t.is_null())
             && serde_json::from_value::<TransitionSpec>(transition.clone()).is_err()
         {
@@ -1069,9 +1063,8 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
         check.error("fps: use a number like 24, 30 or 60.");
     }
     check.files("brand", movie, &["brand"]);
-    if truthy(get("look")) && get("look").and_then(Value::as_str).and_then(video::look).is_none() {
-        check.error(format!("look: unknown look \"{}\". Looks: {}.", shown(get("look")), video::look_names().join(", ")));
-    }
+    check.look("", get("look"));
+    check.number("movie", movie, "motionBlur", |v| (0.0..=1.0).contains(&v), "is how long the shutter is open, as a part of a frame: 0 (sharp) to 1, normally 0.5");
     if get("beatSync").is_some_and(Value::is_string) {
         check.file("beatSync", get("beatSync"));
     }
@@ -1102,7 +1095,7 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
     if truthy(get("effects")) {
         let graph = serde_json::from_value::<Effects>(movie["effects"].clone())
             .map_err(Error::from)
-            .and_then(|effects| video::effects_graph(&effects, "in", "out", ""));
+            .and_then(|effects| effects.check());
         if let Err(error) = graph {
             check.error(format!("effects: {}", error.to_string().replace("--", "")));
         }
@@ -1221,7 +1214,13 @@ fn plan_times(movie: &Movie, base: &str, fps: f64, beats: &[f64]) -> Result<Vec<
     Ok(lengths.iter().map(|length| js_round(length * fps).max(1.0) / fps).collect())
 }
 
-// ---------- Scenes ----------
+// ---------- Composing ----------
+// A film is composed on the graphics chip, in light (core/gpu.rs), and encoded once. It is made in parts, one for each
+// scene, a few at the same time: a part starts where its scene stands alone and ends when the transition into the next
+// scene is over. Parts are kept in the cache and joined without encoding again, so changing one scene makes one part.
+//
+// A frame, from the bottom up: footage → its look and film effects → text overlays → layers → fx → the transition to the
+// next scene → letterbox → captions → the film's layers → the film's fx → dithered video.
 
 struct Ctx {
     base: String,
@@ -1235,38 +1234,33 @@ struct Ctx {
     cache: String,
     temp: String,
     music: Option<String>, // the movie's music file, for canvas scenes that react to it
-    look: Option<(String, f64)>, // the film's look and its strength (footage scenes take it)
-    effects: Option<Effects>,    // the film's effects but letterbox (footage scenes take them; grain sized for this render)
-    hevc: bool,                  // the finished picture is HEVC (else H.264)
-    quality: Option<f64>,        // the finished picture's CRF (default: FINAL_CRF, or 22 for HEVC)
-    as_given: bool,              // "master": "none": the mix is not made -14 LUFS or limited
-    kbps: f64,                   // the finished sound's bitrate (AAC, MP3)
-}
-
-// Footage (video and picture scenes) takes the film's look and effects (vignette, grain, glow, chromatic, sharpen),
-// under the text; titles, canvas, html and color scenes keep their exact (brand) colors. A letterbox frames the
-// whole film (finish_picture).
-fn film_look<'a>(scene: &Scene, ctx: &'a Ctx) -> Option<&'a (String, f64)> {
-    ctx.look.as_ref().filter(|_| is_footage(scene))
-}
-
-fn film_effects<'a>(scene: &Scene, ctx: &'a Ctx) -> Option<&'a Effects> {
-    ctx.effects.as_ref().filter(|_| is_footage(scene))
+    look: Look,            // the film's look, on footage
+    effects: Effects,      // the film's effects: footage takes them, but the letterbox frames the whole film
+    shutter: f64,          // how long the shutter is open, as a part of a frame (motion blur of moving layers)
+    codec: Codec,
+    quality: Option<f64>, // the finished picture's CRF (default: the codec's own)
+    as_given: bool,       // "master": "none": the mix is not made -14 LUFS or limited
+    kbps: f64,            // the finished sound's bitrate (AAC, MP3)
+    making: Vec<Mutex<()>>, // one for each scene: what it needs made first (a page, a depth map) is made once
 }
 
 fn is_footage(scene: &Scene) -> bool {
     scene.video.is_some() || scene.image.is_some()
 }
 
-// The film's effects split in two: the ones footage takes (all but letterbox), and the letterbox that frames the
-// whole film. None for a part with nothing in it. unit: this render's size / the full size (grain stays as fine).
-fn split_effects(effects: Option<&Effects>, unit: f64) -> (Option<Effects>, Option<Effects>) {
-    let given = |value: Option<f64>| value.is_some_and(|v| v != 0.0 && !v.is_nan());
-    let Some(effects) = effects else { return (None, None) };
-    let footage = Effects { letterbox: None, grain: effects.grain.map(|grain| grain * unit), ..effects.clone() };
-    let any = [footage.grain, footage.vignette, footage.glow, footage.chromatic, footage.sharpen].into_iter().any(given);
-    let frame = Effects { letterbox: effects.letterbox, ..Effects::default() };
-    (any.then_some(footage), given(frame.letterbox).then_some(frame))
+// A look from the movie file, with its LUT's path made absolute.
+fn read_look(look: &LookSpec, base: &str) -> Result<Look> {
+    let look = look.look()?;
+    Ok(Look { lut: look.lut.as_ref().map(|lut| path_from(base, lut)), ..look })
+}
+
+// What is done to a scene's picture. Footage (video and picture scenes) takes its own look, or else the film's, and the
+// film's effects, all under the text. Titles, canvas, html and color scenes keep their exact (brand) colors, unless
+// they have a look of their own, which then goes over their text too.
+fn scene_look(scene: &Scene, ctx: &Ctx) -> Result<Option<Look>> {
+    let own = scene.look.as_ref().map(|look| read_look(look, &ctx.base)).transpose()?;
+    let look = if is_footage(scene) { Some(own.unwrap_or_else(|| ctx.look.clone()).with_effects(&ctx.effects)) } else { own };
+    Ok(look.filter(|look| !look.is_plain()))
 }
 
 impl Ctx {
@@ -1280,59 +1274,70 @@ impl Ctx {
 
 // Scene sound: 48000 per second, stereo the way sound::STEREO makes it (a mono sound at full level in both channels).
 const AUDIO_FORMAT: &str = "aresample=48000,aformat=channel_layouts=mono|stereo,pan=stereo|FL=FL+FC|FR=FR+FC,aformat=sample_fmts=fltp";
-fn silence() -> Vec<String> {
-    strings!["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+
+/// How the finished picture is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Codec {
+    H264,
+    Hevc,
+    Hevc10,
+    ProRes,
 }
 
-// Encoder settings. Drafts are fast and rough. Scenes and other working files (.mkv) are near-lossless H.264 and fast
-// to write and read (their sound is kept apart, uncompressed). The finished picture (`last`) is the one encode at
-// final quality, in the codec asked for: x264 "faster" at CRF 17 measured as sharp as "medium" at CRF 18 (SSIM
-// 0.9905 vs 0.9895 on 1080p footage) in 57% of the time, with files about 10% bigger. HEVC is x265 "fast" at CRF 22,
-// tagged hvc1 so Apple's players open it.
-fn encoder(ctx: &Ctx, last: bool) -> Vec<String> {
-    let hevc = ctx.hevc && last;
-    let (preset, crf) = match (ctx.draft, last) {
-        (true, _) => ("ultrafast", if hevc { "30" } else { "28" }.to_string()),
-        (false, false) => ("ultrafast", "8".to_string()),
-        (false, true) => (if hevc { "fast" } else { FINAL_PRESET }, ctx.quality.map_or_else(|| if hevc { "22" } else { FINAL_CRF }.to_string(), num)),
-    };
-    let mut args = strings!["-c:v", if hevc { "libx265" } else { "libx264" }, "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"];
-    if hevc {
-        // x265 at CRF 0 still loses detail: --quality 0 asks for its lossless mode.
-        let lossless = if !ctx.draft && ctx.quality == Some(0.0) { ":lossless=1" } else { "" };
-        args.extend(strings!["-tag:v", "hvc1", "-x265-params", format!("log-level=error{lossless}")]);
+/// The codecs of `--codec`.
+pub const CODECS: &[&str] = &["h264", "hevc", "hevc10", "prores"];
+
+impl Codec {
+    fn named(name: &str) -> Result<Codec> {
+        Ok(match name {
+            "h264" => Codec::H264,
+            "hevc" => Codec::Hevc,
+            "hevc10" => Codec::Hevc10,
+            "prores" => Codec::ProRes,
+            other => bail!("--codec is {} (not \"{other}\").", CODECS.join(", ")),
+        })
     }
-    args
+
+    // How frames are handed to the encoder.
+    fn packing(self) -> Packing {
+        match self {
+            Codec::H264 | Codec::Hevc => Packing::Yuv420p,
+            Codec::Hevc10 => Packing::Yuv420p10,
+            Codec::ProRes => Packing::Yuv422p10,
+        }
+    }
+
+    // The file a part and the finished picture are kept in.
+    fn extension(self) -> &'static str {
+        if self == Codec::ProRes { "mov" } else { "mp4" }
+    }
+}
+
+// The encoder's settings. Every part starts with a whole frame and stands on its own, so parts can be joined as they are.
+// x264 "faster" at CRF 17 measured as sharp as "medium" at CRF 18 (SSIM 0.9905 vs 0.9895 on 1080p footage) in 57% of the
+// time, with files about 10% bigger. HEVC is x265 "fast" at CRF 22, tagged hvc1 so Apple's players open it. ProRes is
+// 422 HQ, for finishing in another program.
+fn encoder(ctx: &Ctx) -> Vec<String> {
+    let format = ctx.codec.packing().ffmpeg();
+    let crf = |normal: &str, draft: &str| if ctx.draft { draft.to_string() } else { ctx.quality.map_or_else(|| normal.to_string(), num) };
+    match ctx.codec {
+        Codec::H264 => {
+            let preset = if ctx.draft { "ultrafast" } else { FINAL_PRESET };
+            strings!["-c:v", "libx264", "-preset", preset, "-crf", crf(FINAL_CRF, "28"), "-pix_fmt", format]
+        }
+        Codec::Hevc | Codec::Hevc10 => {
+            // x265 at CRF 0 still loses detail: --quality 0 asks for its lossless mode.
+            let lossless = if !ctx.draft && ctx.quality == Some(0.0) { ":lossless=1" } else { "" };
+            let preset = if ctx.draft { "ultrafast" } else { "fast" };
+            strings!["-c:v", "libx265", "-preset", preset, "-crf", crf("22", "30"), "-pix_fmt", format, "-tag:v", "hvc1", "-x265-params", format!("log-level=error:open-gop=0{lossless}")]
+        }
+        Codec::ProRes => strings!["-c:v", "prores_ks", "-profile:v", if ctx.draft { "0" } else { "3" }, "-vendor", "apl0", "-pix_fmt", format],
+    }
 }
 
 // Sound at another speed (video's tempo_filter: atempo, kept in sync), ending in ","; "" for normal speed.
 fn tempo_filter(speed: f64) -> String {
     if speed == 1.0 { String::new() } else { format!("{},", video::tempo_filter(speed)) }
-}
-
-// Scale and crop (cover) or fit with a blurred background (contain) to the movie size.
-fn fit_filter(ctx: &Ctx, fit: &str) -> String {
-    let (w, h, fps) = (ctx.width, ctx.height, num(ctx.fps));
-    let cover = format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}");
-    let end = format!("setsar=1,fps={fps},format=yuv420p");
-    if fit != "contain" {
-        return format!("{cover},{end}");
-    }
-    format!(
-        "split[fa][fb];[fa]{cover},gblur=sigma=30,eq=brightness=-0.08[bg];[fb]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,{end}"
-    )
-}
-
-// HDR footage (iPhones film HLG; PQ comes from cameras and screen recordings) tone-mapped to the movie's SDR
-// BT.709 with shared's HDR_TO_SDR, the same as every other joEdit output. "" for SDR footage.
-fn sdr_filter(clip: &str) -> String {
-    if is_hdr_file(clip) { format!("{HDR_TO_SDR},") } else { String::new() }
-}
-
-// A color for ffmpeg's color source, read the same way as everywhere else in joEdit ("gold", "#1a2b3c", "rgb(…)").
-fn ffmpeg_color(color: &str) -> Result<String> {
-    let [r, g, b, _] = color_rgba(color)?;
-    Ok(format!("0x{r:02x}{g:02x}{b:02x}"))
 }
 
 // Files a canvas module or html page uses (what it imports, pictures, data, styles), found by the names written in
@@ -1379,328 +1384,120 @@ fn footage_read(scene: &Scene, duration: f64) -> f64 {
     scene.to.filter(|_| scene.duration.is_some()).map_or(whole, |to| whole.min(to - scene.from.unwrap_or(0.0)))
 }
 
-// A fingerprint of everything that changes how a scene looks, so unchanged scenes can be reused.
-// start: when the scene starts in the film (only a canvas that hears the music depends on it).
-fn scene_key(scene: &Scene, start: f64, duration: f64, ctx: &Ctx) -> Result<String> {
+// ---------- Fingerprints: what a part is made of ----------
+
+// The files a layer uses, with their stamps.
+fn layer_files(layer: &Layer, ctx: &Ctx) -> Result<Vec<String>> {
+    [&layer.image, &layer.video, &layer.track].into_iter().flatten().map(|path| file_stamp(&ctx.base, path)).collect()
+}
+
+// The settings every picture of this render depends on.
+fn render_key(ctx: &Ctx) -> Value {
+    let mut key = json!({ "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "draft": ctx.draft, "brand": ctx.brand, "shutter": ctx.shutter, "CACHE_VERSION": CACHE_VERSION });
+    if ctx.resized {
+        key["unit"] = json!(ctx.unit);
+    }
+    key
+}
+
+// Everything that changes how a scene looks. start: when it starts in the film (only a canvas that hears the music
+// depends on it).
+fn scene_key(scene: &Scene, start: f64, ctx: &Ctx) -> Result<Value> {
     let mut used: Vec<String> = [&scene.video, &scene.image, &scene.html, &scene.canvas].into_iter().flatten().cloned().collect();
     for page in [&scene.html, &scene.canvas].into_iter().flatten() {
         used_files(Path::new(&path_from(&ctx.base, page)), &mut used);
     }
-    for layer in scene.layers.iter().flatten() {
-        used.extend([&layer.image, &layer.video, &layer.track].into_iter().flatten().cloned());
-    }
     if let Some(effects) = fx_of(&scene.fx) {
         used.extend(fx_files(&effects));
     }
-    let files = used.iter().map(|path| file_stamp(&ctx.base, path)).collect::<Result<Vec<_>>>()?;
+    let look = scene_look(scene, ctx)?;
+    used.extend(look.iter().filter_map(|look| look.lut.clone()));
+    let mut files = used.iter().map(|path| file_stamp(&ctx.base, path)).collect::<Result<Vec<_>>>()?;
+    for layer in scene.layers.iter().flatten() {
+        files.extend(layer_files(layer, ctx)?);
+    }
     let music = match (&scene.canvas, &ctx.music) {
         (Some(script), Some(music)) if listens(&path_from(&ctx.base, script)) => json!({ "music": file_stamp(&ctx.base, music)?, "start": start }),
         _ => Value::Null,
     };
-    // The transition is left out: it happens when scenes are joined, so changing it never re-renders a scene.
-    let look = Scene { transition: None, ..scene.clone() };
-    let mut recipe = json!({
-        "scene": look, "duration": duration, "files": files, "music": music, "width": ctx.width, "height": ctx.height, "fps": ctx.fps,
-        "draft": ctx.draft, "brand": ctx.brand, "filmLook": film_look(scene, ctx), "filmEffects": film_effects(scene, ctx), "CACHE_VERSION": CACHE_VERSION,
+    // Its transition belongs to the part before it, and its sound is not in the picture.
+    let seen = Scene { transition: None, volume: None, speech: None, ..scene.clone() };
+    Ok(json!({ "scene": seen, "look": look, "files": files, "music": music }))
+}
+
+// Where everything is in the film, in whole frames.
+struct Plan {
+    starts: Vec<i64>, // where each scene starts
+    counts: Vec<i64>, // how long it is
+    cuts: Vec<Option<(Cut, i64)>>, // the transition into it, and how long that is
+    total: i64,
+}
+
+impl Plan {
+    fn new(movie: &Movie, lengths: &[f64], fps: f64) -> Plan {
+        let frames = |seconds: f64| js_round(seconds * fps) as i64;
+        let mut plan = Plan { starts: Vec::new(), counts: Vec::new(), cuts: Vec::new(), total: 0 };
+        for (n, (scene, length)) in movie.scenes.iter().zip(lengths).enumerate() {
+            let count = frames(*length).max(1);
+            let cut = transition_of(scene).filter(|_| n > 0).map(|cut| { let long = frames(cut.duration).max(1); (cut, long) });
+            let start = plan.total - cut.as_ref().map_or(0, |(_, long)| *long);
+            plan.starts.push(start);
+            plan.counts.push(count);
+            plan.cuts.push(cut);
+            plan.total = plan.total.max(start + count);
+        }
+        plan
+    }
+
+    // The frames part n makes: from where scene n stands alone to where the next one does.
+    fn part(&self, n: usize) -> std::ops::Range<i64> {
+        let edge = |n: usize| match n {
+            0 => 0,
+            n if n >= self.starts.len() => self.total,
+            n => self.starts[n] + self.cuts[n].as_ref().map_or(0, |(_, long)| *long),
+        };
+        let first = (0..=n).map(edge).max().unwrap_or(0).min(self.total);
+        first..edge(n + 1).clamp(first, self.total)
+    }
+
+    // The scenes on screen somewhere in these frames.
+    fn scenes(&self, frames: &std::ops::Range<i64>) -> Vec<usize> {
+        (0..self.starts.len()).filter(|&n| self.starts[n] < frames.end && self.starts[n] + self.counts[n] > frames.start).collect()
+    }
+}
+
+// A fingerprint of everything in a part of the film.
+fn part_key(movie: &Movie, frames: &std::ops::Range<i64>, plan: &Plan, captions: &[CaptionPainter], ctx: &Ctx) -> Result<String> {
+    let mut scenes = Vec::new();
+    for n in plan.scenes(frames) {
+        let cut = plan.cuts[n].as_ref().filter(|(_, long)| plan.starts[n] + long > frames.start);
+        scenes.push(json!({ "scene": scene_key(&movie.scenes[n], plan.starts[n] as f64 / ctx.fps, ctx)?, "at": plan.starts[n] - frames.start, "count": plan.counts[n], "cut": cut }));
+    }
+    // What lies over the whole film, where it is on screen in this part.
+    let (from, to) = (frames.start as f64 / ctx.fps, frames.end as f64 / ctx.fps);
+    let length = plan.total as f64 / ctx.fps;
+    let mut layers = Vec::new();
+    for layer in movie.layers.iter().flatten() {
+        let start = layer.at.unwrap_or(0.0);
+        let end = start + layer.duration.unwrap_or(length - start);
+        if start < to && end > from {
+            layers.push(json!({ "layer": layer, "files": layer_files(layer, ctx)?, "from": from, "end": end }));
+        }
+    }
+    let effects = match fx_of(&movie.fx) {
+        Some(effects) => json!({ "fx": effects, "files": fx_files(&effects).iter().map(|file| file_stamp(&ctx.base, file)).collect::<Result<Vec<_>>>()?, "from": from, "length": length }),
+        None => Value::Null,
+    };
+    let said: Vec<Value> = captions.iter().map(|painter| painter.shown(from, to)).collect();
+    let said = if said.iter().all(|shown| shown.as_array().is_some_and(Vec::is_empty)) { Value::Null } else { json!({ "captions": movie.captions, "shown": said }) };
+    let recipe = json!({
+        "render": render_key(ctx), "frames": frames.end - frames.start, "scenes": scenes, "letterbox": ctx.effects.frame(),
+        "layers": layers, "fx": effects, "captions": said, "encoder": encoder(ctx),
     });
-    // Render options that 3.1 did not have go in only when used, so a 3.1 movie keeps 3.1's cached files.
-    if ctx.resized {
-        recipe["unit"] = json!(ctx.unit);
-    }
-    // The same for footage held at its `to` (joEdit 3.2 played on past it).
-    if scene.video.is_some() && footage_read(scene, duration) < duration * scene.speed.unwrap_or(1.0) {
-        recipe["reads"] = json!(footage_read(scene, duration));
-    }
     Ok(fingerprint(json_text(&recipe)))
 }
 
-// Scenes whose picture is made on the GPU (parallax) render on the thread that owns it (OpenGL lives on one thread).
-fn made_on_gpu(scene: &Scene) -> bool {
-    scene.motion.as_deref().is_some_and(|m| m.starts_with("parallax"))
-}
-
-// The movie draws on the GPU somewhere: fx, a parallax picture or a GPU transition.
-fn movie_uses_gpu(movie: &Movie) -> bool {
-    movie.fx.is_some()
-        || movie.scenes.iter().any(|scene| scene.fx.is_some() || made_on_gpu(scene) || transition_of(scene).is_some_and(|t| is_gpu_transition(&t.kind)))
-}
-
-// Work for the GPU thread, sent by the threads that render scenes.
-type GpuWork<'a> = Box<dyn FnOnce() + Send + 'a>;
-
-// A way to run work on the thread that owns the GPU (and wait for its answer).
-struct Gpu<'a> {
-    jobs: mpsc::Sender<GpuWork<'a>>,
-}
-
-impl<'a> Gpu<'a> {
-    fn run(&self, work: impl FnOnce() -> Result<()> + Send + 'a) -> Result<()> {
-        let (done, answer) = mpsc::channel();
-        let job: GpuWork<'a> = Box::new(move || {
-            let _ = done.send(work());
-        });
-        self.jobs.send(job).map_err(|_| anyhow!("The GPU thread stopped."))?;
-        answer.recv().map_err(|_| anyhow!("The GPU thread stopped."))?
-    }
-}
-
-// Where a scene's picture and sound come from: ffmpeg's inputs and filter graphs (picture in [v], sound in [a]).
-struct SceneSource {
-    source: Source,
-    sound: String,
-    made: Option<String>, // a working copy made by a generator (title, canvas, html, parallax)
-}
-
-// The scene's picture and sound, before text, look, layers and fx.
-fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -> Result<SceneSource> {
-    let (width, height, fps) = (ctx.width, ctx.height, ctx.fps);
-    let fit = fit_filter(ctx, "cover");
-    let made_source = |made: String| SceneSource {
-        source: Source { inputs: [strings!["-i", made.clone()], silence()].concat(), graphs: vec![format!("[0:v]{fit}[v]")], cwd: None },
-        sound: format!("[1:a]{AUDIO_FORMAT}[a]"),
-        made: Some(made),
-    };
-    if let Some(clip) = &scene.video {
-        let clip = path_from(&ctx.base, clip);
-        let has_audio = clip_info(&clip)?.has_audio && scene.volume != Some(0.0);
-        let from = scene.from.unwrap_or(0.0);
-        let speed = scene.speed.unwrap_or(1.0);
-        let reads = footage_read(scene, duration);
-        let mut inputs = strings!["-ss", num(from), "-t", num(round_to(reads, 4)), "-i", clip];
-        if !has_audio {
-            inputs.extend(silence());
-        }
-        // Follow the subject: crop to the movie's shape along its (cached) path, before the speed change.
-        let mut follow = String::new();
-        let mut cwd = None; // ffmpeg runs here when a filter reads a file by name (reframe follow)
-        if scene.reframe.as_deref() == Some("follow") {
-            let folder = ctx.temp_file(&format!("follow-{n}"));
-            fs::create_dir_all(&folder)?;
-            let options = video::FollowOptions { from, to: from + reads, ..Default::default() };
-            follow = format!("{},", video::follow_filter(&clip, &format!("{width}:{height}"), &folder, &options)?.filter);
-            cwd = Some(folder);
-        }
-        let retime = if speed != 1.0 { format!("setpts=PTS/{},", num(speed)) } else { String::new() };
-        // tpad holds the last frame if the clip is shorter than the scene.
-        let fit = fit_filter(ctx, scene.fit.as_deref().unwrap_or("cover"));
-        let graph = format!("[0:v]{}{follow}{retime}{fit},tpad=stop_mode=clone:stop_duration={}[v]", sdr_filter(&clip), num(duration));
-        let sound = if has_audio {
-            format!("[0:a]{}{AUDIO_FORMAT},volume={},apad[a]", tempo_filter(speed), num(scene.volume.unwrap_or(1.0)))
-        } else {
-            format!("[1:a]{AUDIO_FORMAT}[a]")
-        };
-        return Ok(SceneSource { source: Source { inputs, graphs: vec![graph], cwd }, sound, made: None });
-    }
-    let made = ctx.temp_file(&format!("scene-{n}.mkv")); // a working copy (see encoder)
-    if let (Some(image), Some(motion)) = (&scene.image, scene.motion.as_deref().filter(|m| m.starts_with("parallax"))) {
-        // "parallax" is a slow push in; "parallax-orbit", "parallax-pan-left", ... pick another 3D camera move.
-        let motion = if motion == "parallax" { "dolly" } else { &motion["parallax-".len()..] };
-        let options = picture::ParallaxOptions {
-            duration: Some(duration),
-            motion: Some(motion.to_string()),
-            width: Some(f64::from(width)),
-            height: Some(f64::from(height)),
-            fps: Some(fps),
-            ..Default::default()
-        };
-        picture::parallax(&path_from(&ctx.base, image), &made, &options)?;
-        return Ok(made_source(made));
-    }
-    if let Some(image) = &scene.image {
-        let options = picture::AnimateOptions {
-            duration: Some(duration),
-            motion: Some(scene.motion.clone().unwrap_or_else(|| "zoom-in".into())),
-            width: Some(f64::from(width)),
-            height: Some(f64::from(height)),
-            fps: Some(fps),
-            amount: None,
-        };
-        // picture animate makes the camera move as the working copy (it is fast and final: a plain scene copies it).
-        picture::animate(&path_from(&ctx.base, image), &made, &options)?;
-        return Ok(made_source(made));
-    }
-    if let Some(title) = &scene.title {
-        graphics::title_with(&made, &template_options(title, &scene.subtitle, duration, false, ctx), &layout_at(&scene.layout, ctx))?;
-        return Ok(made_source(made));
-    }
-    if let Some(html) = &scene.html {
-        let options = graphics::RenderOptions { width: Some(width), height: Some(height), fps: Some(fps), duration, data: scene.data.clone(), ..Default::default() };
-        graphics::render(&path_from(&ctx.base, html), &made, &options)?;
-        return Ok(made_source(made));
-    }
-    if let Some(script) = &scene.canvas {
-        let script = path_from(&ctx.base, script);
-        // A module that reacts to sound hears the movie's music from the moment this scene starts.
-        let audio = match &ctx.music {
-            Some(music) if listens(&script) => {
-                let part = ctx.temp_file(&format!("music-{n}.wav"));
-                let music = path_from(&ctx.base, music);
-                ffmpeg(&strings!["-ss", num(round_to(start, 4)), "-i", music, "-af", format!("{AUDIO_FORMAT},apad"), "-t", num(duration), part])?;
-                Some(part)
-            }
-            _ => None,
-        };
-        let options = graphics::CanvasOptions { width, height, fps, duration, data: scene.data.clone(), brand: Some(ctx.brand.clone()), audio, ..Default::default() };
-        graphics::canvas(&script, &made, &options)?;
-        return Ok(made_source(made));
-    }
-    let color = ffmpeg_color(scene.color.as_deref().unwrap_or("black"))?;
-    let inputs = [strings!["-f", "lavfi", "-i", format!("color=c={color}:s={width}x{height}:r={}:d={}", num(fps), num(duration))], silence()].concat();
-    // ffmpeg's color source draws BT.601 YUV. Left to the automatic conversion to BT.709, a brand color came out
-    // up to 5/255 darker on Linux and Windows (x86) and 2/255 on macOS; this explicit one is exact on all of them.
-    let exact = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int";
-    Ok(SceneSource { source: Source { inputs, graphs: vec![format!("[0:v]{exact},{fit}[v]")], cwd: None }, sound: format!("[1:a]{AUDIO_FORMAT}[a]"), made: None })
-}
-
-// A title or lower third at this render's size, in the brand's colors and fonts.
-fn template_options(text: &str, subtitle: &Option<String>, duration: f64, transparent: bool, ctx: &Ctx) -> graphics::TemplateOptions {
-    let (width, height, fps) = (Some(ctx.width), Some(ctx.height), Some(ctx.fps));
-    graphics::TemplateOptions { text: text.to_string(), subtitle: subtitle.clone(), duration: Some(duration), width, height, fps, transparent, brand: Some(ctx.brand.clone()) }
-}
-
-// A title or lower third's layout at this render's size (its "size" is pixels at the movie's full size).
-fn layout_at(layout: &Option<TemplateLayout>, ctx: &Ctx) -> TemplateLayout {
-    let layout = layout.clone().unwrap_or_default();
-    TemplateLayout { size: layout.size.map(|size| size * ctx.unit), ..layout }
-}
-
-// A generator's working copy that can go into the cache as it is (only silence added): H.264 4:2:0 at the movie's size.
-fn ready_as_made(made: &str, ctx: &Ctx) -> bool {
-    probe(made).is_ok_and(|probed| {
-        probed.video().is_some_and(|v| v.codec_name == "h264" && v.pix_fmt.as_deref() == Some("yuv420p") && (v.width, v.height) == (ctx.width, ctx.height))
-    })
-}
-
-// Render one scene into a segment: exact size, frame rate, length and stereo sound. Answers (file, cached).
-// Each scene is encoded once: generated pictures (title, canvas, html, parallax) are a working copy that only gets
-// silence added; color and picture scenes, text, looks, layers and fx all run in one pass.
-fn render_scene<'a>(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &'a Ctx, gpu: Option<&Gpu<'a>>) -> Result<(String, bool)> {
-    let output = ctx.cache_file(&format!("scene-{}.mkv", scene_key(scene, start, duration, ctx)?));
-    if Path::new(&output).exists() {
-        return Ok((output, true));
-    }
-    let SceneSource { source, sound, made } = scene_source(scene, n, start, duration, ctx)?;
-    let Source { inputs, graphs, cwd } = source;
-    let (mut inputs, mut graphs) = (inputs, ending_with(&graphs, HOLD, "v"));
-
-    // Text on top (rendered as see-through video, shown from `at` seconds into the scene). Each step is a filter
-    // graph of its own, so ffmpeg runs them at the same time on their own threads.
-    let mut label = "v".to_string();
-    let graded = film_look(scene, ctx);
-    let effects = film_effects(scene, ctx);
-    if scene.text.is_some() || scene.look.is_some() || graded.is_some() || effects.is_some() {
-        let last = graphs.pop().unwrap_or_default();
-        graphs.push(format!("{}[base]", last.strip_suffix("[v]").context("A scene graph must end in [v].")?));
-        label = "base".into();
-    }
-    // The film's look, under the text.
-    if let Some((look, strength)) = graded {
-        graphs.push(video::grade_graph(look, *strength, &label, "film", "_film")?);
-        label = "film".into();
-    }
-    // The film's effects (vignette, grain ...), also under the text.
-    if let Some(effects) = effects {
-        graphs.push(video::effects_graph(effects, &label, "filmfx", "_filmfx")?);
-        label = "filmfx".into();
-    }
-    for (k, overlay) in scene.text.iter().flatten().enumerate() {
-        let file = ctx.temp_file(&format!("text-{n}-{k}.mov"));
-        let options = template_options(&overlay.text, &overlay.subtitle, overlay.duration.unwrap_or(DEFAULT_DURATION), true, ctx);
-        let layout = layout_at(&overlay.layout, ctx);
-        if overlay.style.as_deref() == Some("title") {
-            graphics::title_with(&file, &options, &layout)?;
-        } else {
-            graphics::lower_third_with(&file, &options, &layout)?;
-        }
-        let index = inputs.iter().filter(|arg| *arg == "-i").count();
-        inputs.extend(strings!["-itsoffset", num(overlay.at.unwrap_or(0.0)), "-i", file]);
-        graphs.push(format!("[{label}][{index}:v]overlay=0:0:eof_action=pass[t{k}]"));
-        label = format!("t{k}");
-    }
-    // The scene's own color grade.
-    if let Some(look) = &scene.look {
-        graphs.push(video::grade_graph(look, 1.0, &label, "graded", "_look")?);
-        label = "graded".into();
-    }
-    if label != "v" {
-        graphs.push(format!("[{label}]null[v]"));
-    }
-    let picture = Source { inputs, graphs, cwd };
-
-    // Encode to a temporary name first, so a failed or interrupted render never leaves a broken file in the cache.
-    let partial = ctx.temp_file(&format!("partial-{n}.mkv"));
-    let layers = scene.layers.clone().unwrap_or_default();
-    if layers.is_empty() && scene.fx.is_none() {
-        let plain = scene.text.is_none() && scene.look.is_none() && graded.is_none() && effects.is_none();
-        match made.filter(|made| plain && ready_as_made(made, ctx)) {
-            // A generator's picture is already final: add the silence, copying the picture as it is.
-            Some(made) => {
-                let mut args = [strings!["-i", made], silence()].concat();
-                args.extend(strings!["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", "-t", num(duration), partial]);
-                ffmpeg(&args)?;
-            }
-            None => {
-                let mut args = picture.inputs.clone();
-                args.extend(graph_args(&picture.graphs));
-                args.extend(strings!["-filter_complex", sound, "-map", "[v]", "-map", "[a]"]);
-                args.extend(encoder(ctx, false));
-                args.extend(strings!["-c:a", "pcm_s16le", "-r", num(ctx.fps), "-t", num(duration), partial.clone()]);
-                ffmpeg_in(&args, picture.cwd.as_deref())?;
-            }
-        }
-    } else {
-        // Layers (Skia) and GPU effects are drawn on every frame as it comes out of the scene's graph: one encode.
-        let sound_file = ctx.temp_file(&format!("sound-{n}.wav"));
-        let mut args = picture.inputs.clone();
-        args.extend(strings!["-filter_complex", sound, "-map", "[a]", "-c:a", "pcm_s16le", "-t", num(duration), sound_file.clone()]);
-        ffmpeg_in(&args, picture.cwd.as_deref())?;
-        let clip = scene.video.as_ref().map(|_| ClipPlace { from: scene.from.unwrap_or(0.0), speed: scene.speed.unwrap_or(1.0), fit: scene.fit.clone() });
-        let effects = fx_of(&scene.fx);
-        let work = {
-            let partial = partial.clone();
-            move || frame_pass(&picture, &partial, Some(&sound_file), duration, ctx, &layers, effects.as_ref(), clip.as_ref(), false)
-        };
-        match gpu.filter(|_| scene.fx.is_some()) {
-            Some(gpu) => gpu.run(work)?,
-            None => work()?,
-        }
-    }
-    move_file(&partial, &output)?;
-    Ok((output, false))
-}
-
 // ---------- Frames through ffmpeg, on threads of their own ----------
-
-// Where frames come from: ffmpeg's inputs and filter graphs, the last one ending the picture in [v]. Each graph
-// runs on its own thread in ffmpeg, so a chain of steps (scenes, look, effects, captions) works at the same time,
-// about 1.7x as fast as one graph. cwd: where ffmpeg runs (a filter that reads a file by name).
-#[derive(Debug, Clone)]
-struct Source {
-    inputs: Vec<String>,
-    graphs: Vec<String>,
-    cwd: Option<String>,
-}
-
-fn graph_args(graphs: &[String]) -> Vec<String> {
-    graphs.iter().flat_map(|graph| strings!["-filter_complex", graph]).collect()
-}
-
-// The graphs with `filters` added at the end of the picture ([v]), which then ends in [label]. (Added inside the
-// last graph: a filter like tpad in a graph of its own does not see where the picture ends.)
-fn ending_with(graphs: &[String], filters: &str, label: &str) -> Vec<String> {
-    let mut graphs = graphs.to_vec();
-    if let Some(last) = graphs.last_mut() {
-        *last = format!("{},{filters}[{label}]", last.strip_suffix("[v]").unwrap_or(last));
-    }
-    graphs
-}
-
-// A picture that ends a frame early (ffmpeg's fps filter can drop the last one) holds its last frame instead.
-const HOLD: &str = "tpad=stop_mode=clone:stop_duration=1";
-
-fn frame_count(length: f64, fps: f64) -> usize {
-    js_round(length * fps).max(1.0) as usize
-}
 
 // A running ffmpeg with a pipe for frames, and its messages (in a file, not a pipe, so nothing ever waits for it
 // to be closed). Both ends know how many frames there are, so neither waits for a pipe to close either.
@@ -1743,16 +1540,11 @@ impl Running {
     }
 }
 
-// Read `count` frames of a source as RGBA and send them on. Buffers that come back through `spare` are filled
-// again (no new memory per frame). A source that ends early holds its last frame. A failure is sent as the last item.
-fn read_source(source: &Source, size: (u32, u32), count: usize, frames: mpsc::SyncSender<Result<Vec<u8>>>, spare: mpsc::Receiver<Vec<u8>>) {
-    let bytes = size.0 as usize * size.1 as usize * 4;
-    let mut args = strings!["-hide_banner", "-loglevel", "error"];
-    args.extend(source.inputs.iter().cloned());
-    args.extend(graph_args(&ending_with(&source.graphs, &format!("{HOLD},format=rgba"), "px")));
-    args.extend(strings!["-map", "[px]", "-frames:v", count, "-f", "rawvideo", "-"]);
+// Read at most `count` frames of `bytes` bytes from ffmpeg and send them on. Buffers that come back through `spare`
+// are filled again (no new memory per frame). A failure is sent as the last item.
+fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, frames: mpsc::SyncSender<Result<Vec<u8>>>, spare: mpsc::Receiver<Vec<u8>>) {
     let result = (|| -> Result<()> {
-        let mut running = Running::start(&args, source.cwd.as_deref(), false)?;
+        let mut running = Running::start(args, cwd, false)?;
         let mut stdout = running.child.stdout.take().context("ffmpeg gave no frames")?;
         for _ in 0..count {
             let mut buffer = spare.try_recv().unwrap_or_else(|_| vec![0u8; bytes]);
@@ -1777,9 +1569,9 @@ fn read_source(source: &Source, size: (u32, u32), count: usize, frames: mpsc::Sy
     }
 }
 
-// Encode `count` RGBA frames as they arrive; each buffer goes back through `spare` once written.
+// Encode `count` frames as they arrive; each buffer goes back through `spare` once written.
 // failed: the frames stopped coming because drawing them failed (the half-made file is not wanted).
-fn write_frames(args: &[String], count: usize, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>, failed: &AtomicBool) -> Result<()> {
+fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>, failed: &AtomicBool) -> Result<()> {
     let mut running = Running::start(args, None, true)?;
     let mut stdin = running.child.stdin.take().context("ffmpeg takes no frames")?;
     let mut written = 0;
@@ -1800,54 +1592,383 @@ fn write_frames(args: &[String], count: usize, frames: mpsc::Receiver<Vec<u8>>, 
     running.finish()
 }
 
-// ffmpeg's arguments to encode `length` seconds of RGBA frames (from its input pipe) at this render's size, with
-// a sound file or none.
-fn writer_args(output: &str, ctx: &Ctx, sound: Option<&str>, length: f64, last: bool) -> Vec<String> {
-    let mut rest = match sound {
-        Some(sound) => strings!["-i", sound, "-map", "0:v", "-map", "1:a:0", "-c:a", "pcm_s16le"],
-        None => strings!["-an"],
-    };
-    rest.extend(encoder(ctx, last));
-    rest.extend(strings!["-frames:v", frame_count(length, ctx.fps), output]);
-    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba"];
-    args.extend(strings!["-s", format!("{}x{}", ctx.width, ctx.height), "-r", num(ctx.fps), "-i", "-"]);
+// ffmpeg's arguments to encode `count` composed frames from its input pipe.
+fn writer_args(output: &str, count: i64, ctx: &Ctx) -> Vec<String> {
+    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", ctx.codec.packing().ffmpeg()];
+    args.extend(strings!["-s", format!("{}x{}", ctx.width, ctx.height), "-r", num(ctx.fps), "-color_range", "tv", "-colorspace", "bt709", "-i", "-"]);
+    let mut rest = strings!["-an"];
+    rest.extend(encoder(ctx));
+    rest.extend(strings!["-frames:v", count, output]);
     args.extend(bt709(&rest));
     args
 }
 
-// Run `length` seconds of frames from `source` through `work` (on this thread, which may own the GPU) into an
-// encoder. Decoding, drawing and encoding overlap: ffmpeg reads and writes on threads of their own, a few frames apart.
-fn pipe_frames(source: &Source, writer: &[String], length: f64, ctx: &Ctx, mut work: impl FnMut(Vec<u8>, f64) -> Result<Vec<u8>>) -> Result<()> {
-    let size = (ctx.width, ctx.height);
-    let count = frame_count(length, ctx.fps);
-    let (frames_in, frames) = mpsc::sync_channel::<Result<Vec<u8>>>(3);
-    let (done, to_encode) = mpsc::sync_channel::<Vec<u8>>(3);
-    let (spare_out, spare) = mpsc::channel::<Vec<u8>>();
-    let failed = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let reader = scope.spawn(move || read_source(source, size, count, frames_in, spare));
-        let failed = &failed;
-        let encoder = scope.spawn(move || write_frames(writer, count, to_encode, spare_out, failed));
-        let drawn = (|| -> Result<()> {
-            for (index, frame) in frames.iter().enumerate() {
-                let pixels = work(frame?, index as f64 / ctx.fps)?;
-                if done.send(pixels).is_err() {
-                    break; // the encoder stopped: its error says why
-                }
-            }
-            Ok(())
-        })();
-        failed.store(drawn.is_err(), Ordering::Relaxed);
-        drop(done);
-        drop(frames);
-        let written = encoder.join().unwrap_or_else(|_| Err(anyhow!("The encoder thread failed.")));
-        let _ = reader.join();
-        drawn.and(written)
-    })
+// ---------- Where pictures come from ----------
+
+// How a video's frames come out of ffmpeg, and what their numbers mean. Colours are worked out on the graphics chip,
+// from what the file says about itself (BT.709 when it says nothing), not by ffmpeg.
+fn footage_format(stream: &Stream) -> Format {
+    let kind = stream.pix_fmt.as_deref().unwrap_or("yuv420p");
+    if ["rgb", "bgr", "gbr", "argb", "abgr", "pal8", "gray", "0rgb", "0bgr"].iter().any(|start| kind.starts_with(start)) {
+        return Format::RGBA;
+    }
+    let deep = ["9", "10", "12", "14", "16"].iter().any(|bits| kind.contains(&format!("p{bits}"))) || kind.contains("p010") || kind.contains("p016");
+    let packing = match (kind.contains("420") || kind.starts_with("nv12") || kind.starts_with("p01"), deep) {
+        (true, false) => Packing::Yuv420p,
+        (true, true) => Packing::Yuv420p10,
+        (false, _) => Packing::Yuv444p10,
+    };
+    let is = |value: &Option<String>, names: &[&str]| value.as_deref().is_some_and(|value| names.contains(&value));
+    let curve = match stream.color_transfer.as_deref() {
+        Some("smpte2084") => Curve::Pq,
+        Some("arib-std-b67") => Curve::Hlg,
+        _ => Curve::Srgb,
+    };
+    let hdr = curve != Curve::Srgb;
+    let matrix = if is(&stream.color_space, &["bt2020nc", "bt2020c"]) || (hdr && stream.color_space.is_none()) {
+        Matrix::Bt2020
+    } else if is(&stream.color_space, &["smpte170m", "bt470bg", "fcc"]) {
+        Matrix::Bt601
+    } else {
+        Matrix::Bt709
+    };
+    let gamut = if is(&stream.color_primaries, &["bt2020"]) || (hdr && stream.color_primaries.is_none()) {
+        Gamut::Bt2020
+    } else if is(&stream.color_primaries, &["smpte432"]) {
+        Gamut::P3
+    } else {
+        Gamut::Bt709
+    };
+    Format::video(packing, Colour { matrix, full: is(&stream.color_range, &["pc"]) || kind.starts_with("yuvj"), curve, gamut })
 }
 
+// HDR light (1.0 is white on paper, highlights go on to about 5) into what a normal screen shows: as it is up to 70%,
+// then rolled off smoothly, colours kept (the mobius curve of shared's HDR_TO_SDR).
+const ROLL_OFF: &str = "fn shade(uv: vec2f) -> vec4f {
+  let c = see(source, uv);
+  let x = max(c.r, max(c.g, c.b));
+  if (x <= 0.7) { return c; }
+  let peak = 1000.0 / 203.0;
+  let a = -0.49 * (peak - 1.0) / (0.49 - 1.4 + peak);
+  let b = (0.49 - 1.4 * peak + peak) / (peak - 1.0);
+  let to = (b * b + 1.4 * b + 0.49) / (b - a) * (min(x, peak) + a) / (min(x, peak) + b);
+  return vec4f(c.rgb * to / x, c.a);
+}";
 
-// ---------- Layers and GPU effects ----------
+// A part of a picture (left, top, width, height in its own pixels, anywhere between them) at the frame's size, sharp
+// (Catmull-Rom).
+const VIEW: &str = "fn cubic(x: vec2f) -> vec2f {
+  let v = abs(x);
+  return select(select(vec2f(0.0), ((-0.5 * v + 2.5) * v - 4.0) * v + 2.0, v < vec2f(2.0)), (1.5 * v - 2.5) * v * v + 1.0, v < vec2f(1.0));
+}
+fn shade(uv: vec2f) -> vec4f {
+  let last = vec2i(textureDimensions(source)) - 1;
+  let at = n.part.xy + uv * n.part.zw - 0.5;
+  let wide = max(n.part.zw / n.resolution, vec2f(1.0));
+  let low = vec2i(ceil(at - 2.0 * wide));
+  let high = vec2i(floor(at + 2.0 * wide));
+  var sum = vec4f(0.0);
+  var total = 0.0;
+  for (var y = low.y; y <= high.y; y++) {
+    for (var x = low.x; x <= high.x; x++) {
+      let w = cubic((vec2f(f32(x), f32(y)) - at) / wide);
+      sum += textureLoad(source, clamp(vec2i(x, y), vec2i(0), last), 0) * w.x * w.y;
+      total += w.x * w.y;
+    }
+  }
+  return vec4f(max(sum.rgb / total, vec3f(0.0)), 1.0);
+}";
+
+type Threads<'scope, 'env> = &'scope std::thread::Scope<'scope, 'env>;
+
+// A picture that covers the whole frame.
+fn whole(picture: &Picture, blend: Blend) -> gpu::Layer<'_> {
+    gpu::Layer { blend, ..gpu::Layer::new(picture, Place::rect(0.0, 0.0, picture.width as f32, picture.height as f32)) }
+}
+
+// A video, decoded by ffmpeg on a thread of its own a few frames ahead.
+struct Footage {
+    frames: mpsc::Receiver<Result<Vec<u8>>>,
+    spare: mpsc::Sender<Vec<u8>>,
+    format: Format,
+    size: (u32, u32),
+    contain: bool, // the whole picture over a soft copy of itself, instead of filling the frame
+    next: i64,     // the scene's frame that comes next out of `frames`
+    shown: Option<Picture>,
+}
+
+// How a scene plays a video file.
+struct Playing<'a> {
+    file: &'a str,
+    from: f64,
+    reads: f64, // seconds of the file it plays; after them the last frame is held
+    speed: f64,
+    contain: bool,
+    crop: Option<(String, String)>, // a filter that follows the subject, and the folder it runs in
+}
+
+impl Footage {
+    // skip: how many of the scene's frames are not wanted; count: how many the scene has.
+    fn open<'scope>(threads: Threads<'scope, '_>, play: Playing, skip: i64, count: i64, ctx: &Ctx) -> Result<Footage> {
+        let probed = probe(play.file)?;
+        let stream = probed.video().with_context(|| format!("{} has no picture.", play.file))?;
+        let format = footage_format(stream);
+        let mut size = (stream.width, stream.height);
+        let mut filters = Vec::new();
+        let (crop, folder) = play.crop.unzip();
+        if let Some(crop) = crop {
+            size = (ctx.width, ctx.height);
+            filters.extend([crop, format!("scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int", size.0, size.1)]);
+        }
+        if play.speed != 1.0 {
+            filters.push(format!("setpts=PTS/{}", num(play.speed)));
+        }
+        filters.push(format!("fps={}", num(ctx.fps)));
+        if skip > 0 {
+            // A clip that is over before then still has a last frame to hold.
+            filters.push(format!("tpad=stop=-1:stop_mode=clone,trim=start_frame={skip}"));
+        }
+        if format.colour.full && format != Format::RGBA {
+            filters.push("scale=in_range=pc:out_range=pc".into());
+        }
+        filters.push(format!("format={}", format.packing.ffmpeg()));
+        let mut args = strings!["-hide_banner", "-loglevel", "error"];
+        args.extend(strings!["-ss", num(play.from), "-t", num(round_to(play.reads, 4)), "-i", play.file]);
+        args.extend(strings!["-map", format!("0:{}", stream.index), "-vf", filters.join(","), "-frames:v", count - skip, "-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
+        let bytes = format.packing.bytes(size.0, size.1);
+        let (frames_in, frames) = mpsc::sync_channel(3);
+        let (spare, spare_out) = mpsc::channel();
+        threads.spawn(move || read_source(&args, folder.as_deref(), bytes, count - skip, frames_in, spare_out));
+        Ok(Footage { frames, spare, format, size, contain: play.contain, next: skip, shown: None })
+    }
+
+    // The picture at the scene's frame n, filling the frame. A clip that is over holds its last frame.
+    fn at(&mut self, n: i64, ctx: &Ctx) -> Result<Picture> {
+        while self.next <= n || self.shown.is_none() {
+            let Ok(frame) = self.frames.recv() else { break };
+            let frame = frame?;
+            if self.next >= n {
+                let light = Picture::from_frame(&frame, self.size.0, self.size.1, &self.format)?;
+                self.shown = Some(self.fitted(light, ctx)?);
+            }
+            let _ = self.spare.send(frame);
+            self.next += 1;
+        }
+        self.shown.clone().context("A video scene has no frames: is its \"from\" after the end of the video?")
+    }
+
+    fn fitted(&self, light: Picture, ctx: &Ctx) -> Result<Picture> {
+        let light = if self.format.colour.curve == Curve::Srgb { light } else { Shader::wgsl("roll off", ROLL_OFF, &["source"], &[])?.draw(light.width, light.height, &[&light], &[])? };
+        let (w, h) = (ctx.width as f32, ctx.height as f32);
+        let (across, down) = (w / light.width as f32, h / light.height as f32);
+        // At a scale, in the middle of the frame, on whole pixels.
+        let placed = |scale: f32| -> Result<(Picture, Place)> {
+            let side = |n: u32| ((n as f32 * scale).round() as u32).max(1);
+            let picture = light.resized(side(light.width), side(light.height))?;
+            let place = Place::rect(((w - picture.width as f32) / 2.0).floor(), ((h - picture.height as f32) / 2.0).floor(), picture.width as f32, picture.height as f32);
+            Ok((picture, place))
+        };
+        let (cover, place) = placed(across.max(down))?;
+        if (cover.width, cover.height) == (ctx.width, ctx.height) {
+            return Ok(cover);
+        }
+        let black = Picture::filled(ctx.width, ctx.height, [0.0, 0.0, 0.0, 1.0])?;
+        let cover = gpu::compose(black.clone(), &[gpu::Layer::new(&cover, place)])?;
+        if !self.contain {
+            return Ok(cover);
+        }
+        let soft = cover.blurred(30.0 * w.min(h) / 1080.0)?;
+        let (inside, place) = placed(across.min(down))?;
+        gpu::compose(black, &[gpu::Layer { opacity: 0.6, ..whole(&soft, Blend::Normal) }, gpu::Layer::new(&inside, place)])
+    }
+}
+
+// Pictures drawn on the processor (titles, lower thirds, canvas scenes), on a thread of their own a few frames ahead.
+struct Drawing {
+    frames: mpsc::Receiver<Result<Option<Vec<u8>>>>, // None: the same picture again
+    next: i64,
+    size: (u32, u32),
+    shown: Option<Picture>,
+}
+
+impl Drawing {
+    // draw: hands every frame from the first one on to what it is given; the first `skip` are not kept (a drawing may
+    // build on what it drew before, so it always starts at its start).
+    fn start<'scope>(threads: Threads<'scope, '_>, skip: i64, ctx: &Ctx, draw: impl FnOnce(graphics::EachFrame) -> Result<()> + Send + 'scope) -> Result<Drawing> {
+        let (send, frames) = mpsc::sync_channel::<Result<Option<Vec<u8>>>>(3);
+        // A big stack, like the main thread's: canvas scenes run JavaScript.
+        std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(threads, move || {
+            let number = std::cell::Cell::new(0);
+            let last = std::cell::RefCell::new(Vec::<u8>::new());
+            let drawn = draw(&|pixels| {
+                let n = number.replace(number.get() + 1);
+                if n < skip {
+                    return Ok(true);
+                }
+                let mut last = last.borrow_mut();
+                let frame = if last.as_slice() == pixels {
+                    None
+                } else {
+                    last.clear();
+                    last.extend_from_slice(pixels);
+                    Some(pixels.to_vec())
+                };
+                Ok(send.send(Ok(frame)).is_ok())
+            });
+            if let Err(error) = drawn {
+                let _ = send.send(Err(error));
+            }
+        })?;
+        Ok(Drawing { frames, next: skip, size: (ctx.width, ctx.height), shown: None })
+    }
+
+    fn at(&mut self, n: i64) -> Result<Option<&Picture>> {
+        while self.next <= n {
+            let Ok(frame) = self.frames.recv() else { break };
+            if let Some(pixels) = frame? {
+                self.shown = Some(Picture::from_frame(&pixels, self.size.0, self.size.1, &Format::SKIA)?);
+            }
+            self.next += 1;
+        }
+        Ok(self.shown.as_ref())
+    }
+}
+
+// A picture with a slow camera move: its part seen at each moment, cut between the pixels, so it glides.
+struct Still {
+    picture: Picture,
+    motion: String,
+    view: (f64, f64), // the part seen without zoom, in the picture's pixels
+    count: i64,
+}
+
+const MOVE_AMOUNT: f64 = 0.15; // how far a picture scene zooms or pans
+
+impl Still {
+    fn open(file: &str, motion: &str, count: i64, ctx: &Ctx) -> Result<Still> {
+        let source = open_picture(file)?;
+        let mut picture = Picture::from_frame(source.as_raw(), source.width(), source.height(), &Format::RGBA)?;
+        let (w, h) = (f64::from(ctx.width), f64::from(ctx.height));
+        let cover = |picture: &Picture| (f64::from(picture.width) / w).min(f64::from(picture.height) / h);
+        // No bigger than the closest view needs, so each frame is a small step.
+        let scale = (1.0 + MOVE_AMOUNT) / cover(&picture);
+        if scale < 1.0 {
+            let side = |n: u32| (js_round(f64::from(n) * scale) as u32).max(1);
+            picture = picture.resized(side(picture.width), side(picture.height))?;
+        }
+        let cover = cover(&picture);
+        Ok(Still { view: (w * cover, h * cover), picture, motion: motion.to_string(), count })
+    }
+
+    fn at(&self, n: i64, ctx: &Ctx) -> Result<Picture> {
+        let (zoom, across, down) = picture::move_at(&self.motion, MOVE_AMOUNT, n as f64 / (self.count - 1).max(1) as f64);
+        let (w, h) = (self.view.0 / zoom, self.view.1 / zoom);
+        let left = (f64::from(self.picture.width) - self.view.0) / 2.0 + (self.view.0 - w) * across;
+        let top = (f64::from(self.picture.height) - self.view.1) / 2.0 + (self.view.1 - h) * down;
+        Shader::wgsl("view", VIEW, &["source"], &[("part", "vec4")])?.draw(ctx.width, ctx.height, &[&self.picture], &[("part", &[left as f32, top as f32, w as f32, h as f32])])
+    }
+}
+
+// Where a scene's picture comes from.
+enum Shot {
+    Plain(Picture),
+    Footage(Footage),
+    Still(Still),
+    Parallax(picture::Parallax, i64), // and how many frames its move takes
+    Drawing(Drawing),
+}
+
+// Get scene n's picture going, from its frame `skip` on. part: the part of the film that asks (for file names).
+fn open_shot<'scope, 'env>(threads: Threads<'scope, 'env>, movie: &'env Movie, n: usize, skip: i64, part: usize, plan: &'env Plan, ctx: &'env Ctx) -> Result<Shot> {
+    let scene = &movie.scenes[n];
+    let count = plan.counts[n];
+    let duration = count as f64 / ctx.fps;
+    if let Some(clip) = &scene.video {
+        let clip = path_from(&ctx.base, clip);
+        let (from, speed) = (scene.from.unwrap_or(0.0), scene.speed.unwrap_or(1.0));
+        // One frame more than the scene, unless its `to` comes first.
+        let reads = footage_read(scene, (count as f64 + 1.0) / ctx.fps);
+        let mut crop = None;
+        if scene.reframe.as_deref() == Some("follow") {
+            // Follow the subject: crop to the movie's shape along its (cached) path, before the speed change.
+            let folder = ctx.temp_file(&format!("follow-{part}-{n}"));
+            fs::create_dir_all(&folder)?;
+            let options = video::FollowOptions { from, to: from + reads, ..Default::default() };
+            let _one = ctx.making[n].lock();
+            crop = Some((video::follow_filter(&clip, &format!("{}:{}", ctx.width, ctx.height), &folder, &options)?.filter, folder));
+        }
+        let playing = Playing { file: &clip, from, reads, speed, contain: scene.fit.as_deref() == Some("contain"), crop };
+        return Ok(Shot::Footage(Footage::open(threads, playing, skip, count, ctx)?));
+    }
+    if let Some(image) = &scene.image {
+        let file = path_from(&ctx.base, image);
+        let motion = scene.motion.as_deref().unwrap_or("zoom-in");
+        if !motion.starts_with("parallax") {
+            return Ok(Shot::Still(Still::open(&file, motion, count, ctx)?));
+        }
+        // "parallax" is a slow push in; "parallax-orbit", "parallax-pan-left", ... pick another 3D camera move.
+        let motion = motion.strip_prefix("parallax-").unwrap_or("dolly");
+        let map = ctx.cache_file(&format!("depth-{}.png", fingerprint(file_stamp("", &file)?)));
+        let _one = ctx.making[n].lock();
+        if !Path::new(&map).exists() {
+            let partial = ctx.temp_file(&format!("depth-{part}-{n}.png"));
+            picture::depth(&file, &partial)?;
+            move_file(&partial, &map)?;
+        }
+        return Ok(Shot::Parallax(picture::Parallax::new(&file, &map, motion, 1.0, ctx.width, ctx.height)?, count));
+    }
+    if let Some(title) = &scene.title {
+        let options = template_options(title, &scene.subtitle, duration, false, ctx);
+        let layout = layout_at(&scene.layout, ctx);
+        return Ok(Shot::Drawing(Drawing::start(threads, skip, ctx, move |each| graphics::title_frames(&options, &layout, each).map(|_| ()))?));
+    }
+    if let Some(html) = &scene.html {
+        // Chrome renders a page into a working copy, kept while the page stays the same.
+        let page = Scene { layers: None, text: None, look: None, fx: None, ..scene.clone() };
+        let recipe = json!({ "page": scene_key(&page, 0.0, ctx)?, "render": render_key(ctx), "count": count });
+        let file = ctx.cache_file(&format!("page-{}.mkv", fingerprint(json_text(&recipe))));
+        let _one = ctx.making[n].lock();
+        if !Path::new(&file).exists() {
+            let partial = ctx.temp_file(&format!("page-{part}-{n}.mkv"));
+            let options = graphics::RenderOptions { width: Some(ctx.width), height: Some(ctx.height), fps: Some(ctx.fps), duration, data: scene.data.clone(), ..Default::default() };
+            graphics::render(&path_from(&ctx.base, html), &partial, &options)?;
+            move_file(&partial, &file)?;
+        }
+        touch(&file)?;
+        let playing = Playing { file: &file, from: 0.0, reads: (count as f64 + 1.0) / ctx.fps, speed: 1.0, contain: false, crop: None };
+        return Ok(Shot::Footage(Footage::open(threads, playing, skip, count, ctx)?));
+    }
+    if let Some(script) = &scene.canvas {
+        let script = path_from(&ctx.base, script);
+        // A module that reacts to sound hears the movie's music from the moment this scene starts.
+        let audio = match &ctx.music {
+            Some(music) if listens(&script) => {
+                let heard = ctx.temp_file(&format!("music-{part}-{n}.wav"));
+                let start = round_to(plan.starts[n] as f64 / ctx.fps, 4);
+                ffmpeg(&strings!["-ss", num(start), "-i", path_from(&ctx.base, music), "-af", format!("{AUDIO_FORMAT},apad"), "-t", num(duration), heard])?;
+                Some(heard)
+            }
+            _ => None,
+        };
+        let options = graphics::CanvasOptions { width: ctx.width, height: ctx.height, fps: ctx.fps, duration, data: scene.data.clone(), brand: Some(ctx.brand.clone()), audio, ..Default::default() };
+        return Ok(Shot::Drawing(Drawing::start(threads, skip, ctx, move |each| graphics::canvas_frames(&script, &options, each).map(|_| ()))?));
+    }
+    Ok(Shot::Plain(Picture::filled(ctx.width, ctx.height, gpu::colour(color_rgba(scene.color.as_deref().unwrap_or("black"))?))?))
+}
+
+// A title or lower third at this render's size, in the brand's colors and fonts.
+fn template_options(text: &str, subtitle: &Option<String>, duration: f64, transparent: bool, ctx: &Ctx) -> graphics::TemplateOptions {
+    let (width, height, fps) = (Some(ctx.width), Some(ctx.height), Some(ctx.fps));
+    graphics::TemplateOptions { text: text.to_string(), subtitle: subtitle.clone(), duration: Some(duration), width, height, fps, transparent, brand: Some(ctx.brand.clone()) }
+}
+
+// A title or lower third's layout at this render's size (its "size" is pixels at the movie's full size).
+fn layout_at(layout: &Option<TemplateLayout>, ctx: &Ctx) -> TemplateLayout {
+    let layout = layout.clone().unwrap_or_default();
+    TemplateLayout { size: layout.size.map(|size| size * ctx.unit), ..layout }
+}
+
+// ---------- Layers ----------
 
 // Where a scene's clip starts, how fast it plays and how it fits the frame, so tracked layers line up with it.
 struct ClipPlace {
@@ -1890,14 +2011,28 @@ fn tracked_box(track: &TrackFile, time: f64, ctx: &Ctx, fit: Option<&str>) -> Tr
 
 // What a layer shows.
 enum Content {
-    Picture(skia_safe::Image),
-    // A video: its frames (decoded ahead on their own thread), the frame shown now and how many have been shown.
-    Video { frames: FramesAhead, frame: Option<skia_safe::Image>, shown: i64 },
-    // Text, laid out once and recorded (drawing it again only replays the recording).
-    Words(skia_safe::Picture),
+    // drawn: it has see-through parts, which mix as the program that drew it meant them (see gpu's Blend::Drawn).
+    Picture { picture: Picture, drawn: bool },
+    // A video: its frames (decoded ahead on their own thread) and how many have been shown.
+    Video { frames: FramesAhead, picture: Option<Picture>, shown: i64 },
+    // Text that moves: drawn once at its biggest, with room around it for its shadow. room: the whole picture's size
+    // as a part of the text's own.
+    Words { picture: Picture, room: (f64, f64) },
+    // Text that stays where it is: drawn into the frame, as sharp as a title.
+    Still(Picture),
 }
 
-// A layer ready to draw: its picture loaded, video opened or text laid out.
+// Where a layer is at one moment: its middle, size (pixels) and angle.
+#[derive(Clone, Copy)]
+struct Spot {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    angle: f64,
+}
+
+// A layer ready to draw: its picture on the graphics chip, video opened or text laid out.
 struct Drawer {
     layer: Layer,
     content: Content,
@@ -1905,84 +2040,146 @@ struct Drawer {
     start: f64,
     length: f64,
     track: Option<TrackFile>,
+    clip: Option<ClipPlace>,
 }
 
-// Get a layer ready to draw. scene_length: how long the scene (or film) is.
-fn prepare_layer(layer: &Layer, scene_length: f64, ctx: &Ctx) -> Result<Drawer> {
-    let (w, unit) = (f64::from(ctx.width), ctx.unit);
-    let start = layer.at.unwrap_or(0.0);
-    let length = layer.duration.unwrap_or(scene_length - start);
-    let track = match &layer.track {
-        Some(path) => {
-            let mut track: TrackFile = read_json_as(&path_from(&ctx.base, path))?;
-            if track.points.is_empty() {
-                bail!("{path} has no points. Make it with: {CLI} look track <video> {path}");
-            }
-            track.points.sort_by(|a, b| a.time.total_cmp(&b.time));
-            Some(track)
-        }
-        None => None,
-    };
-    let (content, natural) = if let Some(image) = &layer.image {
-        let picture = load_image(&path_from(&ctx.base, image))?;
-        let natural = (f64::from(picture.width()), f64::from(picture.height()));
-        (Content::Picture(picture), natural)
-    } else if let Some(clip) = &layer.video {
-        let file = path_from(&ctx.base, clip);
-        let details = clip_info(&file)?;
-        let frame_width = (js_round(layer.width.unwrap_or(0.3) * w / 2.0) * 2.0).max(2.0);
-        let frame_height = (js_round(frame_width * f64::from(details.height) / f64::from(details.width) / 2.0) * 2.0).max(2.0);
-        let options = FrameOptions {
-            fps: Some(ctx.fps),
-            start: Some(layer.from.unwrap_or(0.0)),
-            width: Some(frame_width as u32),
-            height: Some(frame_height as u32),
-            ..Default::default()
+// The layer moves (it has keys for its place, or follows something).
+fn moves(layer: &Layer) -> bool {
+    layer.track.is_some() || layer.keys.iter().flatten().any(|key| key.x.is_some() || key.y.is_some() || key.width.is_some() || key.scale.is_some() || key.rotate.is_some())
+}
+
+// The biggest a layer's value gets.
+fn most(layer: &Layer, name: &str, fallback: f64) -> f64 {
+    layer.keys.iter().flatten().filter_map(|key| key_value(key, name)).reduce(f64::max).unwrap_or(fallback)
+}
+
+// A layer's text style with the brand's fonts and this render's size. "heading" and "body" are the brand's fonts, and
+// "primary", "accent", "text" and "background" its colors, as in canvas scenes.
+fn words_style(layer: &Layer, ctx: &Ctx) -> TextStyle {
+    let mut style = layer.style.clone().unwrap_or_default();
+    let fonts = &ctx.brand.fonts;
+    style.font = Some(match style.font.as_deref() {
+        None | Some("heading") => fonts.heading.clone(),
+        Some("body") => fonts.body.clone(),
+        Some(other) => other.to_string(),
+    });
+    let colors = &ctx.brand.colors;
+    for color in [&mut style.color, &mut style.stroke, &mut style.box_color, &mut style.shadow_color] {
+        let named = match color.as_deref() {
+            Some("primary") => &colors.primary,
+            Some("accent") => &colors.accent,
+            Some("text") => &colors.text,
+            Some("background") => &colors.background,
+            _ => continue,
         };
-        (Content::Video { frames: read_frames(&file, &options)?.ahead(3), frame: None, shown: -1 }, (frame_width, frame_height))
-    } else {
-        let mut style = layer.style.clone().unwrap_or_default();
-        style.font = style.font.or_else(|| Some(ctx.brand.fonts.heading.clone()));
-        style.weight = style.weight.or(Some(Weight::Number(800.0)));
-        style.color = style.color.or_else(|| Some("#FFFFFF".into()));
-        style.shadow = Some(style.shadow.unwrap_or(12.0) * unit);
-        style.size = Some(style.size.unwrap_or(72.0) * unit);
-        style.align = Some("center".into());
-        for value in [&mut style.max_width, &mut style.stroke_width, &mut style.padding, &mut style.letter_spacing] {
-            *value = value.map(|v| v * unit);
-        }
-        let text = layer.text.clone().unwrap_or_default();
-        let measured = measure_text(&text, &style);
-        // Room around the text for its shadow and outline.
-        let margin = style.size.unwrap_or(72.0) + style.shadow.unwrap_or(0.0) * 3.0 + style.stroke_width.unwrap_or(0.0) * 2.0;
-        let bounds = Rect::from_xywh(
-            (-measured.width / 2.0 - margin) as f32,
-            (-measured.height / 2.0 - margin) as f32,
-            (measured.width + 2.0 * margin) as f32,
-            (measured.height + 2.0 * margin) as f32,
-        );
-        let mut recorder = skia_safe::PictureRecorder::new();
-        draw_text(recorder.begin_recording(bounds, false), &text, 0.0, -measured.height / 2.0, &style)?;
-        let recording = recorder.finish_recording_as_picture(Some(&bounds)).context("Could not lay out a text layer.")?;
-        (Content::Words(recording), (measured.width, measured.height))
-    };
-    Ok(Drawer { layer: layer.clone(), content, natural, start, length, track })
+        *color = Some(named.clone());
+    }
+    style.weight = style.weight.or(Some(Weight::Number(800.0)));
+    style.color = style.color.or_else(|| Some("#FFFFFF".into()));
+    style.shadow = Some(style.shadow.unwrap_or(12.0) * ctx.unit);
+    style.size = Some(style.size.unwrap_or(72.0) * ctx.unit);
+    style.align = Some("center".into());
+    for value in [&mut style.max_width, &mut style.stroke_width, &mut style.padding, &mut style.letter_spacing] {
+        *value = value.map(|v| v * ctx.unit);
+    }
+    style
 }
 
 impl Drawer {
-    // The layer is on screen at `scene_time` seconds into the scene (or film).
-    fn shows(&self, scene_time: f64) -> bool {
-        let t = scene_time - self.start;
-        t >= 0.0 && t < self.length
+    // Get a layer ready. scene_length: how long the scene (or film) is; first: the moment of it that is drawn first.
+    fn open(layer: &Layer, scene_length: f64, first: f64, clip: Option<ClipPlace>, ctx: &Ctx) -> Result<Drawer> {
+        let w = f64::from(ctx.width);
+        let start = layer.at.unwrap_or(0.0);
+        let length = layer.duration.unwrap_or(scene_length - start);
+        let track = match &layer.track {
+            Some(path) => {
+                let mut track: TrackFile = read_json_as(&path_from(&ctx.base, path))?;
+                if track.points.is_empty() {
+                    bail!("{path} has no points. Make it with: {CLI} look track <video> {path}");
+                }
+                track.points.sort_by(|a, b| a.time.total_cmp(&b.time));
+                Some(track)
+            }
+            None => None,
+        };
+        let mut drawer = Drawer { layer: layer.clone(), content: Content::Still(Picture::filled(1, 1, [0.0; 4])?), natural: (1.0, 1.0), start, length, track, clip };
+        let widest = most(layer, "width", layer.width.unwrap_or(0.3)) * w * most(layer, "scale", layer.scale.unwrap_or(1.0));
+        if let Some(image) = &layer.image {
+            let source = open_picture(&path_from(&ctx.base, image))?;
+            let drawn = source.pixels().any(|pixel| pixel.0[3] < 255);
+            let mut picture = Picture::from_frame(source.as_raw(), source.width(), source.height(), &Format::RGBA)?;
+            drawer.natural = (f64::from(source.width()), f64::from(source.height()));
+            // No bigger than it is ever shown.
+            let scale = widest / drawer.natural.0;
+            if scale < 1.0 {
+                let side = |n: u32| (js_round(f64::from(n) * scale) as u32).max(1);
+                picture = picture.resized(side(picture.width), side(picture.height))?;
+            }
+            drawer.content = Content::Picture { picture, drawn };
+        } else if let Some(clip) = &layer.video {
+            let file = path_from(&ctx.base, clip);
+            let details = clip_info(&file)?;
+            let frame_width = (js_round(layer.width.unwrap_or(0.3) * w / 2.0) * 2.0).max(2.0);
+            let frame_height = (js_round(frame_width * f64::from(details.height) / f64::from(details.width) / 2.0) * 2.0).max(2.0);
+            // Frames before the first moment that is drawn are left out (half a frame early: file times are rounded).
+            let skipped = ((first - start) * ctx.fps + 1e-6).floor().max(0.0);
+            let from = layer.from.unwrap_or(0.0) + if skipped > 0.0 { (skipped - 0.5) / ctx.fps } else { 0.0 };
+            let options = FrameOptions {
+                fps: Some(ctx.fps),
+                start: Some(from.min((details.duration - 1.5 / details.fps.max(1.0)).max(0.0))),
+                width: Some(frame_width as u32),
+                height: Some(frame_height as u32),
+                ..Default::default()
+            };
+            drawer.natural = (frame_width, frame_height);
+            drawer.content = Content::Video { frames: read_frames(&file, &options)?.ahead(3), picture: None, shown: skipped as i64 - 1 };
+        } else {
+            let style = words_style(layer, ctx);
+            let text = layer.text.clone().unwrap_or_default();
+            let measured = measure_text(&text, &style);
+            drawer.natural = (measured.width.max(1.0), measured.height.max(1.0));
+            // Draw the text around the middle of a canvas, `scale` times its size.
+            let write = |surface: &mut Surface, x: f64, y: f64, angle: f64, scale: f64| -> Result<Picture> {
+                let canvas = surface.canvas();
+                canvas.translate((x as f32, y as f32));
+                canvas.rotate(angle as f32, None);
+                canvas.scale((scale as f32, scale as f32));
+                if let Some(c) = layer.crop.filter(|c| *c != Crop::default()) {
+                    let (w, h) = (measured.width as f32, measured.height as f32);
+                    let shown = Rect::new(w * (c.left as f32 - 0.5), h * (c.top as f32 - 0.5), w * (0.5 - c.right as f32), h * (0.5 - c.bottom as f32));
+                    canvas.clip_rect(shown, None, true);
+                }
+                draw_text(canvas, &text, 0.0, -measured.height / 2.0, &style)?;
+                let pixels = surface.peek_pixels().context("Could not read a text layer.")?;
+                Picture::from_frame(pixels.bytes().context("Could not read a text layer.")?, pixels.width() as u32, pixels.height() as u32, &Format::SKIA)
+            };
+            if moves(layer) {
+                // Room around the text for its shadow and outline.
+                let margin = style.size.unwrap_or(72.0) + style.shadow.unwrap_or(0.0) * 3.0 + style.stroke_width.unwrap_or(0.0) * 2.0;
+                let (wide, high) = (measured.width + 2.0 * margin, measured.height + 2.0 * margin);
+                let scale = most(layer, "scale", layer.scale.unwrap_or(1.0)).clamp(0.05, 8192.0 / wide.max(high));
+                let mut surface = new_surface((wide * scale).ceil() as u32, (high * scale).ceil() as u32)?;
+                let (sw, sh) = (f64::from(surface.width()), f64::from(surface.height()));
+                let picture = write(&mut surface, sw / 2.0, sh / 2.0, 0.0, scale)?;
+                drawer.content = Content::Words { picture, room: (sw / scale / drawer.natural.0, sh / scale / drawer.natural.1) };
+            } else {
+                let spot = drawer.spot(start, ctx);
+                drawer.content = Content::Still(write(&mut new_surface(ctx.width, ctx.height)?, spot.x, spot.y, spot.angle, spot.width / drawer.natural.0)?);
+            }
+        }
+        Ok(drawer)
     }
 
-    // Draw the layer at `scene_time` seconds into the scene (or film).
-    fn draw(&mut self, canvas: &skia_safe::Canvas, scene_time: f64, ctx: &Ctx, clip: Option<&ClipPlace>) -> Result<()> {
-        if !self.shows(scene_time) {
-            return Ok(());
-        }
+    // The layer is on screen at `time` seconds into the scene (or film).
+    fn shows(&self, time: f64) -> bool {
+        let t = time - self.start;
+        t >= -1e-9 && t < self.length - 1e-9
+    }
+
+    // Where it is at `time` seconds into the scene (or film).
+    fn spot(&self, time: f64, ctx: &Ctx) -> Spot {
         let layer = &self.layer;
-        let t = scene_time - self.start;
+        let t = time - self.start;
         let (big_w, big_h) = (f64::from(ctx.width), f64::from(ctx.height));
         let keys = &layer.keys;
         // Size: pictures and videos by width (a fraction of the frame), text by its own size.
@@ -1994,7 +2191,8 @@ impl Drawer {
         let mut x = value_at(keys, "x", t, layer.x.unwrap_or(centre)) * big_w;
         let mut y = value_at(keys, "y", t, layer.y.unwrap_or(centre)) * big_h;
         if let Some(track) = &self.track {
-            let found = tracked_box(track, clip.map_or(scene_time, |c| c.from + scene_time * c.speed), ctx, clip.and_then(|c| c.fit.as_deref()));
+            let clip = self.clip.as_ref();
+            let found = tracked_box(track, clip.map_or(time, |c| c.from + time * c.speed), ctx, clip.and_then(|c| c.fit.as_deref()));
             x += found.x + found.width / 2.0;
             y += match layer.anchor.as_deref().unwrap_or("top") {
                 "top" => found.y - height / 2.0 - big_h * 0.02,
@@ -2002,114 +2200,488 @@ impl Drawer {
                 _ => found.y + found.height / 2.0,
             };
         }
-        let mut opacity = value_at(keys, "opacity", t, layer.opacity.unwrap_or(1.0));
-        if let Some(fade_in) = layer.fade_in.filter(|f| *f != 0.0) {
-            opacity *= (t / fade_in).min(1.0);
+        Spot { x, y, width, height, angle: value_at(keys, "rotate", t, layer.rotate.unwrap_or(0.0)) }
+    }
+
+    // The places it goes through while the shutter is open: one when it (almost) stands still.
+    fn spots(&self, time: f64, ctx: &Ctx) -> Vec<Spot> {
+        let now = self.spot(time, ctx);
+        if ctx.shutter <= 0.0 || !moves(&self.layer) {
+            return vec![now];
         }
-        if let Some(fade_out) = layer.fade_out.filter(|f| *f != 0.0) {
-            opacity *= ((self.length - t) / fade_out).min(1.0);
+        let half = ctx.shutter / ctx.fps / 2.0;
+        let end = self.start + self.length;
+        let moment = |part: f64| self.spot((time - half + 2.0 * half * part).clamp(self.start, end), ctx);
+        let (a, b) = (moment(0.0), moment(1.0));
+        let reach = b.width.max(b.height) / 2.0;
+        let far = (a.x - b.x).hypot(a.y - b.y) + (a.width - b.width).abs().max((a.height - b.height).abs()) / 2.0 + (a.angle - b.angle).abs().to_radians() * reach;
+        // A jump (two keys at one moment) is a cut, not a move.
+        if far < 1.0 || far > 0.25 * f64::from(ctx.width.max(ctx.height)) {
+            return vec![now];
+        }
+        let count = (far / 1.5).ceil().clamp(2.0, 48.0) as usize;
+        (0..count).map(|k| moment((k as f64 + 0.5) / count as f64)).collect()
+    }
+
+    // Draw the layer at `time` seconds into the scene (or film).
+    fn draw(&mut self, under: Picture, time: f64, ctx: &Ctx) -> Result<Picture> {
+        if !self.shows(time) {
+            return Ok(under);
+        }
+        let t = time - self.start;
+        let mut opacity = value_at(&self.layer.keys, "opacity", t, self.layer.opacity.unwrap_or(1.0));
+        if let Some(fade_in) = self.layer.fade_in.filter(|f| *f != 0.0) {
+            opacity *= (t / fade_in).clamp(0.0, 1.0);
+        }
+        if let Some(fade_out) = self.layer.fade_out.filter(|f| *f != 0.0) {
+            opacity *= ((self.length - t) / fade_out).clamp(0.0, 1.0);
         }
         // A video layer moves on even while it is see-through, so it stays in time.
-        if let Content::Video { frames, frame, shown } = &mut self.content {
+        if let Content::Video { frames, picture, shown } = &mut self.content {
             let wanted = (t * ctx.fps + 1e-6).floor() as i64;
             while *shown < wanted {
                 let Some(next) = frames.next().transpose()? else { break };
-                let info = skia_safe::ImageInfo::new((next.width as i32, next.height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
-                *frame = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&next.pixels), next.width as usize * 4);
-                frames.recycle(next.pixels);
                 *shown += 1;
+                if *shown == wanted || picture.is_none() {
+                    *picture = Some(Picture::from_frame(&next.pixels, next.width, next.height, &Format::RGBA)?);
+                }
+                frames.recycle(next.pixels);
             }
         }
         if opacity <= 0.0 {
-            return Ok(());
+            return Ok(under);
         }
-        let mut paint = Paint::default();
-        paint.set_anti_alias(true);
-        paint.set_alpha_f(opacity.min(1.0) as f32);
-        paint.set_blend_mode(blend(layer.blend.as_deref().unwrap_or("normal")).unwrap_or(BlendMode::SrcOver));
-        canvas.save();
-        canvas.translate((x as f32, y as f32));
-        canvas.rotate(value_at(keys, "rotate", t, layer.rotate.unwrap_or(0.0)) as f32, None);
-        let place = Rect::from_xywh((-width / 2.0) as f32, (-height / 2.0) as f32, width as f32, height as f32);
-        if let Some(c) = layer.crop.filter(|c| *c != Crop::default()) {
-            let (w, h) = (place.width(), place.height());
-            let shown = Rect::new(place.left + w * c.left as f32, place.top + h * c.top as f32, place.right - w * c.right as f32, place.bottom - h * c.bottom as f32);
-            canvas.clip_rect(shown, None, true);
-        }
-        let smooth = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
-        match &self.content {
-            Content::Picture(picture) | Content::Video { frame: Some(picture), .. } => {
-                canvas.draw_image_rect_with_sampling_options(picture, None, place, smooth, &paint);
+        let (picture, room, drawn) = match &self.content {
+            Content::Still(picture) => {
+                let layer = gpu::Layer { opacity: opacity.min(1.0) as f32, ..whole(picture, self.blend(true)) };
+                return gpu::compose(under, &[layer]);
             }
-            Content::Video { frame: None, .. } => {}
-            Content::Words(recording) => {
-                // The text is see-through and blended as a whole (Skia draws the recording into a layer its size).
-                let factor = (width / self.natural.0.max(1e-9)) as f32;
-                let matrix = skia_safe::Matrix::scale((factor, factor));
-                canvas.draw_picture(recording, Some(&matrix), Some(&paint));
-            }
+            Content::Picture { picture, drawn } => (picture, (1.0, 1.0), *drawn),
+            Content::Video { picture: Some(picture), .. } => (picture, (1.0, 1.0), false),
+            Content::Video { picture: None, .. } => return Ok(under),
+            Content::Words { picture, room } => (picture, *room, true),
+        };
+        let mut spots = self.spots(time, ctx);
+        // What stands still sits on whole pixels: sharp.
+        if !moves(&self.layer) && spots[0].angle == 0.0 {
+            let spot = &mut spots[0];
+            let (left, top) = ((spot.x - spot.width / 2.0).round(), (spot.y - spot.height / 2.0).round());
+            (spot.width, spot.height) = (spot.width.round().max(1.0), spot.height.round().max(1.0));
+            (spot.x, spot.y) = (left + spot.width / 2.0, top + spot.height / 2.0);
         }
-        canvas.restore();
-        Ok(())
+        // Text is already cut where it was drawn.
+        let crop = self.layer.crop.filter(|_| !matches!(self.content, Content::Words { .. })).unwrap_or_default();
+        let part = [crop.left as f32, crop.top as f32, (1.0 - crop.left - crop.right) as f32, (1.0 - crop.top - crop.bottom) as f32];
+        let places = spots.iter().map(|s| {
+            let place = Place::around(s.x as f32, s.y as f32, (s.width * room.0) as f32, (s.height * room.1) as f32, s.angle as f32);
+            // The part that is shown stays where it was.
+            let row = |[a, b, c]: [f32; 3]| [a * part[2], b * part[3], a * part[0] + b * part[1] + c];
+            Place { matrix: place.matrix.map(row) }
+        });
+        let layer = gpu::Layer { places: places.collect(), crop: part, opacity: opacity.min(1.0) as f32, ..gpu::Layer { blend: self.blend(drawn), ..gpu::Layer::new(picture, Place::rect(0.0, 0.0, 1.0, 1.0)) } };
+        gpu::compose(under, &[layer])
+    }
+
+    // How it mixes with what is under it.
+    fn blend(&self, drawn: bool) -> Blend {
+        match self.layer.blend.as_deref().and_then(Blend::named).unwrap_or(Blend::Normal) {
+            Blend::Normal if drawn => Blend::Drawn,
+            blend => blend,
+        }
     }
 }
 
-// Draw the layers that are on screen straight into a video frame (shared's draw_on_frame: no copies of an opaque frame).
-fn draw_layers(pixels: &mut [u8], drawers: &mut [Drawer], time: f64, ctx: &Ctx, clip: Option<&ClipPlace>) -> Result<()> {
-    let mut drawn = Ok(());
-    draw_on_frame(pixels, ctx.width, ctx.height, |canvas| {
-        drawn = drawers.iter_mut().try_for_each(|drawer| drawer.draw(canvas, time, ctx, clip));
-    })?;
-    drawn
+// ---------- Transitions ----------
+
+// joEdit's own transitions (TRANSITIONS), with ffmpeg's names for them. Moves start and stop gently and are blurred as
+// a camera would; fades mix light, as two films printed over each other.
+struct Transition {
+    shader: Shader,
+    kind: usize,
 }
 
-// Draw layers and run GPU effects on every frame of a source, then encode it with `sound` (a sound file, or none).
-// last: the finished picture (final quality); else a working copy. clip: the scene's video (start and fit), so
-// tracked layers line up with it.
-#[allow(clippy::too_many_arguments)]
-fn frame_pass(
-    source: &Source,
-    output: &str,
-    sound: Option<&str>,
+impl Transition {
+    fn new(name: &str) -> Result<Transition> {
+        let kind = TRANSITIONS.iter().position(|known| *known == name).with_context(|| format!("Unknown transition \"{name}\"."))?;
+        Ok(Transition { shader: Shader::wgsl("transition", TRANSITION, &["from_", "to_"], &[("kind", "int"), ("progress", "float"), ("open", "float")])?, kind })
+    }
+
+    // progress: 0 is all `from`, 1 all `to`; step: how far it goes in one frame.
+    fn draw(&self, from: &Picture, to: &Picture, progress: f64, step: f64, ctx: &Ctx) -> Result<Picture> {
+        self.shader.draw(from.width, from.height, &[from, to], &[("kind", &[self.kind as f32]), ("progress", &[progress as f32]), ("open", &[(step * ctx.shutter) as f32])])
+    }
+}
+
+// Enough of a transition's shader for each kind, in the order of TRANSITIONS.
+const TRANSITION: &str = "
+fn random(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715)))); }
+fn hash(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(12.9898, 78.233))) * 43758.5453); }
+fn A(uv: vec2f) -> vec4f { return see(from_, uv); }
+fn B(uv: vec2f) -> vec4f { return see(to_, uv); }
+fn inside(uv: vec2f) -> bool { return all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0)); }
+// The new picture where `at` (0 to 1) has been reached, with a soft edge this wide.
+fn sweep(uv: vec2f, at: f32, p: f32, soft: f32) -> vec4f {
+  return mix(A(uv), B(uv), smoothstep(-soft, 0.0, p * (1.0 + soft) - soft - at + 0.0001));
+}
+// Both pictures on one strip that moves by `way` (in frames).
+fn slide(uv: vec2f, way: vec2f, p: f32) -> vec4f {
+  let at = uv - way * p;
+  if (inside(at)) { return A(at); }
+  return B(at + way);
+}
+fn moment(uv: vec2f, p: f32) -> vec4f {
+  let size = n.resolution;
+  let middle = uv - 0.5;
+  let round_ = length(middle * size) / length(size * 0.5);
+  switch (n.kind) {
+    case 1, 2: { // fadeblack, fadewhite
+      let through = vec4f(vec3f(select(1.0, 0.0, n.kind == 1)), 1.0);
+      return mix(mix(A(uv), through, smoothstep(0.0, 0.5, p)), B(uv), smoothstep(0.5, 1.0, p));
+    }
+    case 3: { let at = hash(floor(uv * size / max(size.y / 540.0, 1.0))); return mix(A(uv), B(uv), smoothstep(at - 0.06, at + 0.06, p * 1.12 - 0.06)); } // dissolve
+    case 4: { return sweep(uv, 1.0 - uv.x, p, 0.002); }  // wipeleft
+    case 5: { return sweep(uv, uv.x, p, 0.002); }
+    case 6: { return sweep(uv, 1.0 - uv.y, p, 0.002); }
+    case 7: { return sweep(uv, uv.y, p, 0.002); }
+    case 8: { return slide(uv, vec2f(-1.0, 0.0), p); }   // slideleft
+    case 9: { return slide(uv, vec2f(1.0, 0.0), p); }
+    case 10: { return slide(uv, vec2f(0.0, -1.0), p); }
+    case 11: { return slide(uv, vec2f(0.0, 1.0), p); }
+    case 12: { return sweep(uv, 1.0 - uv.x, p, 0.6); }   // smoothleft
+    case 13: { return sweep(uv, uv.x, p, 0.6); }
+    case 14: { return sweep(uv, 1.0 - uv.y, p, 0.6); }
+    case 15: { return sweep(uv, uv.y, p, 0.6); }
+    case 16: { return sweep(uv, round_, p, 0.05); }      // circleopen
+    case 17: { return sweep(uv, 1.0 - round_, p, 0.05); }
+    case 18: { // circlecrop
+      let hole = abs(1.0 - 2.0 * p);
+      let shown = select(B(uv), A(uv), p < 0.5);
+      return mix(vec4f(0.0, 0.0, 0.0, 1.0), shown, 1.0 - smoothstep(hole - 0.004, hole, round_));
+    }
+    case 19: { // rectcrop
+      let hole = abs(1.0 - 2.0 * p);
+      return select(vec4f(0.0, 0.0, 0.0, 1.0), select(B(uv), A(uv), p < 0.5), all(abs(middle) * 2.0 < vec2f(hole)));
+    }
+    case 20: { return sweep(uv, 0.5 - atan2(middle.x * size.x, middle.y * size.y) / 6.2831853, p, 0.02); } // radial
+    case 21: { // pixelize
+      let cell = max(ceil(min(p, 1.0 - p) * 25.0) / 25.0 * min(size.x, size.y) * 0.1, 1.0);
+      let at = (floor((uv - 0.5) * size / cell) + 0.5) * cell / size + 0.5;
+      return mix(A(at), B(at), smoothstep(0.3, 0.7, p));
+    }
+    case 22: { // zoomin
+      let near = 1.0 - 0.75 * smoothstep(0.0, 1.0, p);
+      return mix(A(0.5 + middle * near), B(0.5 + middle * (1.0 + 0.12 * (1.0 - p))), smoothstep(0.35, 0.8, p));
+    }
+    case 23: { // hblur
+      let wide = 0.25 * sin(3.14159265 * p);
+      var sum = vec4f(0.0);
+      let shift = random(uv * size);
+      for (var i = 0; i < 24; i++) {
+        let at = clamp(uv + vec2f(((f32(i) + shift) / 24.0 - 0.5) * wide, 0.0), vec2f(0.0), vec2f(1.0));
+        sum += mix(A(at), B(at), p);
+      }
+      return sum / 24.0;
+    }
+    case 24: { let far = distance(toDisplay(A(uv).rgb), toDisplay(B(uv).rgb)) / 1.732; return mix(mix(A(uv), B(uv), smoothstep(far - 0.1, far, p)), B(uv), p); } // distance
+    case 25: { let at = vec2f(uv.x, 0.5 + middle.y / max(1.0 - p, 0.0001)); if (inside(at)) { return A(at); } return B(uv); } // squeezeh
+    case 26: { let at = vec2f(0.5 + middle.x / max(1.0 - p, 0.0001), uv.y); if (inside(at)) { return A(at); } return B(uv); }
+    case 27: { return sweep(uv, 1.0 - (uv.x + uv.y) * 0.5, p, 0.4); }  // diagtl: towards the top left
+    case 28: { return sweep(uv, (uv.x + uv.y) * 0.5, p, 0.4); }
+    case 29: { return mix(A(uv), B(uv), step(fract(uv.x * 10.0), clamp(p * 2.0 - (1.0 - uv.x), 0.0, 1.0))); }  // hlslice
+    case 30: { return mix(A(uv), B(uv), step(fract((1.0 - uv.x) * 10.0), clamp(p * 2.0 - uv.x, 0.0, 1.0))); }
+    case 31: { let at = uv - vec2f(1.0 - p, 0.0); if (at.x >= 0.0) { return B(at); } return A(uv); }  // coverleft
+    case 32: { let at = uv + vec2f(1.0 - p, 0.0); if (at.x <= 1.0) { return B(at); } return A(uv); }
+    case 33: { let at = uv + vec2f(p, 0.0); if (at.x <= 1.0) { return A(at); } return B(uv); }         // revealleft
+    case 34: { let at = uv - vec2f(p, 0.0); if (at.x >= 0.0) { return A(at); } return B(uv); }
+    default: { return mix(A(uv), B(uv), p); }
+  }
+}
+fn eased(p: f32) -> f32 { return p * p * p * (p * (p * 6.0 - 15.0) + 10.0); }
+fn shade(uv: vec2f) -> vec4f {
+  // A fade is even; what moves starts and stops gently.
+  let still = n.kind <= 3 || n.kind == 21 || n.kind == 23 || n.kind == 24;
+  if (still) { return moment(uv, n.progress); }
+  let shift = random(uv * n.resolution);
+  var sum = vec4f(0.0);
+  for (var i = 0; i < 16; i++) {
+    let p = n.progress + n.open * ((f32(i) + shift) / 16.0 - 0.5);
+    sum += moment(uv, eased(clamp(p, 0.0, 1.0)));
+  }
+  return sum / 16.0;
+}";
+
+// A cut's transition, ready to draw: joEdit's own, or one of fx's.
+enum Crossing {
+    Own(Transition),
+    Fx(fx::TransitionShader),
+}
+
+fn open_crossing(cut: &Cut) -> Result<Crossing> {
+    if is_gpu_transition(&cut.kind) {
+        return Ok(Crossing::Fx(fx::prepare_transition(&cut.kind, &fx::parse_set(cut.set.as_deref().unwrap_or(""))?)?));
+    }
+    Ok(Crossing::Own(Transition::new(&cut.kind)?))
+}
+
+// ---------- A scene, frame by frame ----------
+
+// A chain of fx effects over a scene or the film.
+struct Effecting {
+    steps: Vec<fx::Step>,
+    spec: Fx,
     length: f64,
-    ctx: &Ctx,
-    layers: &[Layer],
-    effects: Option<&Fx>,
-    clip: Option<&ClipPlace>,
-    last: bool,
-) -> Result<()> {
-    let (width, height) = (ctx.width, ctx.height);
-    let mut drawers = layers.iter().map(|layer| prepare_layer(layer, length, ctx)).collect::<Result<Vec<_>>>()?;
-    let steps = match effects {
-        Some(effects) => {
-            let lut = effects.lut.as_ref().map(|lut| path_from(&ctx.base, lut));
-            fx::prepare_effects(&fx_names(effects, &ctx.base), &fx_settings(effects, ctx)?, lut.as_deref())?
+}
+
+impl Effecting {
+    fn open(spec: &Option<FxSpec>, length: f64, ctx: &Ctx) -> Result<Option<Effecting>> {
+        let Some(spec) = fx_of(spec) else { return Ok(None) };
+        let lut = spec.lut.as_ref().map(|lut| path_from(&ctx.base, lut));
+        let steps = fx::prepare_effects(&fx_names(&spec, &ctx.base), &fx_settings(&spec, ctx)?, lut.as_deref())?;
+        Ok(Some(Effecting { steps, spec, length }))
+    }
+
+    fn draw(&self, picture: Picture, time: f64) -> Result<Picture> {
+        let amount = value_at(&self.spec.keys, "amount", time, self.spec.amount.unwrap_or(1.0));
+        fx::run_effects(&picture, &self.steps, fx::Moment { time, progress: (time / self.length).min(1.0), amount: Some(amount) })
+    }
+}
+
+// A scene being drawn: its picture, its look, and what lies on it.
+struct Stage<'a> {
+    scene: &'a Scene,
+    shot: Shot,
+    look: Option<LookPainter>,
+    texts: Vec<Option<Drawing>>, // each opens when it first shows
+    layers: Vec<Drawer>,
+    effects: Option<Effecting>,
+}
+
+impl<'a> Stage<'a> {
+    fn open<'scope>(threads: Threads<'scope, 'a>, movie: &'a Movie, n: usize, skip: i64, part: usize, plan: &'a Plan, ctx: &'a Ctx) -> Result<Stage<'a>> {
+        let scene = &movie.scenes[n];
+        let length = plan.counts[n] as f64 / ctx.fps;
+        let clip = || scene.video.as_ref().map(|_| ClipPlace { from: scene.from.unwrap_or(0.0), speed: scene.speed.unwrap_or(1.0), fit: scene.fit.clone() });
+        Ok(Stage {
+            scene,
+            shot: open_shot(threads, movie, n, skip, part, plan, ctx)?,
+            look: scene_look(scene, ctx)?.map(|look| look.prepare(ctx.unit)).transpose()?,
+            texts: scene.text.iter().flatten().map(|_| None).collect(),
+            layers: scene.layers.iter().flatten().map(|layer| Drawer::open(layer, length, skip as f64 / ctx.fps, clip(), ctx)).collect::<Result<_>>()?,
+            effects: Effecting::open(&scene.fx, length, ctx)?,
+        })
+    }
+
+    // The scene's frame n. Frames are asked for in order.
+    fn at<'scope>(&mut self, threads: Threads<'scope, 'a>, n: i64, ctx: &'a Ctx) -> Result<Picture> {
+        let time = n as f64 / ctx.fps;
+        let mut picture = match &mut self.shot {
+            Shot::Plain(picture) => picture.clone(),
+            Shot::Footage(footage) => footage.at(n, ctx)?,
+            Shot::Still(still) => still.at(n, ctx)?,
+            Shot::Parallax(parallax, count) => parallax.at(n as f64 / *count as f64)?,
+            Shot::Drawing(drawing) => drawing.at(n)?.context("A scene drew nothing.")?.clone(),
+        };
+        let graded = self.look.as_ref().filter(|_| is_footage(self.scene));
+        if let Some(look) = graded {
+            picture = look.draw(&picture, n as u64)?;
         }
-        None => Vec::new(),
-    };
-    let writer = writer_args(output, ctx, sound, length, last);
-    pipe_frames(source, &writer, length, ctx, |mut pixels, time| {
-        // Video layers step along with every frame, so they are drawn (or stepped) whenever any layer is on.
-        if drawers.iter().any(|drawer| drawer.shows(time)) {
-            draw_layers(&mut pixels, &mut drawers, time, ctx, clip)?;
+        for (overlay, drawing) in self.scene.text.iter().flatten().zip(&mut self.texts) {
+            let first = (overlay.at.unwrap_or(0.0) * ctx.fps - 1e-6).ceil() as i64;
+            let duration = overlay.duration.unwrap_or(DEFAULT_DURATION);
+            if n < first || n >= first + js_round(duration * ctx.fps).max(1.0) as i64 {
+                *drawing = None;
+                continue;
+            }
+            if drawing.is_none() {
+                let options = template_options(&overlay.text, &overlay.subtitle, duration, true, ctx);
+                let layout = layout_at(&overlay.layout, ctx);
+                let title = overlay.style.as_deref() == Some("title");
+                *drawing = Some(Drawing::start(threads, n - first, ctx, move |each| {
+                    let drawn = if title { graphics::title_frames(&options, &layout, each) } else { graphics::lower_third_frames(&options, &layout, each) };
+                    drawn.map(|_| ())
+                })?);
+            }
+            if let Some(words) = drawing.as_mut().and_then(|drawing| drawing.at(n - first).transpose()).transpose()? {
+                picture = gpu::compose(picture, &[whole(words, Blend::Drawn)])?;
+            }
         }
-        if let Some(effects) = effects.filter(|_| !steps.is_empty()) {
-            let amount = value_at(&effects.keys, "amount", time, effects.amount.unwrap_or(1.0));
-            let moment = fx::Moment { time, progress: (time / length).min(1.0), amount: Some(amount) };
-            pixels = fx::effect_frame(pixels, width, height, &steps, moment)?;
+        if let Some(look) = self.look.as_ref().filter(|_| graded.is_none()) {
+            picture = look.draw(&picture, n as u64)?;
         }
-        Ok(pixels)
+        for layer in &mut self.layers {
+            picture = layer.draw(picture, time, ctx)?;
+        }
+        if let Some(effects) = &self.effects {
+            picture = effects.draw(picture, time)?;
+        }
+        Ok(picture)
+    }
+}
+
+// ---------- A part of the film ----------
+
+// Compose part n of the film and encode it.
+fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, output: &str, ctx: &Ctx) -> Result<()> {
+    let frames = plan.part(n);
+    let count = frames.end - frames.start;
+    let (done, to_encode) = mpsc::sync_channel::<Vec<u8>>(3);
+    let (spare_out, spare) = mpsc::channel::<Vec<u8>>();
+    let failed = AtomicBool::new(false);
+    let args = writer_args(output, count, ctx);
+    std::thread::scope(|threads| {
+        let failed = &failed;
+        let encoder = threads.spawn(move || write_frames(&args, count, to_encode, spare_out, failed));
+        let drawn = (|| -> Result<()> {
+            // One frame on its way is enough: several parts draw at once, and more would only hold more memory.
+            let mut reader = Reader::new(ctx.width, ctx.height, &Format::video(ctx.codec.packing(), Colour::VIDEO), 1)?;
+            let film_length = plan.total as f64 / ctx.fps;
+            let mut stages: HashMap<usize, Stage> = HashMap::new();
+            let mut crossings: HashMap<usize, Crossing> = HashMap::new();
+            let mut captions = words.painters(ctx)?;
+            let mut said: Vec<(Option<Picture>, Option<f64>)> = captions.iter().map(|_| (None, None)).collect();
+            let from = frames.start as f64 / ctx.fps;
+            let mut layers = movie.layers.iter().flatten().filter(|layer| layer.at.unwrap_or(0.0) < frames.end as f64 / ctx.fps && layer.duration.is_none_or(|d| layer.at.unwrap_or(0.0) + d > from));
+            let mut layers = layers.by_ref().map(|layer| Drawer::open(layer, film_length, from, None, ctx)).collect::<Result<Vec<_>>>()?;
+            let effects = Effecting::open(&movie.fx, film_length, ctx)?;
+            for frame in frames.clone() {
+                let time = frame as f64 / ctx.fps;
+                // The scenes on screen, each over the ones before it.
+                let mut film: Option<Picture> = None;
+                for scene in plan.scenes(&(frame..frame + 1)) {
+                    let at = frame - plan.starts[scene];
+                    let stage = match stages.entry(scene) {
+                        Entry::Occupied(open) => open.into_mut(),
+                        Entry::Vacant(place) => place.insert(Stage::open(threads, movie, scene, at, n, plan, ctx)?),
+                    };
+                    let picture = stage.at(threads, at, ctx)?;
+                    film = Some(match (film, &plan.cuts[scene]) {
+                        (Some(under), Some((cut, long))) if at < *long => {
+                            let crossing = match crossings.entry(scene) {
+                                Entry::Occupied(open) => open.into_mut(),
+                                Entry::Vacant(place) => place.insert(open_crossing(cut)?),
+                            };
+                            let progress = (at as f64 + 0.5) / *long as f64;
+                            match crossing {
+                                Crossing::Own(own) => own.draw(&under, &picture, progress, 1.0 / *long as f64, ctx)?,
+                                Crossing::Fx(shader) => fx::run_transition(shader, &under, &picture, progress)?,
+                            }
+                        }
+                        _ => picture,
+                    });
+                }
+                stages.retain(|scene, _| plan.starts[*scene] + plan.counts[*scene] > frame + 1);
+                let mut picture = video::letterboxed(film.context("A moment of the film has no scene.")?, ctx.effects.frame())?;
+                for (painter, (shown, before)) in captions.iter_mut().zip(&mut said) {
+                    match painter.at(time, *before)? {
+                        CaptionPicture::Nothing => *shown = None,
+                        CaptionPicture::Same => {}
+                        CaptionPicture::New(pixels) => *shown = Some(Picture::from_frame(pixels, ctx.width, ctx.height, &Format::SKIA)?),
+                    }
+                    *before = Some(time);
+                    if let Some(caption) = shown {
+                        picture = gpu::compose(picture, &[whole(caption, Blend::Drawn)])?;
+                    }
+                }
+                for layer in &mut layers {
+                    picture = layer.draw(picture, time, ctx)?;
+                }
+                if let Some(effects) = &effects {
+                    picture = effects.draw(picture, time)?;
+                }
+                if let Ok(used) = spare.try_recv() {
+                    reader.recycle(used);
+                }
+                if let Some(bytes) = reader.read(&picture)?
+                    && done.send(bytes).is_err()
+                {
+                    return Ok(()); // the encoder stopped: its error says why
+                }
+            }
+            while let Some(bytes) = reader.last()? {
+                if done.send(bytes).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        failed.store(drawn.is_err(), Ordering::Relaxed);
+        drop(done);
+        let written = encoder.join().unwrap_or_else(|_| Err(anyhow!("The encoder thread failed.")));
+        drawn.and(written)
     })
 }
 
-// ---------- Joining, sound and finishing ----------
-
-// The scenes joined, as ffmpeg filter graphs over the scene files: the picture ends in [joined], the sound in [sound].
-struct Joined {
-    inputs: Vec<String>,
-    picture: Vec<String>, // filter graphs
-    sound: String,
+// How many parts are made at the same time: each keeps an encoder and the decoders busy, the graphics chip is shared.
+fn parts_at_once() -> usize {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    (cores / 4).clamp(1, 4)
 }
+
+// Make every part of the film that is not in the cache yet, a few at the same time. Answers the parts' files in order,
+// and how many were there already.
+fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &CaptionWords, ctx: &Ctx) -> Result<(Vec<String>, usize)> {
+    let files: Vec<Option<String>> = keys.iter().map(|key| key.as_ref().map(|key| ctx.cache_file(&format!("part-{key}.{}", ctx.codec.extension())))).collect();
+    let mut cached = 0;
+    let mut wanted = Vec::new();
+    for (n, file) in files.iter().enumerate() {
+        match file {
+            Some(file) if !Path::new(file).exists() => wanted.push((n, file)),
+            Some(file) => {
+                touch(file)?;
+                cached += 1;
+            }
+            None => cached += 1, // two transitions in a row leave nothing of its own
+        }
+    }
+    let count = movie.scenes.len();
+    let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(cached));
+    let trouble: Mutex<Option<(usize, Error)>> = Mutex::new(None);
+    if cached > 0 {
+        job_progress(&format!("movie: {cached}/{count} scenes ready"));
+    }
+    std::thread::scope(|scope| -> Result<()> {
+        for _ in 0..parts_at_once().min(wanted.len()) {
+            // A big stack, like the main thread's: text is laid out here.
+            std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, || {
+                while let Some((n, file)) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if trouble.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+                        break;
+                    }
+                    // Encoded under a temporary name first, so an interrupted render leaves no broken file in the cache.
+                    let partial = ctx.temp_file(&format!("part-{n}.{}", ctx.codec.extension()));
+                    let made = render_part(movie, *n, plan, words, &partial, ctx).and_then(|()| move_file(&partial, file));
+                    if let Err(error) = made {
+                        // The first scene that failed is the one to tell about.
+                        let mut trouble = trouble.lock().unwrap_or_else(PoisonError::into_inner);
+                        if trouble.as_ref().is_none_or(|(first, _)| n < first) {
+                            *trouble = Some((*n, error));
+                        }
+                        break;
+                    }
+                    job_progress(&format!("movie: {}/{count} scenes ready", done.fetch_add(1, Ordering::Relaxed) + 1));
+                }
+            })?;
+        }
+        Ok(())
+    })?;
+    if let Some((_, error)) = trouble.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        return Err(error);
+    }
+    Ok((files.into_iter().flatten().collect(), cached))
+}
+
+// The parts one after another in one file, copied as they are.
+fn join_parts(files: &[String], output: &str, ctx: &Ctx) -> Result<()> {
+    if let [only] = files {
+        fs::copy(only, output)?;
+        return Ok(());
+    }
+    let list = ctx.temp_file("parts.txt");
+    fs::write(&list, files.iter().map(|file| concat_line(file)).collect::<Vec<_>>().join("\n"))?;
+    ffmpeg(&strings!["-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output])
+}
+
+// ---------- Joining, sound and finishing ----------
 
 // When each scene starts in the film (transitions overlap the scene before).
 fn scene_starts(movie: &Movie, lengths: &[f64]) -> Vec<f64> {
@@ -2125,106 +2697,53 @@ fn scene_starts(movie: &Movie, lengths: &[f64]) -> Vec<f64> {
     starts
 }
 
-// A GPU transition's overlap clip: the end of one scene blending into the start of the next, cached like scenes. Both scenes are read on threads of their own while the GPU blends.
-fn overlap_clip(n: usize, files: &[String], lengths: &[f64], cut: &Cut, ctx: &Ctx) -> Result<String> {
-    let duration = cut.duration; // whole frames (transitions_on_frames)
-    let head = lengths[n - 1] - duration;
-    let name = |file: &String| Path::new(file).file_name().map(path_string).unwrap_or_default();
-    let recipe = json!({
-        "from": name(&files[n - 1]), "to": name(&files[n]), "head": head, "duration": duration, "cut": cut,
-        "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "draft": ctx.draft, "CACHE_VERSION": CACHE_VERSION,
-    });
-    let output = ctx.cache_file(&format!("overlap-{}.mkv", fingerprint(json_text(&recipe))));
-    if Path::new(&output).exists() {
-        return Ok(output);
-    }
-    let side = |file: &str, start: f64| Source {
-        // Half a frame early: a scene's times are in whole milliseconds, so its frame can be a hair before `start`.
-        inputs: strings!["-ss", num(round_to((start - 0.5 / ctx.fps).max(0.0), 4)), "-t", num(round_to(duration, 4)), "-i", file],
-        graphs: vec!["[0:v]null[v]".into()],
-        cwd: None,
-    };
-    let (first, second) = (side(&files[n - 1], head), side(&files[n], 0.0));
-    let shader = fx::prepare_transition(&cut.kind, &fx::parse_set(cut.set.as_deref().unwrap_or(""))?)?;
-    let partial = ctx.temp_file(&format!("overlap-{n}.mkv"));
-    let writer = writer_args(&partial, ctx, None, duration, false);
-    let count = frame_count(duration, ctx.fps);
-    let size = (ctx.width, ctx.height);
-    // The second scene's frames come in on their own thread; the first scene's frames drive the pipe.
-    let (later_in, later) = mpsc::sync_channel::<Result<Vec<u8>>>(3);
-    let (_, spare) = mpsc::channel::<Vec<u8>>();
-    std::thread::scope(|scope| {
-        let reader = scope.spawn(move || read_source(&second, size, count, later_in, spare));
-        let mut held: (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
-        let mut index = 0;
-        let result = pipe_frames(&first, &writer, duration, ctx, |from, _| {
-            if let Ok(to) = later.recv() {
-                held.1 = Some(to?);
+// The scenes' own sound as one file: video scenes as they sound, silence for the others, crossfading where the picture
+// has a transition. Kept in the cache.
+fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut graph = String::new();
+    let mut recipe = Vec::new();
+    let mut inputs = 0;
+    for (n, (scene, long)) in movie.scenes.iter().zip(lengths).enumerate() {
+        let clip = scene.video.as_ref().filter(|_| scene.volume != Some(0.0)).map(|clip| path_from(&ctx.base, clip));
+        let heard = match clip {
+            Some(clip) if clip_info(&clip)?.has_audio => {
+                let speed = scene.speed.unwrap_or(1.0);
+                let (from, volume) = (scene.from.unwrap_or(0.0), scene.volume.unwrap_or(1.0));
+                let reads = footage_read(scene, *long);
+                recipe.push(json!([file_stamp("", &clip)?, from, reads, speed, volume]));
+                args.extend(strings!["-ss", num(from), "-t", num(round_to(reads, 4)), "-i", clip]);
+                inputs += 1;
+                format!("[{}:a:0]{}{AUDIO_FORMAT},volume={},apad", inputs - 1, tempo_filter(speed), num(volume))
             }
-            held.0 = Some(from);
-            let progress = (index as f64 + 0.5) / count as f64;
-            index += 1;
-            let (Some(a), Some(b)) = (&held.0, &held.1) else { bail!("A transition has no frames to blend.") };
-            fx::transition_frame(&shader, a, b, ctx.width, ctx.height, progress)
-        });
-        drop(later);
-        let _ = reader.join();
-        result
-    })?;
-    move_file(&partial, &output)?;
-    Ok(output)
-}
-
-// The scenes joined, with transitions where asked. Nothing is encoded here; the finishing pass reads the picture
-// graph directly, so the film is encoded once.
-// ffmpeg's transitions (xfade) run inside the graph. GPU transitions (fx) are short cached overlap clips (the end of
-// one scene blending into the start of the next), put between the trimmed scenes.
-fn join_graph(movie: &Movie, files: &[String], lengths: &[f64], ctx: &Ctx) -> Result<Joined> {
-    let transitions: Vec<Option<Cut>> = movie.scenes.iter().map(transition_of).collect();
-    // The GPU overlap clips, added as extra inputs after the scenes.
-    let mut inputs = files.to_vec();
-    let mut overlaps: HashMap<usize, (usize, f64)> = HashMap::new(); // scene → (input, duration)
-    for (n, transition) in transitions.iter().enumerate().skip(1) {
-        let Some(t) = transition.as_ref().filter(|t| is_gpu_transition(&t.kind)) else { continue };
-        let clip = overlap_clip(n, files, lengths, t, ctx)?;
-        overlaps.insert(n, (inputs.len(), t.duration));
-        inputs.push(clip);
+            _ => {
+                recipe.push(Value::Null);
+                "anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp".to_string()
+            }
+        };
+        graph += &format!("{heard},atrim=end={},asetpts=PTS-STARTPTS[s{n}];", num(round_to(*long, 6)));
     }
-    // Give every clip the same time base and pixel shape, which xfade and concat need to work together. (In one
-    // graph: clips in graphs of their own that concat takes one after the other can stall ffmpeg.)
-    let mut picture: String = (0..inputs.len()).map(|n| format!("[{n}:v]settb=AVTB,setsar=1[j{n}];")).collect();
-    let mut sound = String::new();
-    let mut v = "[j0]".to_string();
-    let mut a = "[0:a]".to_string();
-    let mut length = lengths[0];
-    for n in 1..files.len() {
-        if let Some((input, d)) = overlaps.get(&n).copied() {
-            // Everything so far minus its last moment, then the overlap clip, then this scene minus its first moment.
-            // Cut between frames, never on one: which side a frame falls on would depend on rounding.
-            let half = 0.5 / ctx.fps;
-            picture += &format!("{v}trim=end={},setpts=PTS-STARTPTS[pre{n}];", num(round_to(length - d - half, 4)));
-            picture += &format!("[j{n}]trim=start={},setpts=PTS-STARTPTS[post{n}];", num(round_to(d - half, 4)));
-            picture += &format!("[pre{n}][j{input}][post{n}]concat=n=3:v=1:a=0[v{n}];");
-            sound += &format!("{a}[{n}:a]acrossfade=d={}[a{n}];", num(round_to(d, 4)));
-            length += lengths[n] - d;
-        } else if let Some(t) = &transitions[n] {
-            let offset = num(round_to(length - t.duration, 3));
-            picture += &format!("{v}[j{n}]xfade=transition={}:duration={}:offset={offset}[v{n}];", t.kind, num(t.duration));
-            sound += &format!("{a}[{n}:a]acrossfade=d={}[a{n}];", num(t.duration));
-            length += lengths[n] - t.duration;
-        } else {
-            picture += &format!("{v}[j{n}]concat=n=2:v=1:a=0[v{n}];");
-            sound += &format!("{a}[{n}:a]concat=n=2:v=0:a=1[a{n}];");
-            length += lengths[n];
-        }
-        v = format!("[v{n}]");
-        a = format!("[a{n}]");
+    let cuts: Vec<Option<f64>> = movie.scenes.iter().map(|scene| transition_of(scene).map(|cut| cut.duration)).collect();
+    let key = fingerprint(json_text(&json!({ "scenes": recipe, "lengths": lengths, "cuts": cuts, "CACHE_VERSION": CACHE_VERSION })));
+    let file = ctx.cache_file(&format!("sound-{key}.wav"));
+    if Path::new(&file).exists() {
+        touch(&file)?;
+        return Ok(file);
     }
-    Ok(Joined { inputs, picture: vec![format!("{picture}{v}null[joined]")], sound: format!("{sound}{a}anull[sound]") })
-}
-
-fn input_args(files: &[String]) -> Vec<String> {
-    files.iter().flat_map(|file| strings!["-i", file]).collect()
+    let mut joined = "[s0]".to_string();
+    for (n, cut) in cuts.iter().enumerate().skip(1) {
+        graph += &match cut {
+            Some(duration) => format!("{joined}[s{n}]acrossfade=d={}[a{n}];", num(round_to(*duration, 6))),
+            None => format!("{joined}[s{n}]concat=n=2:v=0:a=1[a{n}];"),
+        };
+        joined = format!("[a{n}]");
+    }
+    let partial = ctx.temp_file("joined.wav");
+    args.extend(strings!["-filter_complex", format!("{graph}{joined}anull[sound]"), "-map", "[sound]", "-c:a", "pcm_s16le", "-t", num(round_to(length, 4)), partial]);
+    ffmpeg(&args)?;
+    move_file(&partial, &file)?;
+    prune_cache(&ctx.cache, "sound", "wav", 6, &[])?;
+    Ok(file)
 }
 
 // Audio tracks that can be speech (not music, ambience or an effect): captions listen to these and the scenes.
@@ -2243,62 +2762,6 @@ fn caption_settings(movie: &Movie) -> CaptionsSpec {
         Some(Captions::Settings(settings)) => settings.clone(),
         _ => CaptionsSpec::default(),
     }
-}
-
-// A fingerprint of everything that changes the film's picture (not its music, voice-over or sound effects),
-// so a sound-only change reuses the finished picture.
-fn picture_key(movie: &Movie, segments: &[String], lengths: &[f64], ctx: &Ctx) -> Result<String> {
-    let stat = |path: &Option<String>| -> Result<Value> { Ok(path.as_deref().map(|p| file_stamp(&ctx.base, p)).transpose()?.map_or(Value::Null, Value::from)) };
-    let fx_stamps = fx_of(&movie.fx).map(|f| fx_files(&f)).unwrap_or_default().into_iter().map(|p| stat(&Some(p))).collect::<Result<Vec<_>>>()?;
-    let mut layer_files = Vec::new();
-    for layer in movie.layers.iter().flatten() {
-        layer_files.push(stat(&layer.image)?);
-        layer_files.push(stat(&layer.video)?);
-    }
-    // Captions come from a transcript, the voice-over, or what is said in the scenes and speech tracks.
-    let captions = if captions_on(movie) {
-        let voiceover = match &movie.voiceover {
-            Some(v) => {
-                let mut recipe = v.recipe()?;
-                recipe["at"] = json!(v.at);
-                recipe
-            }
-            None => Value::Null,
-        };
-        let mut speech = Vec::new();
-        for track in speech_tracks(movie) {
-            let mut value = json!(track);
-            value["file"] = stat(&Some(track.file.clone()))?;
-            speech.push(value);
-        }
-        json!({
-            "options": movie.captions,
-            "transcript": stat(&caption_settings(movie).transcript)?,
-            "voiceover": voiceover,
-            "speech": speech,
-        })
-    } else {
-        json!(movie.captions)
-    };
-    let scenes: Vec<String> = segments.iter().map(|file| Path::new(file).file_name().map(path_string).unwrap_or_default()).collect();
-    let transitions: Vec<Option<Cut>> = movie.scenes.iter().map(transition_of).collect();
-    let mut recipe = json!({
-        "scenes": scenes, "lengths": lengths, "transitions": transitions,
-        "look": movie.look, "lookStrength": movie.look_strength, "effects": movie.effects, "fx": movie.fx, "fxFiles": fx_stamps,
-        "layers": movie.layers, "layerFiles": layer_files,
-        "captions": captions, "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "draft": ctx.draft, "brand": ctx.brand, "CACHE_VERSION": CACHE_VERSION,
-    });
-    // As in scene_key: only the render options that are used, so a 3.1 movie keeps its cached picture.
-    if ctx.resized {
-        recipe["unit"] = json!(ctx.unit);
-    }
-    if ctx.hevc {
-        recipe["hevc"] = json!(true);
-    }
-    if let Some(quality) = ctx.quality {
-        recipe["quality"] = json!(quality);
-    }
-    Ok(fingerprint(json_text(&recipe)))
 }
 
 // When a track (played once) ends in the film.
@@ -2398,6 +2861,19 @@ fn prune_cache(cache: &str, prefix: &str, extension: &str, keep: usize, companio
     Ok(())
 }
 
+// Keep the cache small: the finished pictures used last (a draft and a final, say), the parts of a few versions of the
+// film, and nothing of joEdit 3, whose working copies were big and are never read again.
+fn tidy_cache(cache: &str, scenes: usize) -> Result<()> {
+    for extension in ["mp4", "mov"] {
+        prune_cache(cache, "picture", extension, 3, &["json", "wav"])?;
+        prune_cache(cache, "part", extension, scenes * 3 + 10, &[])?;
+    }
+    prune_cache(cache, "page", "mkv", scenes * 2 + 4, &[])?;
+    prune_cache(cache, "scene", "mkv", 0, &[])?;
+    prune_cache(cache, "overlap", "mkv", 0, &[])?;
+    prune_cache(cache, "captions", "mov", 0, &[])
+}
+
 // Mark a cached file as used now (the clean-up keeps recently used ones).
 fn touch(file: &str) -> Result<()> {
     fs::File::options().write(true).open(file)?.set_modified(SystemTime::now())?;
@@ -2437,103 +2913,63 @@ fn lower_third_times(movie: &Movie, lengths: &[f64]) -> Vec<[f64; 2]> {
     times
 }
 
-// The burned-in captions as see-through overlay videos. Captions at the bottom move to the top of the frame while a
-// lower third is on screen (as TV subtitles do), so they never cover a name or its subtitle: those words get an
-// overlay of their own.
-fn caption_overlays(movie: &Movie, words: &[CaptionWord], length: f64, lengths: &[f64], ctx: &Ctx) -> Result<Vec<String>> {
-    let position = caption_settings(movie).position.unwrap_or_else(|| "bottom".to_string());
-    let busy = if position == "bottom" { lower_third_times(movie, lengths) } else { Vec::new() };
-    // Whole sentences move (a sentence ends at . ! ? or a pause), so a caption is never split between the two places.
-    let mut runs: Vec<Vec<CaptionWord>> = Vec::new();
-    for (n, word) in words.iter().enumerate() {
-        let starts_run = n == 0 || words[n - 1].word.trim_end().ends_with(['.', '!', '?', '…']) || word.start - words[n - 1].end > 0.4;
-        if starts_run {
-            runs.push(Vec::new());
-        }
-        runs.last_mut().expect("a run").push(word.clone());
-    }
-    let shown_during = |run: &[CaptionWord]| run.iter().any(|w| busy.iter().any(|[a, b]| w.end > a - 0.3 && w.start < b + 0.3));
-    let (mut moved, mut kept) = (Vec::new(), Vec::new());
-    for (n, run) in runs.iter().enumerate() {
-        let mut run = run.clone();
-        let goes_up = shown_during(&run);
-        // A caption stays up 0.4 s after its last word: end it in time for the next sentence when that one shows in
-        // the other place, so the two never show at once.
-        if let Some(next) = runs.get(n + 1).filter(|next| shown_during(next) != goes_up)
-            && let Some(last) = run.last_mut()
-        {
-            last.end = last.end.min(next[0].start - 0.4).max(last.start);
-        }
-        if goes_up { moved.extend(run) } else { kept.extend(run) }
-    }
-    let mut files = Vec::new();
-    for (words, position) in [(kept, position.as_str()), (moved, "top")] {
-        if !words.is_empty() {
-            files.push(caption_overlay(movie, &words, position, length, ctx)?);
-        }
-    }
-    Ok(files)
+// The captions' words, by where they show. Captions at the bottom move to the top of the frame while a lower third is on
+// screen (as TV subtitles do), so they never cover a name or its subtitle.
+struct CaptionWords {
+    places: Vec<(Vec<CaptionWord>, String)>, // the words, and "bottom", "center" or "top"
+    options: CaptionsSpec,
+    length: f64, // the film's
 }
 
-// One see-through overlay video of captions at `position` (cached by its words and look).
-fn caption_overlay(movie: &Movie, words: &[CaptionWord], position: &str, length: f64, ctx: &Ctx) -> Result<String> {
-    let options = CaptionsSpec { position: Some(position.to_string()), ..caption_settings(movie) };
-    let layout = caption_layout(&options, ctx.unit);
-    let recipe = json!({
-        "words": words, "style": options.style, "position": options.position, "speakers": options.speakers, "layout": layout,
-        "length": length, "width": ctx.width, "height": ctx.height, "fps": ctx.fps, "brand": ctx.brand, "CACHE_VERSION": CACHE_VERSION,
-    });
-    let file = ctx.cache_file(&format!("captions-{}.mov", fingerprint(json_text(&recipe))));
-    if Path::new(&file).exists() {
-        touch(&file)?;
-        return Ok(file);
+impl CaptionWords {
+    fn new(movie: &Movie, words: &[CaptionWord], length: f64, lengths: &[f64]) -> CaptionWords {
+        let options = caption_settings(movie);
+        let position = options.position.clone().unwrap_or_else(|| "bottom".to_string());
+        let busy = if position == "bottom" { lower_third_times(movie, lengths) } else { Vec::new() };
+        // Whole sentences move (a sentence ends at . ! ? or a pause), so a caption is never split between the two places.
+        let mut runs: Vec<Vec<CaptionWord>> = Vec::new();
+        for (n, word) in words.iter().enumerate() {
+            let starts_run = n == 0 || words[n - 1].word.trim_end().ends_with(['.', '!', '?', '…']) || word.start - words[n - 1].end > 0.4;
+            if starts_run {
+                runs.push(Vec::new());
+            }
+            runs.last_mut().expect("a run").push(word.clone());
+        }
+        let shown_during = |run: &[CaptionWord]| run.iter().any(|w| busy.iter().any(|[a, b]| w.end > a - 0.3 && w.start < b + 0.3));
+        let (mut moved, mut kept) = (Vec::new(), Vec::new());
+        for (n, run) in runs.iter().enumerate() {
+            let mut run = run.clone();
+            let goes_up = shown_during(&run);
+            // A caption stays up 0.4 s after its last word: end it in time for the next sentence when that one shows in
+            // the other place, so the two never show at once.
+            if let Some(next) = runs.get(n + 1).filter(|next| shown_during(next) != goes_up)
+                && let Some(last) = run.last_mut()
+            {
+                last.end = last.end.min(next[0].start - 0.4).max(last.start);
+            }
+            if goes_up { moved.extend(run) } else { kept.extend(run) }
+        }
+        let places = [(kept, position), (moved, "top".to_string())].into_iter().filter(|(words, _)| !words.is_empty()).collect();
+        CaptionWords { places, options, length }
     }
-    let overlay = graphics::CaptionsOverlayOptions {
-        width: ctx.width,
-        height: ctx.height,
-        fps: ctx.fps,
-        duration: length,
-        style: options.style,
-        position: options.position.clone(),
-        brand: Some(ctx.brand.clone()),
-        speaker_colors: options.speakers == Some(true),
-    };
-    let partial = ctx.temp_file("captions.mov");
-    graphics::captions_overlay_with(words, &partial, &overlay, &layout)?;
-    move_file(&partial, &file)?;
-    prune_cache(&ctx.cache, "captions", "mov", 4, &[])?;
-    Ok(file)
-}
 
-// The finished picture (no sound), in one encode at final quality: the joined scenes (read straight from the join
-// graph), the film's letterbox (the other effects went on the footage scenes), captions, then GPU fx and film layers.
-fn finish_picture(movie: &Movie, joined: &Joined, output: &str, length: f64, lengths: &[f64], words: &[CaptionWord], ctx: &Ctx) -> Result<()> {
-    let mut inputs = joined.inputs.clone();
-    let mut graphs = joined.picture.clone();
-    let mut label = "joined".to_string();
-    if let (_, Some(frame)) = split_effects(movie.effects.as_ref(), ctx.unit) {
-        graphs.push(video::effects_graph(&frame, &label, "fx", "")?);
-        label = "fx".into();
-    }
-    for (k, overlay) in caption_overlays(movie, words, length, lengths, ctx)?.into_iter().enumerate() {
-        inputs.push(overlay);
-        graphs.push(format!("[{label}][{}:v]overlay=0:0:eof_action=pass[cap{k}]", inputs.len() - 1));
-        label = format!("cap{k}");
-    }
-    let layers = movie.layers.clone().unwrap_or_default();
-    if movie.fx.is_some() || !layers.is_empty() {
-        // Frames go through Skia (layers) and the GPU (fx) as they come out of the graph.
-        graphs.push(format!("[{label}]null[v]"));
-        let source = Source { inputs: input_args(&inputs), graphs, cwd: None };
-        frame_pass(&source, output, None, length, ctx, &layers, fx_of(&movie.fx).as_ref(), None, true)
-    } else {
-        let mut args = input_args(&inputs);
-        graphs.push(format!("[{label}]format=yuv420p[v]"));
-        args.extend(graph_args(&graphs));
-        args.extend(strings!["-map", "[v]", "-an"]);
-        args.extend(encoder(ctx, true));
-        args.extend(strings!["-t", num(round_to(length, 3)), output]);
-        ffmpeg(&args)
+    // What draws them, one for each place.
+    fn painters(&self, ctx: &Ctx) -> Result<Vec<CaptionPainter>> {
+        let layout = caption_layout(&self.options, ctx.unit);
+        let painter = |(words, position): &(Vec<CaptionWord>, String)| {
+            let options = graphics::CaptionsOverlayOptions {
+                width: ctx.width,
+                height: ctx.height,
+                fps: ctx.fps,
+                duration: self.length,
+                style: self.options.style,
+                position: Some(position.clone()),
+                brand: Some(ctx.brand.clone()),
+                speaker_colors: self.options.speakers == Some(true),
+            };
+            CaptionPainter::new(words, &options, &layout)
+        };
+        self.places.iter().map(painter).collect()
     }
 }
 
@@ -2672,7 +3108,7 @@ fn mux(picture: Option<&str>, sound: &str, output: &str, length: f64, ceiling: O
         "mp3" => strings!["-c:a", "libmp3lame", "-b:a", bitrate],
         _ => strings!["-c:a", "aac", "-b:a", bitrate],
     });
-    if picture.is_some() && ctx.hevc && has_extension(output, &["mp4", "m4v", "mov"]) {
+    if picture.is_some() && matches!(ctx.codec, Codec::Hevc | Codec::Hevc10) && has_extension(output, &["mp4", "m4v", "mov"]) {
         args.extend(strings!["-tag:v", "hvc1"]);
     }
     if has_extension(output, &["mp4", "m4v", "mov", "m4a"]) {
@@ -2741,84 +3177,13 @@ fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
     Ok(Spoken { file, words: serde_json::from_value(list("words"))?, warnings: serde_json::from_value(list("warnings"))? })
 }
 
-type SceneResult = Result<(String, bool)>;
-
-// How many scenes render at the same time (each encode already uses several cores).
-fn scenes_at_once() -> usize {
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    (cores / 3).clamp(1, 6)
-}
-
-// Render every scene (reusing cached ones), a few at the same time on helper threads. This thread owns the GPU:
-// it renders the parallax scenes and runs the GPU effects the helpers send it. Answers (file, cached) per scene.
-fn render_scenes(movie: &Movie, lengths: &[f64], ctx: &Ctx) -> Result<Vec<(String, bool)>> {
-    let count = movie.scenes.len();
-    let starts = scene_starts(movie, lengths);
-    let results: Mutex<Vec<Option<SceneResult>>> = Mutex::new((0..count).map(|_| None).collect());
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let done = AtomicUsize::new(0);
-    let store = |n: usize, result: SceneResult| {
-        if result.is_err() {
-            failed.store(true, Ordering::Relaxed);
-        }
-        results.lock().unwrap_or_else(PoisonError::into_inner)[n] = Some(result);
-        job_progress(&format!("movie: {}/{count} scenes ready", done.fetch_add(1, Ordering::Relaxed) + 1));
-    };
-    let (jobs, work) = mpsc::channel::<GpuWork>();
-    std::thread::scope(|scope| -> Result<()> {
-        for _ in 0..scenes_at_once().min(count) {
-            let gpu = Gpu { jobs: jobs.clone() };
-            let (next, failed, store, starts) = (&next, &failed, &store, &starts);
-            // A big stack, like the main thread's: scenes run JavaScript (canvas) and lay out text.
-            let helper = std::thread::Builder::new().stack_size(16 << 20);
-            helper.spawn_scoped(scope, move || {
-                loop {
-                    let n = next.fetch_add(1, Ordering::Relaxed);
-                    if n >= count || failed.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if !made_on_gpu(&movie.scenes[n]) {
-                        store(n, render_scene(&movie.scenes[n], n, starts[n], lengths[n], ctx, Some(&gpu)));
-                    }
-                }
-            })?;
-        }
-        drop(jobs);
-        // Parallax scenes first, while the helpers work; GPU effects as they come in; until every helper is done.
-        let mut on_gpu = movie.scenes.iter().enumerate().filter(|(_, scene)| made_on_gpu(scene));
-        loop {
-            while let Ok(job) = work.try_recv() {
-                job();
-            }
-            if !failed.load(Ordering::Relaxed)
-                && let Some((n, scene)) = on_gpu.next()
-            {
-                store(n, render_scene(scene, n, starts[n], lengths[n], ctx, None));
-                continue;
-            }
-            match work.recv() {
-                Ok(job) => job(),
-                Err(_) => break,
-            }
-        }
-        Ok(())
-    })?;
-    let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-    // The first error, if any scene failed (later scenes may not have been rendered).
-    if let Some(Some(Err(error))) = results.iter_mut().find(|r| matches!(r, Some(Err(_)))).map(Option::take) {
-        return Err(error);
-    }
-    results.into_iter().map(|r| r.unwrap_or_else(|| Err(anyhow!("A scene was not rendered.")))).collect()
-}
-
 /// How `render` writes the film (its flags). By default: the movie's own size and fps, H.264 at joEdit's final
 /// quality, AAC at 192 kbit/s.
 #[derive(Debug, Clone, Default)]
 pub struct RenderOptions {
     pub draft: bool,                // a third of the size, fast and rough
     pub sheet: Option<String>,      // a contact sheet of the result
-    pub codec: Option<String>,      // "h264" | "hevc"
+    pub codec: Option<String>,      // one of CODECS
     pub size: Option<String>,       // "WxH" in the movie's shape: the film is laid out again at this size
     pub fps: Option<f64>,           // instead of the movie's fps
     pub quality: Option<f64>,       // the encoder's CRF: 0 (lossless) to 51, lower is sharper
@@ -2838,11 +3203,10 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
     let base = loaded.base;
     let mut movie: Movie = serde_json::from_value(loaded.movie).map_err(|error| anyhow!("{file}: {error}"))?;
     let sound_only = has_extension(output, SOUND_ONLY);
-    let hevc = match options.codec.as_deref() {
-        None | Some("h264") => false,
-        Some("hevc") => true,
-        Some(other) => bail!("--codec is h264 or hevc (not \"{other}\")."),
-    };
+    let codec = Codec::named(options.codec.as_deref().unwrap_or("h264"))?;
+    if codec == Codec::ProRes && !sound_only && !has_extension(output, &["mov", "mkv"]) {
+        bail!("--codec prores goes in a .mov file.");
+    }
     if options.quality.is_some_and(|q| !(0.0..=51.0).contains(&q)) {
         bail!("--quality is the encoder's CRF, 0 (lossless) to 51 (lower is sharper; joEdit's default is {FINAL_CRF} for h264, 22 for hevc).");
     }
@@ -2856,21 +3220,8 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
     if sound_only && options.sheet.is_some() {
         bail!("--sheet needs a picture: render to .mp4 or .mov for a contact sheet.");
     }
-    // A film that is only heard keeps the movie's timing, and draws nothing on the GPU: fx, parallax and GPU
-    // transitions only change the picture (a GPU transition's sound is the same crossfade as an ffmpeg one's).
+    // A film that is only heard keeps the movie's timing, and draws nothing.
     let fps = options.fps.filter(|_| !sound_only).or(movie.fps).unwrap_or(30.0);
-    if sound_only {
-        movie.fx = None;
-        for scene in &mut movie.scenes {
-            scene.fx = None;
-            if made_on_gpu(scene) {
-                scene.motion = Some("none".into());
-            }
-            if let Some(cut) = transition_of(scene).filter(|cut| is_gpu_transition(&cut.kind)) {
-                scene.transition = Some(TransitionSpec::Full { kind: Some("fade".into()), duration: Some(cut.duration), set: None });
-            }
-        }
-    }
     transitions_on_frames(&mut movie, fps);
     // Audio tracks: "duration" is where to stop in the file; a video without sound adds nothing (a file that
     // cannot be read is an error).
@@ -2904,27 +3255,43 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
             (w, h)
         }
     };
-    // Drafts are a third of the size (kept even, as video needs). A film that is only heard renders its scenes as
-    // drafts: only their sound is used.
-    let draft = options.draft || sound_only;
+    // Drafts are a third of the size (kept even, as video needs).
+    let draft = options.draft;
     let width = if draft { even(f64::from(full_width) / 3.0) } else { full_width };
     let height = if draft { even(f64::from(full_height) / 3.0) } else { full_height };
     let cache = path_string(Path::new(&base).join(".joedit-cache"));
     fs::create_dir_all(&cache)?;
 
-    // A film that needs a graphics chip says so now when there is none, not halfway.
-    if movie_uses_gpu(&movie) {
-        fx::start_gpu()?;
+    // Films are composed on a graphics chip: say so now when there is none, not halfway.
+    if !sound_only {
+        gpu::gpu()?;
     }
     with_temp_dir(|temp| {
         let brand = load_brand(movie.brand.as_ref().map(|b| path_from(&base, b)).as_deref())?;
         let unit = f64::from(width) / f64::from(movie_width);
-        let look = movie.look.clone().map(|look| (look, movie.look_strength.unwrap_or(1.0)));
-        let effects = split_effects(movie.effects.as_ref(), unit).0;
-        let (cache, temp) = (cache.clone(), path_string(temp));
-        let (quality, as_given, kbps) = (options.quality, movie.master.as_deref() == Some("none"), options.audio_bitrate.unwrap_or(192.0));
-        let resized = full_width != movie_width;
-        let mut ctx = Ctx { base: base.clone(), width, height, fps, draft, unit, resized, brand, cache, temp, music: None, look, effects, hevc, quality, as_given, kbps };
+        let mut look = movie.look.as_ref().map(|look| read_look(look, &base)).transpose()?.unwrap_or_default();
+        look.strength *= movie.look_strength.unwrap_or(1.0).clamp(0.0, 1.0);
+        let mut ctx = Ctx {
+            base: base.clone(),
+            width,
+            height,
+            fps,
+            draft,
+            unit,
+            resized: full_width != movie_width,
+            brand,
+            cache: cache.clone(),
+            temp: path_string(temp),
+            music: None,
+            look,
+            effects: movie.effects.clone().unwrap_or_default(),
+            shutter: movie.motion_blur.unwrap_or(0.5),
+            codec,
+            quality: options.quality,
+            as_given: movie.master.as_deref() == Some("none"),
+            kbps: options.audio_bitrate.unwrap_or(192.0),
+            making: movie.scenes.iter().map(|_| Mutex::new(())).collect(),
+        };
         // Music first when beatSync cuts to its beats or a canvas scene reacts to it; else it is made (and the
         // voice-over spoken) on a helper thread while the scenes render.
         let listening = movie.scenes.iter().any(|scene| scene.canvas.as_ref().is_some_and(|script| listens(&path_from(&base, script))));
@@ -2942,109 +3309,107 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         let lengths = plan_times(&movie, &base, fps, &beats)?;
         let ctx = ctx;
 
-        // 1. Every scene (reusing cached ones), a few at the same time; meanwhile the music and the voice-over.
-        let (results, sounds) = std::thread::scope(|scope| -> Result<_> {
-            let helper = std::thread::Builder::new().stack_size(16 << 20);
-            let sounds = helper.spawn_scoped(scope, || -> Result<(Option<Backing>, Option<Spoken>)> {
-                let music = if music_first { None } else { movie.music.as_ref().map(|m| make_music(m, &ctx)).transpose()? };
-                Ok((music, movie.voiceover.as_ref().map(|v| make_voiceover(v, &ctx)).transpose()?))
-            })?;
-            let results = render_scenes(&movie, &lengths, &ctx);
-            Ok((results, sounds.join().unwrap_or_else(|_| Err(anyhow!("Making the music or voice-over failed.")))))
-        })?;
-        let results = results?;
-        let (music, spoken) = sounds?;
-        if music.is_some() {
-            backing = music;
-        }
-        let segments: Vec<String> = results.iter().map(|(file, _)| file.clone()).collect();
-        let cached = results.iter().filter(|(_, cached)| *cached).count();
-
-        // 2. The picture: the joined scenes with the film-wide look, effects, captions, GPU fx and layers.
-        // It is cached on its own, with the scenes' joined sound next to it, so a change to only the music,
-        // voice-over level or sound effects re-mixes the sound and keeps the picture.
-        // A film that is only heard has no picture to finish: its scenes' sound is joined for the mix alone.
         let length = film_length(&movie, &lengths);
-        let picture_file = ctx.cache_file(&format!("picture-{}.mp4", picture_key(&movie, &segments, &lengths, &ctx)?));
-        let scene_sound = if sound_only { ctx.temp_file("scenes.wav") } else { path_string(Path::new(&picture_file).with_extension("wav")) };
-        let moments_file = path_string(Path::new(&picture_file).with_extension("json"));
-        let picture_cached = !sound_only && Path::new(&picture_file).exists() && Path::new(&scene_sound).exists();
-        let joined = if picture_cached {
-            // Used now: kept by the clean-up below.
-            touch(&picture_file)?;
-            None
-        } else {
-            // The joined sound first (quick: sound only), for the captions and the mix.
-            let joined = join_graph(&movie, &segments, &lengths, &ctx)?;
-            let partial = ctx.temp_file("joined.wav");
-            let mut args = input_args(&joined.inputs[..segments.len()]);
-            args.extend(strings!["-filter_complex", joined.sound.clone(), "-map", "[sound]", "-c:a", "pcm_s16le", "-t", num(round_to(length, 4)), partial]);
-            ffmpeg(&args)?;
-            move_file(&partial, &scene_sound)?;
-            Some(joined)
-        };
 
-        // 3. The sound (on a helper thread) while the picture is finished here (this thread owns the GPU): the scenes'
-        // own sound with the music, voice-over and sound effects.
-        let mut tracks = movie.audio.clone().unwrap_or_default();
-        // Between the words, music at 0.8 would be louder than a voice.
-        let voiced = movie.voiceover.is_some() || tracks.iter().any(|track| track.role.as_deref() == Some("voice"));
-        if let (Some(backing), Some(m)) = (&backing, &movie.music) {
-            tracks.push(Track {
-                file: backing.file.clone(),
-                volume: Some(m.volume.unwrap_or(if voiced && !ctx.as_given { 0.4 } else { 0.8 })),
-                duck: Some(m.duck.unwrap_or(!ctx.as_given)),
-                repeat: m.repeat,
-                fade_in: m.fade_in,
-                fade_out: Some(m.fade_out.unwrap_or(2.0)),
-                ..Track::default()
-            });
-        }
-        if let (Some(spoken), Some(v)) = (&spoken, &movie.voiceover) {
-            tracks.push(Track { file: spoken.file.clone(), at: Some(v.at.unwrap_or(0.0)), volume: Some(v.volume.unwrap_or(1.0)), reverb: v.reverb.clone(), role: Some("voice".into()), ..Track::default() });
-        }
-        let mixed = ctx.temp_file("mix-final.wav");
+        // 1. The scenes' own sound; and the voice-over when the captions show its words.
+        let scene_sound = join_sound(&movie, &lengths, length, &ctx)?;
+        let speak = || movie.voiceover.as_ref().map(|v| make_voiceover(v, &ctx)).transpose();
+        let mut spoken = if captions_on(&movie) && !sound_only { speak()? } else { None };
+        let spoken_first = spoken.is_some();
         let mut warnings = left_out;
-        warnings.extend(spoken.iter().flat_map(|spoken| spoken.warnings.iter().map(|warning| format!("voiceover: {warning}"))));
-        let (mixing, moments) = std::thread::scope(|scope| -> Result<(Result<()>, Result<Option<PictureMoments>>)> {
-            let mixer = std::thread::Builder::new().stack_size(16 << 20);
-            let mixing = mixer.spawn_scoped(scope, || mix_sound(&movie, &tracks, &lengths, &scene_sound, length, &mixed, &ctx))?;
-            let moments = (|| -> Result<Option<PictureMoments>> {
-                if sound_only {
-                    return Ok(None);
+
+        // 2. The picture's plan: every part of the film with a fingerprint of all that is in it. The finished picture is
+        // cached too, so a change to only the music, voice-over level or sound effects mixes the sound again and no more.
+        let plan = Plan::new(&movie, &lengths, fps);
+        let mut words = Vec::new();
+        if captions_on(&movie) && !sound_only {
+            words = caption_words(&movie, &scene_sound, length, spoken.as_ref(), &ctx)?;
+            let given = caption_settings(&movie).transcript.is_some();
+            if let Some(last) = words.iter().map(|w| w.end).reduce(f64::max).filter(|end| given && *end > length + 0.5) {
+                warnings.push(format!(
+                    "The caption words go on to {}s but the film is {}s: is the transcript for this film? Words after the end are left out.",
+                    num(round(last)),
+                    num(round(length))
+                ));
+            }
+        }
+        let words = CaptionWords::new(&movie, &tidy_words(words, length), length, &lengths);
+        let keys = if sound_only {
+            Vec::new()
+        } else {
+            let painters = words.painters(&ctx)?;
+            let key = |n: usize| Some(plan.part(n)).filter(|frames| !frames.is_empty()).map(|frames| part_key(&movie, &frames, &plan, &painters, &ctx)).transpose();
+            (0..movie.scenes.len()).map(key).collect::<Result<Vec<_>>>()?
+        };
+        let picture_file = ctx.cache_file(&format!("picture-{}.{}", fingerprint(json_text(&keys)), codec.extension()));
+        let moments_file = path_string(Path::new(&picture_file).with_extension("json"));
+        let picture_cached = !sound_only && Path::new(&picture_file).exists();
+
+        // 3. The parts of the picture, a few at the same time; meanwhile the music, the voice-over and the mix.
+        let mixed = ctx.temp_file("mix-final.wav");
+        let mut tracks = movie.audio.clone().unwrap_or_default();
+        let (cached, moments) = std::thread::scope(|scope| -> Result<(usize, Option<PictureMoments>)> {
+            let helper = std::thread::Builder::new().stack_size(16 << 20);
+            let (backing, spoken, tracks) = (&mut backing, &mut spoken, &mut tracks);
+            let (movie, ctx, lengths, scene_sound, mixed, speak) = (&movie, &ctx, &lengths, &scene_sound, &mixed, &speak);
+            let sounds = helper.spawn_scoped(scope, move || -> Result<()> {
+                if let Some(music) = movie.music.as_ref().filter(|_| !music_first) {
+                    *backing = Some(make_music(music, ctx)?);
                 }
-                if let Some(joined) = &joined {
-                    let words = if captions_on(&movie) { caption_words(&movie, &scene_sound, length, spoken.as_ref(), &ctx)? } else { Vec::new() };
-                    let given = caption_settings(&movie).transcript.is_some();
-                    if let Some(last) = words.iter().map(|w| w.end).reduce(f64::max).filter(|end| given && *end > length + 0.5) {
-                        warnings.push(format!(
-                            "The caption words go on to {}s but the film is {}s: is the transcript for this film? Words after the end are left out.",
-                            num(round(last)),
-                            num(round(length))
-                        ));
-                    }
+                if !spoken_first {
+                    *spoken = speak()?;
+                }
+                // Between the words, music at 0.8 would be louder than a voice.
+                let voiced = movie.voiceover.is_some() || tracks.iter().any(|track| track.role.as_deref() == Some("voice"));
+                if let (Some(backing), Some(m)) = (&backing, &movie.music) {
+                    tracks.push(Track {
+                        file: backing.file.clone(),
+                        volume: Some(m.volume.unwrap_or(if voiced && !ctx.as_given { 0.4 } else { 0.8 })),
+                        duck: Some(m.duck.unwrap_or(!ctx.as_given)),
+                        repeat: m.repeat,
+                        fade_in: m.fade_in,
+                        fade_out: Some(m.fade_out.unwrap_or(2.0)),
+                        ..Track::default()
+                    });
+                }
+                if let (Some(spoken), Some(v)) = (&spoken, &movie.voiceover) {
+                    tracks.push(Track { file: spoken.file.clone(), at: Some(v.at.unwrap_or(0.0)), volume: Some(v.volume.unwrap_or(1.0)), reverb: v.reverb.clone(), role: Some("voice".into()), ..Track::default() });
+                }
+                mix_sound(movie, tracks, lengths, scene_sound, length, mixed, ctx)
+            })?;
+            let picture = (|| -> Result<(usize, Option<PictureMoments>)> {
+                if sound_only {
+                    return Ok((0, None));
+                }
+                let mut cached = movie.scenes.len();
+                if picture_cached {
+                    touch(&picture_file)?;
+                } else {
+                    let (parts, ready) = render_parts(movie, &plan, &keys, &words, ctx)?;
+                    cached = ready;
                     job_progress("movie: finishing the picture");
-                    let partial = ctx.temp_file("picture.mp4");
-                    finish_picture(&movie, joined, &partial, length, &lengths, &tidy_words(words, length), &ctx)?;
+                    let partial = ctx.temp_file(&format!("picture.{}", codec.extension()));
+                    join_parts(&parts, &partial, ctx)?;
                     move_file(&partial, &picture_file)?; // only finished pictures go into the cache
                 }
                 // The picture's part of the check (every frame read) is saved with the cached picture.
-                match read_json_as(&moments_file) {
-                    Ok(moments) => Ok(Some(moments)),
+                let moments = match read_json_as(&moments_file) {
+                    Ok(moments) => moments,
                     Err(_) => {
                         let moments = picture_moments(&picture_file)?;
                         fs::write(&moments_file, json_text(&moments))?;
-                        Ok(Some(moments))
+                        moments
                     }
-                }
+                };
+                Ok((cached, Some(moments)))
             })();
-            let mixing = mixing.join().unwrap_or_else(|_| Err(anyhow!("Mixing the sound failed.")));
-            Ok((mixing, moments))
+            let sounds = sounds.join().unwrap_or_else(|_| Err(anyhow!("Making the sound failed.")));
+            let picture = picture?;
+            sounds?;
+            Ok(picture)
         })?;
-        mixing?;
-        let moments = moments?;
-        // Finished pictures are big: keep the 3 used most recently (e.g. a draft and a final), delete older ones.
-        prune_cache(&ctx.cache, "picture", "mp4", 3, &["json", "wav"])?;
+        tidy_cache(&ctx.cache, movie.scenes.len())?;
+        warnings.extend(spoken.iter().flat_map(|spoken| spoken.warnings.iter().map(|warning| format!("voiceover: {warning}"))));
 
         // Sound that would be cut off by the end of the film. Not for looped or faded-out tracks (music): those are
         // meant to be cut, and their fade-out happens at the end of the film.
@@ -3141,7 +3506,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
             "size": format!("{width}x{height}"),
             "draft": options.draft,
             "scenes": movie.scenes.len(),
-            "rendered": movie.scenes.len() - cached,
+            "rendered": if sound_only { 0 } else { movie.scenes.len() - cached },
             "cached": cached,
             "picture": if sound_only { "none (sound only)" } else if picture_cached { "cached (only the sound was mixed again)" } else { "rendered" },
             "seconds": round_to(started.elapsed().as_secs_f64(), 1),
@@ -3373,7 +3738,7 @@ pub fn commands() -> Commands {
         (
             "render",
             Command::new(
-                "render <movie.json> <output.mp4> [--draft] [--sheet sheet.png] [--codec h264|hevc] [--size WxH] [--fps N] [--quality CRF] [--audio-bitrate kbps]  (draft = a third of the size, fast, for checking; sheet = a contact sheet of the result; an .m4a, .wav or .mp3 output is the sound alone)",
+                "render <movie.json> <output.mp4> [--draft] [--sheet sheet.png] [--codec h264|hevc|hevc10|prores] [--size WxH] [--fps N] [--quality CRF] [--audio-bitrate kbps]  (draft = a third of the size, fast, for checking; sheet = a contact sheet of the result; an .m4a, .wav or .mp3 output is the sound alone)",
                 |a| {
                     if a.positional.len() < 2 {
                         bail!("Give the movie file and the output video.");

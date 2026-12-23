@@ -2058,30 +2058,42 @@ pub struct ApplyOptions {
 pub fn apply(input: &str, output: &str, options: &ApplyOptions) -> Result<Answer> {
     require_file(input)?;
     let steps = prepare_effects(&options.effects, &parse_set(options.set.as_deref().unwrap_or(""))?, options.lut.as_deref())?;
-    let amount = options.amount.unwrap_or(1.0);
+    let frames = on_every_frame(input, output, options.duration, |picture, _, moment| run_effects(&picture, &steps, Moment { amount: options.amount, ..moment }))?;
+    match frames {
+        None => answer(json!({ "effects": options.effects })),
+        Some(frames) => answer(json!({ "effects": options.effects, "frames": frames })),
+    }
+}
+
+/// Draw on every frame of a video (or on a picture) on the graphics chip: draw(picture, frame number, moment). A picture
+/// with a video output becomes a clip of `duration` seconds (default 5). The sound is kept. Answers how many frames a
+/// video got.
+pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: impl Fn(Picture, u64, Moment) -> Result<Picture>) -> Result<Option<u64>> {
     if is_picture(input) && is_picture(output) {
         let Frame { pixels, width, height, .. } = picture_frame(input, None)?;
-        let result = effect_frame(pixels, width, height, &steps, Moment { time: 0.0, progress: 0.0, amount: Some(amount) })?;
+        let result = draw(Picture::from_frame(&pixels, width, height, &Format::RGBA)?, 0, Moment::default())?.to_frame(&Format::RGBA)?;
         let picture = image::RgbaImage::from_raw(width, height, result).context("The GPU gave a picture of the wrong size.")?;
         save_picture(&picture, output, 0)?;
-        return answer(json!({ "effects": options.effects }));
+        return Ok(None);
     }
+    let length = duration;
     let (width, height, fps, duration, audio, see_through);
     if is_picture(input) {
         let still = picture_frame(input, None)?;
         see_through = still.pixels.chunks_exact(4).any(|p| p[3] < 255);
-        (width, height, fps, duration, audio) = (even(f64::from(still.width)), even(f64::from(still.height)), 30.0, options.duration.unwrap_or(5.0), None);
+        (width, height, fps, duration, audio) = (even(f64::from(still.width)), even(f64::from(still.height)), 30.0, length.unwrap_or(5.0), None);
     } else {
         let details = video::info(input)?;
         let rate = if details.fps > 0.0 { details.fps } else { 30.0 };
-        (width, height, fps, duration) = (even(f64::from(details.width)), even(f64::from(details.height)), rate, details.duration);
+        // An odd size loses a row or column, as in every other video edit.
+        (width, height, fps, duration) = ((details.width & !1).max(2), (details.height & !1).max(2), rate, details.duration);
         audio = details.has_audio.then(|| input.to_string());
         see_through = probe(input)?.video().is_some_and(Stream::has_alpha);
     }
     // A see-through picture or video stays see-through in a .mov (ProRes 4444) or .webm (VP9 with alpha).
     let transparent = see_through && has_extension(output, &["mov", "webm"]);
     let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, transparent, ..Default::default() })?.behind(3);
-    let moment = |time: f64| Moment { time, progress: (time / duration).min(1.0), amount: Some(amount) };
+    let moment = |time: f64| Moment { time, progress: (time / duration).min(1.0), amount: None };
     let mut readback = Reader::new(width, height, &Format::RGBA, 3)?;
     let mut frames = 0;
     let mut show = |done: Picture| -> Result<()> {
@@ -2097,20 +2109,20 @@ pub fn apply(input: &str, output: &str, options: &ApplyOptions) -> Result<Answer
         let still = picture_frame(input, Some((width, height)))?;
         let source = Picture::from_frame(&still.pixels, width, height, &Format::RGBA)?;
         for n in 0..js_round(duration * fps).max(1.0) as u64 {
-            show(run_effects(&source, &steps, moment(n as f64 / fps))?)?;
+            show(draw(source.clone(), n, moment(n as f64 / fps))?)?;
         }
     } else {
         // A video: decoded ahead on one thread and encoded on another, while the GPU does the effects.
-        for frame in read_ahead(input, ClipSize { width, height, fps }, None, None) {
+        for (n, frame) in (0..).zip(read_ahead(input, ClipSize { width, height, fps }, None, None)) {
             let frame = frame?;
-            show(run_effects(&Picture::from_frame(&frame.pixels, width, height, &Format::RGBA)?, &steps, moment(frame.time))?)?;
+            show(draw(Picture::from_frame(&frame.pixels, width, height, &Format::RGBA)?, n, moment(frame.time))?)?;
         }
     }
     while let Some(pixels) = readback.last()? {
         writer.write(pixels)?;
     }
     writer.finish()?;
-    answer(json!({ "effects": options.effects, "frames": frames }))
+    Ok(Some(frames))
 }
 
 // A clip's size, frame rate, length and sound, for joining. Pictures count as stills of `still_length` seconds.

@@ -1,11 +1,12 @@
 //! Picture editing: resize, crop, rotate, flip, colors, blur, text, fit, compose (layers of pictures, text and
 //! shapes), batch, animate (Ken Burns), AI generate and edit (image pack, with reference pictures and depth maps),
-//! upscale (image pack's SeedVR2, or the upscaler asset), cutout and depth (ONNX models) and parallax (a GPU shader
-//! via fx). Pictures are `image::RgbaImage`s (see shared.rs); drawing (text, design layers, rotation, blur) is Skia.
+//! upscale (image pack's SeedVR2, or the upscaler asset), cutout and depth (ONNX models) and parallax (on the graphics
+//! chip, core/gpu.rs). Pictures are `image::RgbaImage`s (see shared.rs); drawing (text, design layers, rotation, blur) is Skia.
 //! CLI:     joedit picture <command> <input> <output> [--flags]
 //! Library: picture::resize, picture::fit, picture::compose ...
 
-use crate::areas::{fx, video};
+use crate::areas::video;
+use crate::core::gpu::{self, Picture, Shader};
 use crate::core::shared::*;
 use image::imageops::{self, FilterType};
 use image::RgbaImage;
@@ -1061,6 +1062,21 @@ pub struct Frames {
     pub frames: u32,
 }
 
+/// How far a picture's camera move is zoomed in, and where the view is across and down the room it has (0 = left or
+/// top, 1 = right or bottom). `time` goes from 0 to 1; the move starts and ends gently.
+pub fn move_at(motion: &str, amount: f64, time: f64) -> (f64, f64, f64) {
+    let p = 0.5 - 0.5 * (std::f64::consts::PI * time).cos();
+    match motion {
+        "zoom-in" => (1.0 + amount * p, 0.5, 0.5),
+        "zoom-out" => (1.0 + amount * (1.0 - p), 0.5, 0.5),
+        "pan-left" => (1.0 + amount, 1.0 - p, 0.5),
+        "pan-right" => (1.0 + amount, p, 0.5),
+        "pan-up" => (1.0 + amount, 0.5, 1.0 - p),
+        "pan-down" => (1.0 + amount, 0.5, p),
+        _ => (1.0, 0.5, 0.5), // none
+    }
+}
+
 /// Turn a still picture into a video with a slow camera move (the "Ken Burns" effect); movie's picture scenes are
 /// made with it too. amount: how far it zooms or pans (0.15 = 15%). The picture is cropped to fill width x height.
 /// Every frame is cut from the picture at sub-pixel positions (so the slow move has no 1-pixel steps) and resized by
@@ -1093,18 +1109,7 @@ pub fn animate(input: &str, output: &str, options: &AnimateOptions) -> Result<Fr
     let (fw, fh) = ((w * cover).min(pw), (h * cover).min(ph));
     // One frame: the view at frame n, resized to the frame's size into `pixels` (memory of one frame).
     let frame = |(n, pixels): (u32, Vec<u8>)| -> Result<Vec<u8>> {
-        // p goes from 0 to 1, starting and ending gently (ease in and out).
-        let p = 0.5 - 0.5 * (std::f64::consts::PI * f64::from(n) / f64::from(frames.saturating_sub(1).max(1))).cos();
-        // How far it is zoomed in, and where the view is across and down the room it has (0 = left/top, 1 = right/bottom).
-        let (zoom, across, down) = match motion {
-            "zoom-in" => (1.0 + amount * p, 0.5, 0.5),
-            "zoom-out" => (1.0 + amount * (1.0 - p), 0.5, 0.5),
-            "pan-left" => (closest, 1.0 - p, 0.5),
-            "pan-right" => (closest, p, 0.5),
-            "pan-up" => (closest, 0.5, 1.0 - p),
-            "pan-down" => (closest, 0.5, p),
-            _ => (1.0, 0.5, 0.5), // none
-        };
+        let (zoom, across, down) = move_at(motion, amount, f64::from(n) / f64::from(frames.saturating_sub(1).max(1)));
         let (cw, ch) = (fw / zoom.clamp(1.0, 10.0), fh / zoom.clamp(1.0, 10.0));
         let (left, top) = ((pw - fw) / 2.0 + (fw - cw) * across, (ph - fh) / 2.0 + (fh - ch) * down);
         // The video has no see-through parts, so colors are resized as they are (no work on alpha).
@@ -1508,8 +1513,67 @@ pub struct ParallaxOptions {
     pub depth_map: Option<String>,
 }
 
+/// A 2.5D camera move on the graphics chip: the picture moves by its depth map, near things more than far things.
+/// Films draw their parallax scenes with it too.
+pub struct Parallax {
+    picture: Picture,
+    depth: Picture,
+    cover: [f32; 2],
+    motion: String,
+    amount: f64,
+    size: (u32, u32),
+}
+
+impl Parallax {
+    /// depth_map: near is white, far is black (from `depth`).
+    pub fn new(input: &str, depth_map: &str, motion: &str, amount: f64, width: u32, height: u32) -> Result<Parallax> {
+        if !PARALLAX_MOTIONS.contains(&motion) {
+            bail!("Unknown motion \"{motion}\". Motions: {}", PARALLAX_MOTIONS.join(", "));
+        }
+        let load = |file: &str| -> Result<RgbaImage> { Ok(shrink_inside(open_picture(file)?, Some(2560.0), Some(2560.0))) };
+        let (picture, depth) = (load(input)?, load(depth_map)?);
+        // The depth is a table of numbers, not a colour.
+        let numbers = gpu::Format { colour: gpu::Colour { curve: gpu::Curve::Linear, ..gpu::Colour::SRGB }, ..gpu::Format::RGBA };
+        // "cover": show the middle of the picture at the frame's shape.
+        let frame_shape = width as f32 / height as f32;
+        let shape = picture.width() as f32 / picture.height() as f32;
+        let cover = if frame_shape > shape { [1.0, shape / frame_shape] } else { [frame_shape / shape, 1.0] };
+        // As sharp as the closest view needs, no bigger: a bigger one would shimmer.
+        let fit = (width as f32 / cover[0] * 1.25 / picture.width() as f32).min(1.0);
+        let small = |side: u32| ((side as f32 * fit).round() as u32).max(1);
+        let image = Picture::from_frame(picture.as_raw(), picture.width(), picture.height(), &gpu::Format::RGBA)?;
+        Ok(Parallax {
+            cover,
+            picture: image.resized(small(picture.width()), small(picture.height()))?,
+            depth: Picture::from_frame(depth.as_raw(), depth.width(), depth.height(), &numbers)?,
+            motion: motion.to_string(),
+            amount,
+            size: (width, height),
+        })
+    }
+
+    /// The picture at `time` (0 to 1) through the move.
+    pub fn at(&self, time: f64) -> Result<Picture> {
+        let numbers = [("offset", "vec2"), ("cover", "vec2"), ("zoom", "float"), ("focus", "float")];
+        let shader = Shader::wgsl("parallax", PARALLAX_SHADER, &["image", "depth"], &numbers)?;
+        let (t, amount) = (time.clamp(0.0, 1.0), self.amount);
+        let ease = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
+        let (mut ox, mut oy, mut zoom, mut focus) = (0.0, 0.0, 0.06 * amount, 0.5); // a little zoom hides the picture's edges
+        match self.motion.as_str() {
+            "dolly" => (zoom, focus) = (0.06 * amount + 0.16 * amount * ease, 0.2),
+            "orbit" => (ox, oy) = (0.03 * amount * (std::f64::consts::TAU * t).sin(), 0.015 * amount * (std::f64::consts::TAU * t).cos()),
+            "pan-left" => ox = 0.035 * amount * (1.0 - 2.0 * ease),
+            "pan-right" => ox = -0.035 * amount * (1.0 - 2.0 * ease),
+            "rise" => oy = 0.03 * amount * (1.0 - 2.0 * ease),
+            _ => oy = -0.03 * amount * (1.0 - 2.0 * ease), // fall
+        }
+        let numbers: [(&str, &[f32]); 4] = [("offset", &[ox as f32, oy as f32]), ("cover", &self.cover), ("zoom", &[zoom as f32]), ("focus", &[focus as f32])];
+        shader.draw(self.size.0, self.size.1, &[&self.picture, &self.depth], &numbers)
+    }
+}
+
 /// 2.5D camera move: the picture is split into layers by its depth map and the "camera" moves, so near things
-/// move more than far things. Rendered on the GPU (fx::shader_frame). Answers { frames, motion }.
+/// move more than far things. Rendered on the GPU (Parallax). Answers { frames, motion }.
 pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<Answer> {
     require_file(input)?;
     let (duration, amount) = (options.duration.unwrap_or(5.0), options.amount.unwrap_or(1.0));
@@ -1529,39 +1593,18 @@ pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<
                 map
             }
         };
-        // The picture and its depth map on the GPU (at most 2560 px), drawn by the parallax shader for every frame.
-        let load = |file: &str| -> Result<RgbaImage> { Ok(shrink_inside(open_picture(file)?, Some(2560.0), Some(2560.0))) };
-        let picture = load(input)?;
-        let depth_picture = load(&map)?; // grey: the shader reads its red
-        // "cover": show the middle of the picture at the frame's shape.
-        let frame_shape = f64::from(width) / f64::from(height);
-        let picture_shape = f64::from(picture.width()) / f64::from(picture.height());
-        let cover = if frame_shape > picture_shape { vec![1.0, picture_shape / frame_shape] } else { vec![frame_shape / picture_shape, 1.0] };
-        let textures = [
-            ("image", fx::Pixels { pixels: picture.as_raw(), width: picture.width(), height: picture.height() }),
-            ("depth", fx::Pixels { pixels: depth_picture.as_raw(), width: depth_picture.width(), height: depth_picture.height() }),
-        ];
+        let scene = Parallax::new(input, &map, motion, amount, width, height)?;
         let mut writer = write_video(output, &VideoOptions { width, height, fps, ..Default::default() })?;
+        let mut reader = gpu::Reader::new(width, height, &gpu::Format::RGBA, 2)?;
         let frames = js_round(duration * fps).max(1.0) as u32;
         for n in 0..frames {
-            let t = (f64::from(n) / fps / duration).min(1.0);
-            let ease = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
-            let (mut ox, mut oy, mut zoom, mut focus) = (0.0, 0.0, 0.06 * amount, 0.5); // a little zoom hides the picture's edges
-            match motion {
-                "dolly" => (zoom, focus) = (0.06 * amount + 0.16 * amount * ease, 0.2),
-                "orbit" => (ox, oy) = (0.03 * amount * (std::f64::consts::TAU * t).sin(), 0.015 * amount * (std::f64::consts::TAU * t).cos()),
-                "pan-left" => ox = 0.035 * amount * (1.0 - 2.0 * ease),
-                "pan-right" => ox = -0.035 * amount * (1.0 - 2.0 * ease),
-                "rise" => oy = 0.03 * amount * (1.0 - 2.0 * ease),
-                _ => oy = -0.03 * amount * (1.0 - 2.0 * ease), // fall
+            if let Some(done) = reader.read(&scene.at(f64::from(n) / fps / duration)?)? {
+                writer.write(&done)?;
+                reader.recycle(done);
             }
-            let uniforms = fx::Uniforms::from([
-                ("offset".to_string(), fx::UniformValue::List(vec![ox, oy])),
-                ("cover".to_string(), fx::UniformValue::List(cover.clone())),
-                ("zoom".to_string(), fx::UniformValue::Number(zoom)),
-                ("focus".to_string(), fx::UniformValue::Number(focus)),
-            ]);
-            writer.write(&fx::shader_frame(PARALLAX_SHADER, width, height, &uniforms, &textures)?)?;
+        }
+        while let Some(done) = reader.last()? {
+            writer.write(&done)?;
         }
         writer.finish()?;
         let mut result = json!({ "frames": frames, "motion": motion });
@@ -1572,73 +1615,41 @@ pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<
     })
 }
 
-// For every pixel, find which part of the picture lands there after the camera moves
-// (a few refinement steps), so near and far parts move by different amounts.
-const PARALLAX_SHADER: &str = "#version 330
-out vec4 finalColor;
-uniform sampler2D image;
-uniform sampler2D depth;
-uniform vec2 resolution;
-uniform vec2 offset;
-uniform vec2 cover;
-uniform float zoom;
-uniform float focus;
-void main() {
-  vec2 uv = gl_FragCoord.xy / resolution;
-  vec2 screen = 0.5 + (uv - 0.5) * cover;       // fill the frame, keeping the picture's shape
-  vec2 s = screen;
-  for (int k = 0; k < 8; k++) {
-    float d = texture(depth, s).r;               // 1 = near, 0 = far
-    float z = 1.0 + zoom * (0.25 + 0.75 * d);    // near things grow more when the camera moves in
-    s = 0.5 + (screen - 0.5) / z - offset * (d - focus);
+// For every pixel, find which part of the picture lands there after the camera moves (a few refinement steps), so near
+// and far parts move by different amounts.
+const PARALLAX_SHADER: &str = "fn shade(uv: vec2f) -> vec4f {
+  let screen = 0.5 + (uv - 0.5) * n.cover; // fill the frame, keeping the picture's shape
+  var s = screen;
+  for (var k = 0; k < 8; k++) {
+    let d = see(depth, s).r;                       // 1 = near, 0 = far
+    let z = 1.0 + n.zoom * (0.25 + 0.75 * d);      // near things grow more when the camera moves in
+    s = 0.5 + (screen - 0.5) / z - n.offset * (d - n.focus);
   }
-  finalColor = vec4(texture(image, clamp(s, 0.001, 0.999)).rgb, 1.0);
+  return vec4f(see(image, clamp(s, vec2f(0.001), vec2f(0.999))).rgb, 1.0);
 }";
 
 /// Color grade a picture with the same looks as video (see video::grade). strength 0..1 mixes it with the original.
 /// See-through parts stay see-through, and any picture joEdit reads works (SVG, HEIC, phone photos turned upright).
 pub fn grade(input: &str, output: &str, look: &str, strength: f64) -> Result<()> {
+    let look = video::LookSpec::Name(look.to_string()).look()?;
     if strength <= 0.0 {
-        video::grade_graph(look, 1.0, "0:v", "out", "")?; // still refuse an unknown look
         return convert(input, output, 0);
     }
-    through_ffmpeg(input, output, None, |from, to| video::grade(from, to, look, strength))
+    with_look(input, output, &video::Look { strength: strength.min(1.0), ..look }, None)
 }
 
 /// Film effects on a picture (see video::effects). See-through parts stay see-through; letterbox bars are solid black.
 pub fn effects(input: &str, output: &str, chosen: &video::Effects) -> Result<()> {
-    video::effects_graph(chosen, "0:v", "out", "")?; // refuse "no effect given" before any work
-    through_ffmpeg(input, output, chosen.letterbox.filter(|l| *l > 0.0), |from, to| video::effects(from, to, chosen))
+    chosen.check()?;
+    with_look(input, output, &video::Look::default().with_effects(chosen), chosen.frame())
 }
 
-// Run an ffmpeg picture edit (which keeps only color) on the picture's colors, then put its alpha back.
-// letterbox: the bars' shape, so they come back as solid black.
-fn through_ffmpeg(input: &str, output: &str, letterbox: Option<f64>, edit: impl Fn(&str, &str) -> Result<()>) -> Result<()> {
+fn with_look(input: &str, output: &str, look: &video::Look, letterbox: Option<f64>) -> Result<()> {
     let picture = open_picture(input)?;
     let (width, height) = picture.dimensions();
-    with_temp_dir(|folder| {
-        let (source, made) = (file_in(folder, "in.png"), file_in(folder, "out.png"));
-        let mut opaque = picture.clone();
-        opaque.pixels_mut().for_each(|p| p.0[3] = 255);
-        save_picture(&opaque, &source, 0)?;
-        edit(&source, &made)?;
-        let mut done = open_picture(&made)?;
-        if done.dimensions() != (width, height) {
-            bail!("The edit changed the picture's size.");
-        }
-        for (pixel, original) in done.pixels_mut().zip(picture.pixels()) {
-            pixel.0[3] = original.0[3];
-        }
-        if let Some(ratio) = letterbox {
-            let bar = ((f64::from(height) - f64::from(width) / ratio) / 2.0).max(0.0) as u32;
-            for y in (0..bar.min(height)).chain(height.saturating_sub(bar)..height) {
-                for x in 0..width {
-                    done.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
-                }
-            }
-        }
-        save_picture(&done, output, 0)
-    })
+    let light = Picture::from_frame(picture.as_raw(), width, height, &gpu::Format::RGBA)?;
+    let done = video::letterboxed(look.prepare(1.0)?.draw(&light, 0)?, letterbox)?.to_frame(&gpu::Format::RGBA)?;
+    save_picture(&RgbaImage::from_raw(width, height, done).context("The graphics chip gave a picture of the wrong size.")?, output, 0)
 }
 
 /// Change format based on the output file extension (e.g. .png -> .jpg, .webp, .avif). quality 1..100 (0 = the format's default).
@@ -1864,7 +1875,7 @@ pub fn commands() -> Commands {
         // Looks and effects are shared with video (ffmpeg works on single pictures too).
         (
             "grade",
-            Command::new("grade <input> <output> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid [--strength 0..1]", |a| {
+            Command::new("grade <input> <output> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid|film-print|film-night|film-portrait|film-slide|film-silver|film-faded|look.cube [--strength 0..1]", |a| {
                 let (input, output) = in_out(a)?;
                 grade(&input, &output, &string_flag(a, "look")?, optional_number_flag(a, "strength", 1.0)?)?;
                 answer(())

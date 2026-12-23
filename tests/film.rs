@@ -650,7 +650,7 @@ const CLICK: &str = "export default ({ ctx, duration, noise }) => { const n = ct
 fn a_film_without_any_model_is_rendered_and_reviewed() {
     let film = json!({
         "request": "a lamp", "idea": "It is dark, so you light it.", "shape": "320x180",
-        "look": { "palette": { "ground": "#101820", "light": "#F2B46A", "ink": "#FFF6E8" } },
+        "look": { "palette": { "ground": "#101820", "light": "#F2B46A", "ink": "#FFF6E8" }, "grade": { "name": "film-print", "strength": 0.8, "palette": "film" }, "grain": 0.06 },
         "places": { "room": "a small room" }, "sound": { "ambience": { "room": { "sound": "click.mjs", "volume": 0.02 } } },
         "shots": [
             { "id": "dark", "beat": "hook", "place": "room", "see": "A lamp comes on", "canvas": "lamp.mjs", "duration": 1.5,
@@ -676,6 +676,9 @@ fn a_film_without_any_model_is_rendered_and_reviewed() {
     let film_file = at(&folder, "film.mp4");
     // The movie file it wrote is one the movie area takes.
     assert_eq!(ok_json(&["movie", "validate", &at(&folder, ".joedit-movie.json")])["ok"], true);
+    // The film's grade is the movie's look, leaning to the film's own ground and light.
+    let movie: Value = serde_json::from_str(&fs::read_to_string(at(&folder, ".joedit-movie.json")).unwrap()).unwrap();
+    assert_eq!(movie["look"], json!({ "name": "film-print", "strength": 0.8, "palette": { "shadows": "#101820", "highlights": "#F2B46A" } }));
     // The text is in the last shot, on the palette's ground.
     frame_at(&film_file, 5.5, &file("film-end.png"));
     assert!(mean(&file("film-end.png"), Some("50x12+135+84")) > mean(&file("film-end.png"), Some("50x12+135+10")) + 0.1);
@@ -946,4 +949,17 @@ fn a_track_that_is_an_effect_does_not_turn_the_music_down() {
     assert!(dip("voice") > 4.0);
     fs::write(at(&folder, "movie.json"), json!({ "scenes": [{ "color": "red" }], "audio": [{ "file": "over.wav", "role": "noise" }] }).to_string()).unwrap();
     assert!(cli(&["movie", "render", &at(&folder, "movie.json"), &at(&folder, "x.mp4")]).stderr.contains("role"));
+}
+
+#[test]
+fn a_grade_that_is_not_one_is_a_fault_with_the_looks_there_are() {
+    let mut film = bakery();
+    for (grade, says) in [(json!("sepia"), "unknown look"), (json!({ "name": "film-print", "exposure": 12 }), "exposure"), (json!({ "sparkle": 1 }), "a grade is")] {
+        film["look"]["grade"] = grade;
+        let answer = check(&film_folder("film-grade", &film));
+        let fault = answer["faults"].as_array().unwrap().iter().find(|f| f["path"] == "/look/grade").expect("no fault");
+        assert!(fault["evidence"].as_str().unwrap().contains(says) && fault["fix"].as_str().unwrap().contains("film-print"), "{fault}");
+    }
+    film["look"]["grade"] = json!("film-portrait");
+    assert!(!check(&film_folder("film-grade", &film))["faults"].as_array().unwrap().iter().any(|f| f["path"] == "/look/grade"));
 }
