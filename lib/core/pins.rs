@@ -141,3 +141,55 @@ pub fn fetch_onnxruntime(folder: &std::path::Path, os: &str, arch: &str) -> Resu
     let note = format!("onnxruntime {ONNXRUNTIME_VERSION} {entry}\n{url}\nbytes {start}+{length}, sha256 {sha256}\nMIT License, Microsoft: https://onnxruntime.ai\n");
     std::fs::write(folder.join("VERSION"), note).map_err(|e| e.to_string())
 }
+
+/// Microsoft's WebGPU plug-in for ONNX Runtime (MIT), which runs AI models on the GPU. 0.5.0 works with 1.24.4 and
+/// newer. Only for Macs so far: the models it is used for were measured there (shared.rs, GPU_MODELS); everywhere
+/// else AI models run on the CPU.
+pub const ONNX_GPU_VERSION: &str = "0.5.0";
+
+/// The plug-in's Python package on PyPI (a zip; no Python is needed) for a system: (where it is, its SHA-256, the
+/// library inside it).
+pub fn onnx_gpu_build(os: &str, arch: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match (os, arch) {
+        ("macos", "aarch64") => (
+            "https://files.pythonhosted.org/packages/2c/c3/e047d38981e7d6f198f92b488e2c9cd12e45c73017ec851996ea69778922/onnxruntime_ep_webgpu-0.5.0-py3-none-macosx_14_0_universal2.whl",
+            "c9a757c7afaf114fde86993420810ff616e2d3046d42ae419bb0c8b9ebcf57fb",
+            "libonnxruntime_providers_webgpu.dylib",
+        ),
+        _ => return None,
+    })
+}
+
+/// True if a folder holds the pinned GPU plug-in of a system, or there is none for it.
+pub fn onnx_gpu_ready(folder: &std::path::Path, os: &str, arch: &str) -> bool {
+    onnx_gpu_build(os, arch).is_none_or(|(_, _, library)| {
+        folder.join(library).exists() && first_line_is(&folder.join("VERSION-GPU"), &format!("onnxruntime-ep-webgpu {ONNX_GPU_VERSION} {library}"))
+    })
+}
+
+/// Put the GPU plug-in (and a VERSION-GPU note) in ONNX Runtime's folder, unless it is already there or this system
+/// has none.
+pub fn fetch_onnx_gpu(folder: &std::path::Path, os: &str, arch: &str) -> Result<(), String> {
+    use std::io::Read;
+    if onnx_gpu_ready(folder, os, arch) {
+        return Ok(());
+    }
+    let Some((url, sha256, library)) = onnx_gpu_build(os, arch) else { return Ok(()) };
+    let failed = |error: String| format!("Downloading ONNX Runtime's GPU plug-in from {url} failed: {error}");
+    let mut package = Vec::new();
+    ureq::get(url).call().map_err(|e| failed(e.to_string()))?.into_body().into_reader().read_to_end(&mut package).map_err(|e| failed(e.to_string()))?;
+    let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&package));
+    if got != sha256 {
+        return Err(failed(format!("wrong checksum (expected {sha256}, got {got})")));
+    }
+    let mut bytes = Vec::new();
+    zip::ZipArchive::new(std::io::Cursor::new(package))
+        .and_then(|mut zip| Ok(zip.by_name(&format!("onnxruntime_ep_webgpu/{library}"))?.read_to_end(&mut bytes)?))
+        .map_err(|e| failed(e.to_string()))?;
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let part = folder.join(format!("{library}.part"));
+    std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, folder.join(library)).map_err(|e| e.to_string())?;
+    let note = format!("onnxruntime-ep-webgpu {ONNX_GPU_VERSION} {library}\n{url}\nsha256 {sha256}\nMIT License, Microsoft: https://onnxruntime.ai\n");
+    std::fs::write(folder.join("VERSION-GPU"), note).map_err(|e| e.to_string())
+}

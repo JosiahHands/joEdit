@@ -3632,20 +3632,83 @@ pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Re
     kept.downcast::<T>().map_err(|_| anyhow!("The model \"{key}\" was loaded as another type."))
 }
 
+/// The model files that run on the GPU: the ones that measured faster there with the same output (M5 Pro, ONNX Runtime
+/// 1.31 with its WebGPU plug-in 0.5.0; milliseconds per run on the CPU and on the GPU). Not here, also measured: vision
+/// and sounds (about 1.4x, but slower than the CPU when the GPU is busy), faces (no faster), stems (1.3x, but it needs
+/// 8 GB) and cutout (the plug-in cannot run it).
+const GPU_MODELS: &[(&str, &str)] = &[
+    ("depth", "onnx/model.onnx"),            // 127 → 59
+    ("objects", "onnx/model.onnx"),          // 42 → 21
+    ("read", "onnx/vision_encoder.onnx"),    // 375 → 194
+    ("read", "onnx/encoder_model_q4.onnx"),  // 100 → 27
+    ("whisper", "onnx/encoder_model.onnx"),  // 77 → 35
+    ("speakers", "onnx/model.onnx"),         // 68 → 31
+];
+
 /// One ONNX file of an installed model, ready to run with ONNX Runtime (lock it to run: `session.lock()`).
-/// file: e.g. "onnx/model.onnx".
+/// file: e.g. "onnx/model.onnx". It runs on the GPU when it is one of GPU_MODELS and this computer can, else on the CPU
+/// (always there with JOEDIT_AI_CPU=1).
 pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Session>>> {
     let path = require_model(name)?.join(file);
     load_model(&format!("onnx:{}", path.display()), || {
+        let environment = onnx_environment()?;
+        let builder = || ort::session::Session::builder(&environment).map_err(|e| anyhow!("{e}"));
+        if GPU_MODELS.contains(&(name, file)) && onnx_gpu(&environment) {
+            let gpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider")).take(1);
+            // A GPU that cannot load it is no reason to stop: the CPU can.
+            if let Ok(session) = builder()?.with_devices(gpu, None).map_err(|e| anyhow!("{e}")).and_then(|mut b| b.commit_from_file(&path).map_err(|e| anyhow!("{e}"))) {
+                return Ok(Mutex::new(session));
+            }
+        }
         // On the CPU, like Transformers.js did: ort's default hands models to CoreML on macOS, which can stall for minutes.
-        let session = ort::session::Session::builder(&onnx_environment()?)
-            .map_err(|e| anyhow!("{e}"))?
-            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+        let cpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "CPUExecutionProvider")).take(1);
+        let session = builder()?
+            .with_devices(cpu, None)
             .map_err(|e| anyhow!("{e}"))?
             .commit_from_file(&path)
             .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
         Ok(Mutex::new(session))
     })
+}
+
+// True when AI models can run on this computer's GPU: ONNX Runtime's GPU plug-in is there, loads (once per run) and
+// finds one.
+fn onnx_gpu(environment: &ort::environment::Environment) -> bool {
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| {
+        let Some((_, _, library)) = onnx_gpu_build(std::env::consts::OS, std::env::consts::ARCH) else { return false };
+        let library = LIBS.join("onnxruntime").join(library);
+        if std::env::var("JOEDIT_AI_CPU").is_ok_and(|v| !v.is_empty()) || !library.exists() {
+            return false;
+        }
+        without_stderr(|| environment.register_ep_library("webgpu", dunce::simplified(&library)).is_ok())
+            && environment.devices().any(|device| device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider"))
+    })
+}
+
+// Run something with this program's error messages switched off for that moment. Loading the GPU plug-in makes macOS
+// print "Class MATStreamingSessionDelegate is implemented in both ... mysterious crashes" (Microsoft put the same
+// class for its usage data in both libraries, which joEdit turns off), which means nothing here.
+#[cfg(unix)]
+fn without_stderr<T>(work: impl FnOnce() -> T) -> T {
+    use std::os::fd::AsRawFd;
+    let Ok(nowhere) = fs::OpenOptions::new().write(true).open("/dev/null") else { return work() };
+    let kept = unsafe { libc::dup(2) };
+    if kept < 0 {
+        return work();
+    }
+    unsafe { libc::dup2(nowhere.as_raw_fd(), 2) };
+    let result = work();
+    unsafe {
+        libc::dup2(kept, 2);
+        libc::close(kept);
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn without_stderr<T>(work: impl FnOnce() -> T) -> T {
+    work()
 }
 
 static ONNX: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
@@ -3663,6 +3726,7 @@ pub fn onnx_environment() -> Result<ort::environment::Environment> {
     let environment = ort::init_from(dunce::simplified(&library))
         .map_err(|e| anyhow!("Could not load ONNX Runtime ({e}). Install it again: joedit install onnxruntime"))?
         .with_name("joedit")
+        .with_telemetry(false)
         .build()
         .map_err(|e| anyhow!("Could not start ONNX Runtime: {e}"))?;
     Ok(ONNX.get_or_init(|| environment).clone())
@@ -3671,7 +3735,12 @@ pub fn onnx_environment() -> Result<ort::environment::Environment> {
 /// Install ONNX Runtime, the engine every ONNX AI model runs on, into a folder (libs/onnxruntime).
 pub fn install_onnxruntime(folder: &Path) -> Result<()> {
     eprintln!("Adding the onnxruntime add-on (ONNX Runtime {ONNXRUNTIME_VERSION})");
-    fetch_onnxruntime(folder, std::env::consts::OS, std::env::consts::ARCH).map_err(|e| anyhow!(e))
+    fetch_onnxruntime(folder, std::env::consts::OS, std::env::consts::ARCH).map_err(|e| anyhow!(e))?;
+    // Without the GPU plug-in AI models still run, on the CPU: the next `joedit setup` tries again.
+    if let Err(error) = fetch_onnx_gpu(folder, std::env::consts::OS, std::env::consts::ARCH) {
+        warn(&format!("{error}. AI models will run on the CPU."));
+    }
+    Ok(())
 }
 
 /// ONNX Runtime's library in the onnxruntime add-on (libonnxruntime.dylib, onnxruntime.dll ...).
@@ -3977,7 +4046,10 @@ pub static ADD_ONS: &[AddOn] = &[
         needed_by: "AI models",
         license: "MIT",
         found: || onnxruntime_file().exists(),
-        current: || onnxruntime_ready(&LIBS.join("onnxruntime"), std::env::consts::OS, std::env::consts::ARCH),
+        current: || {
+            let (folder, os, arch) = (LIBS.join("onnxruntime"), std::env::consts::OS, std::env::consts::ARCH);
+            onnxruntime_ready(&folder, os, arch) && onnx_gpu_ready(&folder, os, arch)
+        },
         // setup installs it whenever .models/ holds a model (an update from joEdit 3.0, where it was built in).
         wanted: || AI_MODELS.keys().any(|name| is_model_installed(name)),
         install: install_onnxruntime,
