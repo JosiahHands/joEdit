@@ -481,6 +481,25 @@ fn upscale_makes_a_video_bigger_with_ai_detail_keeping_its_sound() {
 }
 
 #[test]
+fn generate_says_what_is_wrong_before_any_long_work() {
+    setup();
+    let refused = |extra: &[&str], words: &str| {
+        let mut args = vec!["video", "generate", "never.mp4"];
+        args.extend(extra);
+        let run = cli(&args);
+        assert!(run.code == 1 && run.stderr.contains(words), "{extra:?}: {}", run.stderr);
+    };
+    refused(&[], "--prompt");
+    refused(&["--prompt", "Sound: only a sound"], "Describe the clip");
+    refused(&["--prompt", "a wave", "--upscale", "huge"], "--upscale must be");
+    refused(&["--prompt", "a wave", "--image", "no-such.png"], "no-such.png");
+    refused(&["--prompt", "a wave", "--image", &file("in.mp4"), "--end-image", "no-such.png"], "no-such.png");
+    refused(&["--prompt", "a wave", "--sound"], "after \"Sound:\"");
+    let can = joedit::areas::video::can_generate();
+    assert_eq!((can["installed"].as_bool(), can["install"].as_str().map(|i| i.contains("install videogen"))), (Some(has_pack("videogen")), Some(true)));
+}
+
+#[test]
 fn generate_makes_a_clip_from_a_description_on_this_gpu() {
     if !has_pack("videogen") {
         return skip("videogen pack not installed");
@@ -495,7 +514,8 @@ fn generate_makes_a_clip_from_a_description_on_this_gpu() {
         [&result["frames"], &result["rendered"]["width"], &result["rendered"]["height"], &result["width"], &result["height"]],
         [&json!(25), &json!(256), &json!(256), &json!(256), &json!(240)]
     );
-    assert!(["full", "gpu", "offload", "small", "mps", "cpu"].contains(&result["memory"].as_str().unwrap_or("")));
+    assert!(["streamed", "full", "gpu", "offload", "small", "cpu"].contains(&result["memory"].as_str().unwrap_or("")));
+    assert_eq!(result["model"], json!("wan-5b")); // without a picture there is one choice
     let made = info(&file("gen.mp4"));
     assert_eq!((made.width, made.height), (256, 240));
     near(made.duration, 1.04, 0.05);

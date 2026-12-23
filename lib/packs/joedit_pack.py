@@ -79,7 +79,10 @@ def _torch_cuda():
 
 
 def _apple_gpu_gb():
-    """GPU memory held by PyTorch on Apple Silicon (Metal memory is not counted in the process's RAM), or None."""
+    """GPU memory held on Apple Silicon by MLX or PyTorch (Metal memory is not counted in the process's RAM), or None."""
+    mlx = sys.modules.get("mlx.core")
+    if mlx is not None:
+        return (mlx.get_active_memory() + mlx.get_cache_memory()) / 1024**3
     torch = sys.modules.get("torch")
     if torch is None or not torch.backends.mps.is_available():
         return None
@@ -109,11 +112,16 @@ def _measured(make, models, args, progress):
     if torch:
         torch.cuda.reset_peak_memory_stats()
     progress.apple_gpu_peak = 0.0
+    mlx = sys.modules.get("mlx.core")
+    if mlx is not None:
+        mlx.reset_peak_memory()
     started = time.time()
     result = make(models, args, progress) or {}
     result["seconds"] = round(time.time() - started, 1)
     if torch:
         result["vramGb"] = round(torch.cuda.max_memory_allocated() / 1024**3, 1)  # the most GPU memory the job used
+    elif mlx is not None:
+        result["vramGb"] = round(mlx.get_peak_memory() / 1024**3, 1)
     elif progress.apple_gpu_peak:
         result["vramGb"] = round(progress.apple_gpu_peak, 1)  # the most seen at a progress report (Apple Silicon)
     result["ramGb"] = peak_ram_gb()

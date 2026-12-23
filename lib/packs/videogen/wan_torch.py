@@ -1,0 +1,181 @@
+# The Wan 2.2 video models on NVIDIA GPUs, with PyTorch and diffusers. (run.py uses wan_mlx.py on Macs instead.)
+#
+# How it fits on small computers (the --memory plan, picked from the GPU and RAM unless given):
+#   full     22 GB+: everything on the GPU, up to 1280x704.
+#   gpu      14-22 GB: the video model on the GPU, the text model only while reading the prompt; up to 960x544.
+#   offload  10-14 GB: the video model streams onto the GPU layer by layer; up to 832x480.
+#   small    under 10 GB: a 4-bit 5B model (saved once, then loaded quickly), or the 14B one layer by layer; up to 832x480.
+#   cpu      no NVIDIA GPU: only to check that it works; very slow.
+# Only one model at a time is in memory when RAM is tight. The VAE works in tiles below 22 GB.
+import gc
+import os
+
+import numpy
+import torch
+
+MAX_SIZE = {"full": (1280, 704), "gpu": (960, 544), "offload": (832, 480), "small": (832, 480), "cpu": (512, 288)}
+DISTILLED = "{0}_noise_260412/wan2.2_i2v_A14b_{0}_noise_lightx2v_4step_720p_260412-Q5_K_S.gguf"
+
+
+def saved_4bit(part):
+    """Where the 4-bit copy of a model part is kept (made the first time the "small" plan runs)."""
+    home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
+    return os.path.join(home, "fastwan-4bit", part)
+
+
+def in_4bit(kind, config, source, part, **options):
+    """A model in 4-bit numbers: made from the full one the first time, then read from the saved copy."""
+    if not os.path.exists(saved_4bit(part)):
+        config = config(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
+        kind.from_pretrained(source, subfolder=part, quantization_config=config, **options).save_pretrained(saved_4bit(part))
+        gc.collect()
+    return kind.from_pretrained(saved_4bit(part), **options)
+
+
+class Engine:
+    def __init__(self, places):
+        self.places = places
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.ram = float(os.environ.get("JOEDIT_RAM_GB") or 0)
+        self.memory = "cpu"
+        self.loaded = {}  # "network" and "vae": (what it is, the model)
+
+    def plan(self, model, wanted, draft):
+        """Which way to run, and the biggest size it renders."""
+        if self.device == "cpu":
+            self.memory = "cpu"
+        elif wanted != "auto":
+            self.memory = wanted
+        else:
+            vram = torch.cuda.get_device_properties(0).total_memory / 1e9
+            self.memory = "full" if vram >= 22 else "gpu" if vram >= 14 else "offload" if vram >= 10 and self.ram >= 24 else "small"
+        most = (832, 480) if model == "wan-14b" or draft else (1280, 704)
+        return self.memory, min(most, MAX_SIZE[self.memory])
+
+    def _get(self, slot, what, make):
+        """The model in this slot, loaded when it is not the one asked for."""
+        if self.loaded.get(slot, (None,))[0] != what:
+            self._drop(slot)
+            self.loaded[slot] = (what, make())
+        return self.loaded[slot][1]
+
+    def _drop(self, *slots):
+        for slot in slots:
+            self.loaded.pop(slot, None)
+        gc.collect()
+        if self.device == "cuda":
+            torch.cuda.empty_cache()
+
+    def words(self, prompt):
+        """The prompt as the numbers the video model reads (umT5): (512, 4096), zeros after the words."""
+        from transformers import BitsAndBytesConfig, T5TokenizerFast, UMT5EncoderModel
+
+        if self.ram < 48 or self.memory == "small":
+            self._drop("network")  # the text model (11 GB) and the video model do not fit together
+        source, options = self.places["text"], {"torch_dtype": torch.bfloat16}
+
+        def load():
+            if self.memory == "small" and self.device == "cuda":
+                return in_4bit(UMT5EncoderModel, BitsAndBytesConfig, source, "text_encoder", **options)
+            # On the GPU when it is big, else on the CPU (slower, but only once per prompt).
+            return UMT5EncoderModel.from_pretrained(source, subfolder="text_encoder", **options).to("cuda" if self.memory == "full" else "cpu")
+
+        tokenizer = T5TokenizerFast.from_pretrained(source, subfolder="tokenizer")  # (AutoTokenizer wants a config.json this repo lacks)
+        tokens = tokenizer([" ".join(prompt.split())], max_length=512, truncation=True, return_tensors="pt")
+        with torch.no_grad():
+            text = load()
+            hidden = text(tokens.input_ids.to(text.device), tokens.attention_mask.to(text.device)).last_hidden_state[0]
+        words = numpy.zeros((512, hidden.shape[-1]), numpy.float32)
+        words[: len(hidden)] = hidden.float().cpu().numpy()
+        del text, hidden
+        self._drop()
+        return words
+
+    def network(self, model, part):
+        """The video model as a function: (latents, words, noise of each frame 0..1000, tick) to the direction towards noise."""
+        from diffusers import WanTransformer3DModel
+
+        dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+
+        def load():
+            by_layer = self.memory == "offload"
+            if model == "wan-14b":
+                from diffusers import GGUFQuantizationConfig
+
+                network = WanTransformer3DModel.from_single_file(
+                    os.path.join(self.places["distilled"], DISTILLED.format(part)), config=self.places["wan-14b"], subfolder="transformer",
+                    quantization_config=GGUFQuantizationConfig(compute_dtype=dtype), torch_dtype=dtype)
+                by_layer = by_layer or self.memory == "small"
+            elif self.memory == "small":
+                from diffusers import BitsAndBytesConfig
+
+                return in_4bit(WanTransformer3DModel, BitsAndBytesConfig, self.places[model], "transformer", torch_dtype=dtype)
+            else:
+                network = WanTransformer3DModel.from_pretrained(self.places[model], subfolder="transformer", torch_dtype=dtype)
+            if by_layer:  # the weights stay in RAM; two blocks at a time go onto the GPU, while the ones before are working
+                network.enable_group_offload(onload_device=torch.device(self.device), offload_device=torch.device("cpu"),
+                                             offload_type="block_level", num_blocks_per_group=2, use_stream=self.device == "cuda" and model == "wan-5b")
+                return network
+            return network.to(self.device)
+
+        network = self._get("network", (model, part, self.memory), load)
+
+        def run(latents, words, noise, tick):
+            blocks = len(network.blocks)
+            done = [0]
+
+            def count(*_):
+                done[0] += 1
+                tick(done[0], blocks)
+
+            hooks = [block.register_forward_hook(count) for block in network.blocks]
+            x = torch.from_numpy(numpy.asarray(latents, numpy.float32)).permute(3, 0, 1, 2)[None].to(self.device, dtype)
+            words = torch.from_numpy(words)[None].to(self.device, dtype)
+            if model == "wan-5b":  # every patch has its frame's noise
+                noise = torch.tensor(numpy.asarray(noise, numpy.float32)).repeat_interleave(x.shape[3] * x.shape[4] // 4)[None]
+            else:
+                noise = torch.tensor([float(noise[0])])
+            try:
+                with torch.no_grad():
+                    out = network(hidden_states=x, timestep=noise.to(self.device), encoder_hidden_states=words, return_dict=False)[0]
+            finally:
+                for hook in hooks:
+                    hook.remove()
+            return out[0].permute(1, 2, 3, 0).float().cpu().numpy()
+
+        return run
+
+    def _vae(self, model):
+        from diffusers import AutoencoderKLWan
+
+        def load():
+            half = self.memory == "small"
+            vae = AutoencoderKLWan.from_pretrained(self.places[model], subfolder="vae", torch_dtype=torch.bfloat16 if half else torch.float32).to(self.device)
+            if self.memory != "full":
+                vae.enable_tiling()
+            return vae
+
+        vae = self._get("vae", (model, self.memory), load)
+        side = lambda values: torch.tensor(values, device=vae.device, dtype=torch.float32).view(1, -1, 1, 1, 1)
+        return vae, side(vae.config.latents_mean), side(vae.config.latents_std)
+
+    def encode(self, model, pictures):
+        """Pictures (1 frame, then fours; -1..1) as latents."""
+        vae, mean, spread = self._vae(model)
+        clip = torch.from_numpy(numpy.concatenate(list(pictures))).permute(3, 0, 1, 2)[None].to(vae.device, vae.dtype)
+        with torch.no_grad():
+            latents = (vae.encode(clip).latent_dist.mode().float() - mean) / spread
+        return latents[0].permute(1, 2, 3, 0).cpu().numpy()
+
+    def decode(self, model, latents):
+        """The finished latents as pictures, one at a time: arrays of (height, width, 3) bytes."""
+        if self.ram < 48 and self.memory != "full":
+            self._drop("network")
+        vae, mean, spread = self._vae(model)
+        latents = torch.from_numpy(latents.astype(numpy.float32)).permute(3, 0, 1, 2)[None].to(vae.device)
+        with torch.no_grad():
+            clip = vae.decode((latents * spread + mean).to(vae.dtype), return_dict=False)[0][0]  # 3 x frames x height x width, -1..1
+        for n in range(clip.shape[1]):  # (a frame at a time, so the whole clip is never in RAM as full numbers)
+            yield ((clip[:, n].float().clamp(-1, 1) + 1) * 127.5 + 0.5).byte().permute(1, 2, 0).cpu().numpy()
+        del clip
+        self._drop()

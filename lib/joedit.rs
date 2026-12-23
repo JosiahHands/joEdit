@@ -371,7 +371,7 @@ pub fn bench(only: &[String], output: &str) -> Result<Answer> {
             }),
             "videogen" => (
                 "5 s clip, 832x480",
-                video::generate(&file(&format!("clip-{n}.mp4")), "waves rolling onto a beach at sunset", &video::GenerateOptions { seconds: Some(5.0), width: Some(832.0), height: Some(480.0), seed, ..Default::default() }),
+                video::generate(&file(&format!("clip-{n}.mp4")), &video::GenerateVideo { prompt: "waves rolling onto a beach at sunset".into(), seconds: Some(5.0), width: Some(832.0), height: Some(480.0), seed, ..Default::default() }),
             ),
             _ => return None,
         })
@@ -586,7 +586,7 @@ fn tools() -> Commands {
         ),
         (
             "install",
-            Command::new("install <add-on, model, asset or pack> [--extra sft,base,xl]  (--extra: the song pack's bigger models)", |a| install(a.arg(0), a.flag("extra").unwrap_or(""))),
+            Command::new("install <add-on, model, asset or pack> [--extra sft,base,xl|14b]  (--extra: bigger models of a pack: song sft,base,xl; videogen 14b)", |a| install(a.arg(0), a.flag("extra").unwrap_or(""))),
         ),
         (
             "bench",

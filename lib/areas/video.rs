@@ -1726,33 +1726,56 @@ pub fn follow_filter(input: &str, aspect: &str, folder: &str, options: &FollowOp
     })
 }
 
-/// Options for `generate`. Defaults: seconds 5, 1280x720, steps 3, upscale "fast", memory "auto".
+/// What `generate` makes. Defaults: seconds 5, 1280x720, a new seed every time, model "auto", upscale "fast", memory "auto".
 #[derive(Debug, Clone, Default)]
-pub struct GenerateOptions {
-    pub image: Option<String>,
+pub struct GenerateVideo {
+    pub prompt: String,
+    pub image: Option<String>,     // the first picture
+    pub end_image: Option<String>, // the last one
     pub seconds: Option<f64>,
     pub width: Option<f64>,
     pub height: Option<f64>,
-    pub steps: Option<f64>,
     pub seed: Option<f64>,
-    pub upscale: Option<String>,
-    pub memory: Option<String>,
+    pub model: Option<String>, // auto | wan-5b | wan-14b
+    pub sound: bool,
+    pub draft: bool,
+    pub upscale: Option<String>, // fast | photo | art | none
+    pub memory: Option<String>,  // NVIDIA: auto | full | gpu | offload | small
 }
 
-/// Make a clip from a description, or bring a picture to life (videogen pack: FastWan 2.2 TI2V-5B, 3 steps).
-/// It runs on GPUs from 8 GB up: the pack renders as big as this computer does well (480p on small GPUs), then the clip
-/// is upscaled to width x height (upscale: "fast", "photo", "art" with the upscaler asset, or "none" to keep it as rendered).
+/// Can `generate` run here: { installed, engine (the model it takes for a picture), models, install, secondsPerItem (the
+/// last 5-second clip made on this computer) }. The pack keeps these facts in .packs/videogen/clips.json.
+pub fn can_generate() -> Value {
+    let installed = is_pack_installed("videogen");
+    let facts = read_json(&path_string(PACK_ENVIRONMENTS.join("videogen").join("clips.json"))).unwrap_or_default();
+    let models: Vec<&str> = facts["models"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let engine = if models.contains(&"wan-14b") { "wan-14b" } else { "wan-5b" };
+    json!({
+        "installed": installed,
+        "engine": engine,
+        "models": models,
+        "install": format!("{CLI} install videogen"),
+        "secondsPerItem": if installed { facts["seconds"][engine].clone() } else { Value::Null },
+    })
+}
+
+/// Bring a picture to life, go from a first picture to a last one, or make a clip from a description alone (videogen
+/// pack: Wan 2.2, see packs/videogen/run.py). It renders as big as this computer does well, then the clip is upscaled to
+/// width x height (upscale: "fast", "photo", "art" with the upscaler asset, or "none" to keep it as rendered).
 /// Longer than 5 seconds: made in 5-second pieces that continue from each other; "a | b | c" gives each piece its own prompt.
+/// sound: the words after "Sound:" in the prompt become the clip's sound (`sound generate`).
 /// Answers the pack's result plus { rendered, width, height, upscaled, duration } (bench reads seconds, loadSeconds, ramGb, vramGb).
-pub fn generate(output: &str, prompt: &str, options: &GenerateOptions) -> Result<Answer> {
-    if prompt.trim().is_empty() {
+pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
+    let (prompt, sound_words) = match options.prompt.split_once("Sound:") {
+        Some((prompt, words)) => (prompt.trim(), words.trim()),
+        None => (options.prompt.trim(), ""),
+    };
+    if prompt.is_empty() {
         bail!("Describe the clip with --prompt, e.g. --prompt \"waves rolling onto a beach at sunset, slow camera push\".");
-    }
-    if let Some(image) = &options.image {
-        require_file(image)?;
     }
     let width = even(options.width.unwrap_or(1280.0));
     let height = even(options.height.unwrap_or(720.0));
+    let seconds = options.seconds.unwrap_or(5.0);
     let style = options.upscale.as_deref().unwrap_or("fast");
     if !["fast", "photo", "art", "none"].contains(&style) {
         bail!("--upscale must be fast, photo, art or none.");
@@ -1760,49 +1783,87 @@ pub fn generate(output: &str, prompt: &str, options: &GenerateOptions) -> Result
     with_temp_dir(|folder| {
         let frames = folder.join("frames");
         let mut args = strings![
-            path_string(&frames), "--prompt", prompt, "--seconds", options.seconds.unwrap_or(5.0), "--width", width, "--height", height,
-            "--steps", options.steps.unwrap_or(3.0), "--memory", options.memory.as_deref().unwrap_or("auto"),
+            path_string(&frames), "--prompt", prompt, "--seconds", seconds, "--width", width, "--height", height,
+            "--model", options.model.as_deref().unwrap_or("auto"), "--memory", options.memory.as_deref().unwrap_or("auto"),
         ];
-        if let Some(image) = &options.image {
-            // Absolute: the pack's worker may run in another folder (started by an earlier command).
-            args.extend(strings!["--image", path_string(std::path::absolute(image)?)]);
+        for (flag, picture) in [("--image", &options.image), ("--end-image", &options.end_image)] {
+            if let Some(picture) = picture {
+                // Absolute: the pack's worker may run in another folder (started by an earlier command).
+                args.extend(strings![flag, path_string(std::path::absolute(require_file(picture)?)?)]);
+            }
         }
         if let Some(seed) = options.seed {
             args.extend(strings!["--seed", seed]);
         }
+        if options.draft {
+            args.push("--draft".into());
+        }
+        // The sound first: when it cannot be made, that is known before the long wait for the picture.
+        let sound = file_in(folder, "sound.wav");
+        if options.sound {
+            if sound_words.is_empty() {
+                bail!("Say what is heard at the end of --prompt, after \"Sound:\", e.g. \"... Sound: waves breaking on rocks, distant gulls, wind\".");
+            }
+            make_sound(&sound, sound_words, seconds, options.seed)?;
+        }
         let result = run_pack("videogen", &args)?;
         let number = |name: &str| result[name].as_f64().unwrap_or(0.0);
         let (rendered_width, rendered_height, fps) = (number("width"), number("height"), number("fps"));
-        let raw = file_in(folder, "raw.mp4");
-        ffmpeg(&strings!["-framerate", fps, "-i", file_in(&frames, "%05d.png"), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", raw])?;
+        let mut clip = file_in(folder, "raw.mp4");
+        ffmpeg(&strings!["-framerate", fps, "-i", file_in(&frames, "%05d.png"), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "12", clip])?;
+        fs::remove_dir_all(&frames)?;
+        // The 14B model makes 16 frames a second: the ones between are added, so the clip fits a 24 fps film.
+        if fps < 24.0 && !options.draft {
+            let smooth = file_in(folder, "smooth.mp4");
+            interpolate(&clip, &smooth, 24.0, "auto")?;
+            clip = smooth;
+        }
         let mut upscaled = "no".to_string();
         let (w, h) = (f64::from(width), f64::from(height));
-        // The model works in blocks of 32 pixels (960x540 renders as 960x544), so any other size is fitted to exactly the one asked for.
-        let fit = format!("scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}");
-        if style == "none" || (rendered_width == w && rendered_height == h) {
-            ffmpeg(&["-i", &raw, "-c", "copy", output])?;
-        } else if rendered_width >= w && rendered_height >= h {
-            ffmpeg(&strings!["-i", raw, "-vf", fit, "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", output])?;
-        } else if is_asset_installed("upscaler") {
+        if style != "none" && !options.draft && is_asset_installed("upscaler") && (rendered_width < w || rendered_height < h) {
             let big = file_in(folder, "big.mp4");
-            upscale(&raw, &big, &UpscaleOptions { width: Some(w.min(rendered_width * 4.0)), style: Some(style.to_string()), scale: None })?;
-            // The model's shape (e.g. 832x480) can differ a little from the one asked for: fill the frame, cropping the edges.
-            let fill = format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}");
-            ffmpeg(&strings!["-i", big, "-vf", fill, "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", output])?;
+            upscale(&clip, &big, &UpscaleOptions { width: Some(w.min(rendered_width * 4.0)), style: Some(style.to_string()), scale: None })?;
+            clip = big;
             upscaled = style.to_string();
-        } else {
-            ffmpeg(&strings!["-i", raw, "-vf", fit, "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", output])?;
+        } else if style != "none" && rendered_width < w {
             upscaled = format!("resized ({CLI} install upscaler for AI detail)");
         }
+        // The model works in blocks of 32 pixels (960x540 renders as 960x544): fill exactly the frame asked for, cropping the edges.
+        let mut finish = strings!["-i", clip];
+        if options.sound {
+            finish.extend(strings!["-i", sound, "-map", "0:v:0", "-map", "1:a:0", "-af", "apad", "-shortest", "-c:a", "aac", "-b:a", "192k"]);
+        }
+        if style == "none" || (rendered_width == w && rendered_height == h) {
+            finish.extend(strings!["-c:v", "copy"]);
+        } else {
+            let fill = format!("scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}");
+            finish.extend(strings!["-vf", fill, "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"]);
+        }
+        finish.push(output.to_string());
+        ffmpeg(&finish)?;
         // The pack's result, then what was made (width and height replace the rendered size, in place).
+        let made_clip = info(output)?;
         let mut made = answer(&result)?;
-        made.insert("rendered".into(), json!({ "width": result["width"], "height": result["height"] }));
-        made.insert("width".into(), if style == "none" { result["width"].clone() } else { json!(width) });
-        made.insert("height".into(), if style == "none" { result["height"].clone() } else { json!(height) });
+        made.insert("rendered".into(), json!({ "width": result["width"], "height": result["height"], "fps": fps }));
+        made.insert("width".into(), json!(made_clip.width));
+        made.insert("height".into(), json!(made_clip.height));
+        made.insert("fps".into(), json!(round(made_clip.fps)));
         made.insert("upscaled".into(), json!(upscaled));
         made.insert("duration".into(), json!(round(number("frames") / fps)));
         Ok(made)
     })
+}
+
+// The sound of a generated clip: `sound generate`, from the words after "Sound:".
+fn make_sound(output: &str, words: &str, seconds: f64, seed: Option<f64>) -> Result<()> {
+    let Some(command) = sound::commands().swap_remove("generate") else {
+        bail!("This joEdit cannot make sounds from words yet. Leave --sound out and add sound with `{CLI} sound sfx` or `{CLI} video add-audio`.");
+    };
+    let mut flags = IndexMap::from([("prompt".to_string(), words.to_string()), ("duration".to_string(), seconds.min(30.0).to_string())]);
+    if let Some(seed) = seed {
+        flags.insert("seed".into(), seed.to_string());
+    }
+    (command.run)(&Args { positional: vec![output.to_string()], flags }).map(|_| ())
 }
 
 /// Picture-in-picture: a small video in a corner of the main one. Sound comes from the main video.
@@ -2292,22 +2353,26 @@ pub fn commands() -> Commands {
         (
             "generate",
             Command::new(
-                r#"generate <output.mp4> --prompt "what happens, camera move, style" [--image start.png] [--seconds 5] [--width 1280] [--height 720] [--steps 3] [--seed N] [--upscale fast|photo|art|none] [--memory auto|full|gpu|offload|small]  (needs: install videogen, a GPU with 8 GB+)"#,
+                r#"generate <output.mp4> --prompt "what happens, camera move, style" [--image first.png] [--end-image last.png] [--seconds 5] [--width 1280] [--height 720] [--seed N] [--model auto|wan-14b|wan-5b] [--draft] [--sound] [--upscale fast|photo|art|none] [--memory auto|full|gpu|offload|small]  (--draft: small and quick, to judge the motion; --sound: from the words after "Sound:" in the prompt; --memory: NVIDIA only; needs: install videogen [--extra 14b], a Mac with Apple Silicon or an NVIDIA GPU with 8 GB+)"#,
                 |a| {
                     if a.arg(0).is_empty() {
                         bail!("Missing output path.");
                     }
-                    let options = GenerateOptions {
+                    let options = GenerateVideo {
+                        prompt: a.flag("prompt").unwrap_or("").to_string(),
                         image: a.flag_string("image"),
-                        seconds: Some(optional_number_flag(a, "seconds", 5.0)?),
-                        width: Some(optional_number_flag(a, "width", 1280.0)?),
-                        height: Some(optional_number_flag(a, "height", 720.0)?),
-                        steps: Some(optional_number_flag(a, "steps", 3.0)?),
+                        end_image: a.flag_string("end-image"),
+                        seconds: a.number("seconds")?,
+                        width: a.number("width")?,
+                        height: a.number("height")?,
                         seed: a.number("seed")?,
+                        model: a.flag_string("model"),
+                        sound: a.is_true("sound"),
+                        draft: a.is_true("draft"),
                         upscale: a.flag_string("upscale"),
                         memory: a.flag_string("memory"),
                     };
-                    generate(a.arg(0), a.flag("prompt").unwrap_or(""), &options)
+                    generate(a.arg(0), &options)
                 },
             ),
         ),
