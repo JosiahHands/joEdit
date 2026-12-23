@@ -668,20 +668,22 @@ pub fn write_json_file(path: impl AsRef<Path>, data: &impl Serialize) -> Result<
         let _ = fs::remove_file(&temporary);
         return Err(anyhow!("Could not write {}: {error}", path.display()));
     }
-    // Windows refuses to replace a file another program is reading at that moment: try again for a second.
+    put_in_place(&temporary, path).map_err(|error| anyhow!("Could not write {}: {error}", path.display()))
+}
+
+// Give a file written under a temporary name its real one. Windows refuses while another program (a virus scanner, say)
+// reads either of them: try again for a second.
+fn put_in_place(temporary: &Path, path: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
-        match fs::rename(&temporary, path) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && tries < 50 => {
-                tries += 1;
-                sleep_ms(20);
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                return Err(anyhow!("Could not write {}: {error}", path.display()));
-            }
+        let Err(error) = fs::rename(temporary, path) else { return Ok(()) };
+        let in_use = error.kind() == std::io::ErrorKind::PermissionDenied || cfg!(windows) && error.raw_os_error() == Some(32);
+        if !in_use || tries == 50 {
+            let _ = fs::remove_file(temporary);
+            return Err(error);
         }
+        tries += 1;
+        sleep_ms(20);
     }
 }
 
@@ -1695,9 +1697,7 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
     }
     let part = with_suffix(path, &format!(".{}.part", random_id(6)));
     fs::write(&part, bytes)?;
-    fs::rename(&part, path).inspect_err(|_| {
-        let _ = fs::remove_file(&part);
-    })?;
+    put_in_place(&part, path)?;
     Ok(true)
 }
 

@@ -238,11 +238,13 @@ fn answer_letters(folder: &Path) {
         if !has_extension(&path_string(&ask), &["ask"]) {
             continue;
         }
-        let answer = read_json(&path_string(&ask))
-            .and_then(|asked| letter_outlines(asked["text"].as_str().unwrap_or(""), asked["font"].as_str().unwrap_or(""), asked["weight"].as_i64().unwrap_or(700) as i32))
+        // A question that cannot be read or answered this moment (Windows, when a virus scanner looks at it) is taken again.
+        let Ok(asked) = read_json(&path_string(&ask)) else { continue };
+        let answer = letter_outlines(asked["text"].as_str().unwrap_or(""), asked["font"].as_str().unwrap_or(""), asked["weight"].as_i64().unwrap_or(700) as i32)
             .map_or_else(|error| json!({ "error": error.to_string() }), |lines| json!({ "lines": lines }));
-        let _ = std::fs::remove_file(&ask);
-        let _ = write_if_changed(&ask.with_extension("json"), answer.to_string().as_bytes());
+        if write_if_changed(&ask.with_extension("json"), answer.to_string().as_bytes()).is_ok() {
+            let _ = std::fs::remove_file(&ask);
+        }
     }
 }
 

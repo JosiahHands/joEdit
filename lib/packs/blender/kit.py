@@ -205,14 +205,17 @@ def _letters(text, font, weight):
     ask = os.path.join(LETTERS, f"{next(_asked)}.ask")
     with open(ask + ".part", "w", encoding="utf8") as file:
         json.dump({"text": text, "font": font, "weight": int(weight)}, file)
-    os.replace(ask + ".part", ask)
-    answer, until = ask[:-4] + ".json", time.time() + 60
-    while not os.path.exists(answer):
-        if time.time() > until:
-            raise RuntimeError("joEdit did not answer with the letters.")
-        time.sleep(0.005)
-    with open(answer, encoding="utf8") as file:
-        found = json.load(file)
+    answer, until, found = ask[:-4] + ".json", time.time() + 60, None
+    while found is None:
+        try:
+            if os.path.exists(ask + ".part"):
+                os.replace(ask + ".part", ask)
+            with open(answer, encoding="utf8") as file:
+                found = json.load(file)
+        except OSError:  # no answer yet (or, on Windows, a virus scanner is looking at the file)
+            if time.time() > until:
+                raise RuntimeError("joEdit did not answer with the letters.") from None
+            time.sleep(0.005)
     if "error" in found:
         raise ValueError(found["error"])
     return found["lines"]
