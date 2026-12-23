@@ -400,7 +400,7 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
     let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
     all.extend(bt709(args));
-    run_with("ffmpeg", &all, &[], cwd).map(|_| ())
+    run_with("ffmpeg", &reading_alpha(&all), &[], cwd).map(|_| ())
 }
 
 const VIDEO_FILES: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
@@ -467,23 +467,49 @@ pub fn bt709<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     args
 }
 
-// HDR inputs found by probing, remembered per file (and its size and time), so a command that runs ffmpeg many
-// times probes each input once.
-static HDR_FILES: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+/// ffmpeg arguments that also read the transparency of VP8 and VP9 files (see `Stream::alpha_decoder`): the decoder
+/// that can is named in front of each input that needs it. `ffmpeg` and `read_frames` do this themselves; a command
+/// that starts FFMPEG on its own goes through here.
+pub fn reading_alpha<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for (at, arg) in args.iter().map(AsRef::as_ref).enumerate() {
+        if arg == "-i"
+            && let Some(input) = args.get(at + 1).map(AsRef::as_ref).filter(|input| has_extension(input, &["webm", "mkv"]))
+            && let Some(decoder) = video_facts(input).alpha_decoder
+        {
+            all.extend(strings!["-c:v", decoder]);
+        }
+        all.push(arg.to_string());
+    }
+    all
+}
+
+// What ffmpeg has to be told about an input, found by probing and remembered per file (and its size and time), so a
+// command that runs ffmpeg many times probes each input once.
+#[derive(Debug, Clone, Copy, Default)]
+struct VideoFacts {
+    hdr: bool,
+    alpha_decoder: Option<&'static str>,
+}
+static VIDEO_FACTS: LazyLock<Mutex<HashMap<String, VideoFacts>>> = LazyLock::new(Default::default);
 
 /// True if a file's (first) video is HDR (see `Stream::is_hdr`). Pictures, sounds and unreadable files are not.
 pub fn is_hdr_file(path: &str) -> bool {
-    let Ok(meta) = fs::metadata(path) else { return false };
+    video_facts(path).hdr
+}
+
+fn video_facts(path: &str) -> VideoFacts {
+    let Ok(meta) = fs::metadata(path) else { return VideoFacts::default() };
     if !meta.is_file() || has_extension(path, &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "txt", "json", "srt", "vtt", "ass", "cube"]) {
-        return false;
+        return VideoFacts::default();
     }
     let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
     let key = format!("{path}|{}|{modified}", meta.len());
-    if let Some(found) = HDR_FILES.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(found) = VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return *found;
     }
-    let found = probe(path).ok().and_then(|p| p.video().map(Stream::is_hdr)).unwrap_or(false);
-    HDR_FILES.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found);
+    let found = probe(path).ok().and_then(|p| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder() })).unwrap_or_default();
+    VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found);
     found
 }
 
@@ -909,6 +935,22 @@ impl Stream {
         rate > 0.0 && average > 0.0 && (rate - average).abs() / rate > 0.01
     }
 
+    /// True if the picture has see-through parts (or can have them): yuva420p, rgba, gbrap, ya8 ...
+    pub fn has_alpha(&self) -> bool {
+        let format = self.pix_fmt.as_deref().unwrap_or("");
+        ["yuva", "gbrap", "ya", "rgba", "bgra", "argb", "abgr"].iter().any(|start| format.starts_with(start))
+    }
+
+    /// The decoder that reads this video's transparency, when ffmpeg's own does not: VP8 and VP9 keep it beside the
+    /// picture, and only libvpx reads that.
+    pub fn alpha_decoder(&self) -> Option<&'static str> {
+        match self.codec_name.as_str() {
+            "vp8" if self.has_alpha() => Some("libvpx"),
+            "vp9" if self.has_alpha() => Some("libvpx-vp9"),
+            _ => None,
+        }
+    }
+
     /// True for HDR video (PQ or HLG light): it needs `HDR_TO_SDR` before anything shows it as SDR.
     pub fn is_hdr(&self) -> bool {
         matches!(self.color_transfer.as_deref(), Some("smpte2084" | "arib-std-b67"))
@@ -947,10 +989,13 @@ pub fn probe(input: &str) -> Result<Probe> {
             .unwrap_or(0);
         let sideways = rotation.abs() % 180 == 90;
         let (width, height) = (s["width"].as_u64().unwrap_or(0) as u32, s["height"].as_u64().unwrap_or(0) as u32);
+        // See-through VP8 and VP9: ffprobe says yuv420p, and only the file's alpha_mode tells (see alpha_decoder).
+        let beside = s["tags"].as_object().is_some_and(|tags| tags.iter().any(|(name, value)| name.eq_ignore_ascii_case("alpha_mode") && value == "1"));
+        let pix_fmt = text(&s["pix_fmt"]).map(|format| if beside && format.starts_with("yuv4") { format.replacen("yuv", "yuva", 1) } else { format });
         streams.push(Stream {
             index: s["index"].as_u64().unwrap_or(0) as u32,
             codec_name: text(&s["codec_name"]).unwrap_or_default(),
-            pix_fmt: if codec_type == "video" { text(&s["pix_fmt"]) } else { None },
+            pix_fmt: pix_fmt.filter(|_| codec_type == "video"),
             width: if sideways { height } else { width },
             height: if sideways { width } else { height },
             rotation,
@@ -1077,7 +1122,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     args.extend(strings!["-f", "rawvideo", "-"]);
     let (messages, stderr) = Messages::new()?;
     let mut command = Process::new(FFMPEG.as_str());
-    command.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
+    command.args(reading_alpha(&args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
     let mut child = spawn_safely(&mut command).map_err(|error| not_installed("ffmpeg", error))?;
     let stdout = child.stdout.take().context("ffmpeg gave no output")?;
     let limit = options.count.filter(|c| *c != 0).map(u64::from);

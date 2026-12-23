@@ -1670,7 +1670,7 @@ impl Running {
     fn start(args: &[String], cwd: Option<&str>, feed: bool) -> Result<Running> {
         let (messages, stderr) = Messages::new()?;
         let mut command = std::process::Command::new(FFMPEG.as_str());
-        command.args(args).stderr(stderr);
+        command.args(reading_alpha(args)).stderr(stderr);
         if feed {
             command.stdin(Stdio::piped()).stdout(Stdio::null());
         } else {

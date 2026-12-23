@@ -1702,6 +1702,7 @@ version = "0.0.0"
 dependencies = [
  "dunce",
  "flate2",
+ "half",
  "image",
  "joedit",
  "moxcms",

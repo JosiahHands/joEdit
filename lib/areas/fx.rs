@@ -25,11 +25,6 @@ fn is_picture(path: &str) -> bool {
     has_extension(path, PICTURE_FILES)
 }
 
-// Does an ffmpeg pixel format carry transparency (yuva420p, rgba, gbrap, ya8 ...)?
-fn has_alpha(format: &str) -> bool {
-    ["yuva", "gbrap", "ya", "rgba", "bgra", "argb", "abgr"].iter().any(|start| format.starts_with(start))
-}
-
 /// Start the graphics chip now (else the first effect starts it), to learn early that there is none.
 pub fn start_gpu() -> Result<()> {
     gpu::gpu().map(|_| ())
@@ -2065,7 +2060,7 @@ pub fn apply(input: &str, output: &str, options: &ApplyOptions) -> Result<Answer
         let rate = if details.fps > 0.0 { details.fps } else { 30.0 };
         (width, height, fps, duration) = (even(f64::from(details.width)), even(f64::from(details.height)), rate, details.duration);
         audio = details.has_audio.then(|| input.to_string());
-        see_through = probe(input)?.video().and_then(|v| v.pix_fmt.clone()).is_some_and(|format| has_alpha(&format));
+        see_through = probe(input)?.video().is_some_and(Stream::has_alpha);
     }
     // A see-through picture or video stays see-through in a .mov (ProRes 4444) or .webm (VP9 with alpha).
     let transparent = see_through && has_extension(output, &["mov", "webm"]);

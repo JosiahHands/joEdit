@@ -5,6 +5,7 @@ mod common;
 
 use common::*;
 use joedit::areas::fx;
+use joedit::strings;
 use std::fs;
 use std::sync::LazyLock;
 
@@ -290,4 +291,52 @@ fn every_transition_starts_and_ends_on_its_pictures_and_takes_its_settings() {
     assert!(near(frame("fadecolor", "color=#FF0000,colorPhase=0.5", 0.5), &[255, 0, 0, 255]));
     assert!(frame("burn", "color=#0000FF", 0.5)[2] > frame("burn", "color=#FF0000", 0.5)[2] + 60);
     assert!(near(frame("pixelize", "squaresMin=4 4,steps=0", 1.0), &to));
+}
+
+#[test]
+fn a_see_through_webm_stays_see_through() {
+    if !fx_files() {
+        return;
+    }
+    // VP9 and VP8 keep transparency beside the picture; ffprobe calls both yuv420p.
+    let alpha = |clip: &str| {
+        let frame = joedit::core::shared::grab_frame(clip, 0.2, None).unwrap().unwrap();
+        frame.pixels[(32 * 64 + 32) * 4..][..4].to_vec()
+    };
+    for (name, encoder) in [("vp9", strings!["-c:v", "libvpx-vp9"]), ("vp8", strings!["-c:v", "libvpx", "-auto-alt-ref", "0"])] {
+        let clip = file(&format!("fx-clear-{name}.webm"));
+        let mut args = strings!["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xE0C020@0.2:s=64x64:r=10:d=0.5,format=yuva420p"];
+        args.extend(encoder);
+        args.extend(strings!["-pix_fmt", "yuva420p", "-b:v", "1M", clip]);
+        run_ffmpeg(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(joedit::core::shared::probe(&clip).unwrap().video().unwrap().pix_fmt.as_deref(), Some("yuva420p"), "{name}");
+        assert!(alpha(&clip)[3].abs_diff(51) <= 2, "{name}: {:?}", alpha(&clip));
+        for output in ["webm", "mov"] {
+            let made = file(&format!("fx-clear-{name}-out.{output}"));
+            ok(&["fx", "apply", &clip, &made, "--effect", "invert"]);
+            let color = alpha(&made);
+            assert!(color[3].abs_diff(51) <= 2 && color[2] > 180 && color[0] < 60, "{name} to {output}: {color:?}");
+        }
+        // As a layer on a video, the video shows through: 80% of dark blue, 20% of yellow.
+        let over = file(&format!("fx-clear-{name}-over.mp4"));
+        ok(&["video", "overlay", &file("fx-a.mp4"), &clip, &over, "--width", "1"]);
+        frame_at(&over, 0.2, &file("fx-over.png"));
+        near_color(&pixel(&file("fx-over.png"), 160, 90), 0x46, 0x5a, 0x6d);
+    }
+}
+
+#[test]
+fn an_agents_whole_shader_reads_and_writes_plain_values() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    // White at half alpha, and a color where the picture covers nothing, come through as they are.
+    let run = |code: &str, picture: &[u8]| {
+        let source = format!("#version 330\nout vec4 finalColor;\nuniform sampler2D photo;\nuniform vec2 resolution;\nvoid main() {{ {code} }}\n");
+        let pictures = [("photo", fx::Pixels { pixels: picture, width: 4, height: 4 })];
+        fx::shader_frame(&source, 4, 4, &Default::default(), &pictures).unwrap()[..4].to_vec()
+    };
+    let hidden = [200, 100, 50, 0].repeat(16);
+    assert_eq!(run("finalColor = vec4(1.0, 1.0, 1.0, 0.5) + texture(photo, vec2(0.5)) * 0.0;", &hidden), [255, 255, 255, 128]);
+    assert_eq!(run("finalColor = texture(photo, gl_FragCoord.xy / resolution);", &hidden), hidden[..4]);
 }

@@ -784,6 +784,7 @@ fn chroma(at: vec2i) -> vec2f {
     }
   }
   if (f.premultiplied > 0.0) {
+    if (f.curve == 3.0) { return vec4f(gamut(c.rgb), c.a); }
     if (c.a <= 0.0) { return vec4f(0.0); }
     c = vec4f(c.rgb / c.a, c.a);
   }
@@ -799,10 +800,15 @@ const PACK: &str = "
 fn colour(at: vec2i) -> vec4f {
   let c = textureLoad(picture, clamp(at, vec2i(0), vec2i(f.size) - 1), 0);
   let a = clamp(c.a, 0.0, 1.0);
-  if (f.kind == 2.0 && f.premultiplied > 0.0) { return c; }
+  // Linear and premultiplied is what the picture holds: nothing to undo (light that covers nothing is kept too).
+  if (f.curve == 3.0 && f.premultiplied > 0.0) {
+    let light = vec4f(gamut(c.rgb), c.a);
+    if (f.kind == 2.0) { return light; }
+    return clamp(light, vec4f(0.0), vec4f(1.0));
+  }
   if (a <= 0.0) { return vec4f(0.0); }
   let code = encode(gamut(c.rgb / a));
-  if (f.kind == 2.0) { return vec4f(code, a); }
+  if (f.kind == 2.0) { return vec4f(select(code, code * a, f.premultiplied > 0.0), a); }
   let kept = clamp(code, vec3f(0.0), vec3f(1.0));
   return vec4f(select(kept, kept * a, f.premultiplied > 0.0), a);
 }

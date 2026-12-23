@@ -56,6 +56,33 @@ fn pictures_come_back_exactly_as_they_went_in() {
 }
 
 #[test]
+fn float_frames_hold_the_colour_their_format_asks_for() {
+    if !has_gpu() {
+        return;
+    }
+    // Premultiplied values (red 0.25 at half alpha), in and out in the same format: they come back.
+    let floats = |bytes: Vec<u8>| -> [f32; 4] { bytes[..8].chunks(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect::<Vec<_>>().try_into().unwrap() };
+    let bytes = |c: [f32; 4]| -> Vec<u8> { c.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect::<Vec<_>>().repeat(16) };
+    let wide = [Gamut::Bt709, Gamut::P3, Gamut::Bt2020];
+    for (curve, gamut) in [Curve::Srgb, Curve::Pq, Curve::Hlg, Curve::Linear].into_iter().flat_map(|curve| wide.map(|gamut| (curve, gamut))) {
+        for premultiplied in [true, false] {
+            let format = Format { packing: Packing::RgbaFloat, premultiplied, colour: Colour { curve, gamut, ..Colour::SRGB }, dither: false };
+            let values = [0.25, 0.2, 0.15, 0.5];
+            let back = floats(Picture::from_frame(&bytes(values), 4, 4, &format).unwrap().to_frame(&format).unwrap());
+            assert!(back.iter().zip(values).all(|(a, b)| (a - b).abs() < 0.004), "{curve:?} {gamut:?} premultiplied {premultiplied}: {back:?}");
+        }
+    }
+    // Light inside, sRGB out: half the light of white at half alpha is 0.735 x 0.5.
+    let half_light = Picture::filled(4, 4, [0.25, 0.25, 0.25, 0.5]).unwrap();
+    let srgb = Format { packing: Packing::RgbaFloat, premultiplied: true, colour: Colour::SRGB, dither: false };
+    close(floats(half_light.to_frame(&srgb).unwrap()), [0.3677, 0.3677, 0.3677, 0.5], 0.002);
+    // Light that covers nothing (a glow on see-through) and light above white stay in linear floats.
+    let glow = [2.0, 0.5, 0.1, 0.0];
+    let linear = Format { colour: Colour { curve: Curve::Linear, ..Colour::SRGB }, ..srgb };
+    close(floats(Picture::from_frame(&bytes(glow), 4, 4, &linear).unwrap().to_frame(&linear).unwrap()), glow, 0.001);
+}
+
+#[test]
 fn every_video_layout_keeps_its_values() {
     if !has_gpu() {
         return;
