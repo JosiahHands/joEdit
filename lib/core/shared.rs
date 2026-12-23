@@ -857,6 +857,12 @@ pub struct Stream {
     /// The picture's color primaries: "bt709", "bt2020" ...
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_primaries: Option<String>,
+    /// How its YUV is mixed from red, green and blue: "bt709", "smpte170m" (BT.601), "bt2020nc" ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<String>,
+    /// "tv" (black is 16) or "pc" (full range: black is 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_range: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -962,6 +968,8 @@ pub fn probe(input: &str) -> Result<Probe> {
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
             color_transfer: text(&s["color_transfer"]).filter(|t| t != "unknown"),
             color_primaries: text(&s["color_primaries"]).filter(|p| p != "unknown"),
+            color_space: text(&s["color_space"]).filter(|p| p != "unknown"),
+            color_range: text(&s["color_range"]).filter(|p| p != "unknown"),
             codec_type,
         });
     }
@@ -1626,6 +1634,9 @@ pub const FONT_FAMILIES: &[(&str, &str)] = &[
     ("JetBrainsMono.ttf", "JetBrains Mono"),
 ];
 
+/// Inter's shapes for big text.
+pub const INTER_DISPLAY: &str = "Inter Display";
+
 thread_local! {
     // joEdit's fonts (and any a drawing registers), and the collection Skia's text looks fonts up in.
     static FONTS_IN_USE: (TypefaceFontProvider, FontCollection) = make_font_collection();
@@ -1637,15 +1648,19 @@ pub fn font_collection() -> FontCollection {
 }
 
 // Add a typeface under a family name. Variable fonts (Inter, Montserrat …) hold every weight in one file:
-// they get one instance per weight, so weight 800 draws bold instead of the file's default weight.
+// they get one instance per weight, so weight 800 draws bold instead of the file's default weight. "Inter Display" is
+// Inter in the shapes it has for big sizes (its optical size axis).
 fn register_family(provider: &mut TypefaceFontProvider, typeface: skia_safe::Typeface, family: &str) {
+    use skia_safe::font_arguments::variation_position::Coordinate;
     let weight = skia_safe::FourByteTag::from_chars('w', 'g', 'h', 't');
-    let axis = typeface.variation_design_parameters().unwrap_or_default().into_iter().find(|a| a.tag == weight);
+    let axes = typeface.variation_design_parameters().unwrap_or_default();
+    let optical = axes.iter().find(|a| family == INTER_DISPLAY && a.tag == skia_safe::FourByteTag::from_chars('o', 'p', 's', 'z')).map(|a| Coordinate { axis: a.tag, value: a.max });
+    let axis = axes.into_iter().find(|a| a.tag == weight);
     match axis {
         Some(axis) => {
             for w in (100..=900).step_by(100) {
                 let value = (w as f32).clamp(axis.min, axis.max);
-                let coordinates = [skia_safe::font_arguments::variation_position::Coordinate { axis: weight, value }];
+                let coordinates: Vec<Coordinate> = [Coordinate { axis: weight, value }].into_iter().chain(optical).collect();
                 let position = skia_safe::font_arguments::VariationPosition { coordinates: &coordinates };
                 let arguments = skia_safe::FontArguments::new().set_variation_design_position(position);
                 if let Some(instance) = typeface.clone_with_arguments(&arguments) {
@@ -1666,6 +1681,9 @@ fn make_font_collection() -> (TypefaceFontProvider, FontCollection) {
         if let Some(bytes) = font_bytes(file)
             && let Some(typeface) = system.new_from_data(skia_safe::Data::new_copy(bytes), None)
         {
+            if *family == "Inter" {
+                register_family(&mut own, typeface.clone(), INTER_DISPLAY);
+            }
             register_family(&mut own, typeface, family);
         }
     }
@@ -4654,11 +4672,12 @@ impl Default for Brand {
     }
 }
 
-/// joEdit's own look: dark background, white text, violet and gold.
+/// What is used when a film has no brand of its own: ink and paper, a signal red, and the yellow of film subtitles. One
+/// family of letters.
 pub fn default_brand() -> Brand {
     Brand {
-        colors: BrandColors { background: "#0B0B0F".into(), text: "#FFFFFF".into(), primary: "#7C5CFF".into(), accent: "#FFD166".into() },
-        fonts: BrandFonts { heading: "Montserrat".into(), body: "Inter".into() },
+        colors: BrandColors { background: "#101213".into(), text: "#F2F4F3".into(), primary: "#D8362A".into(), accent: "#F6DE5C".into() },
+        fonts: BrandFonts { heading: "Inter".into(), body: "Inter".into() },
         logo: None,
     }
 }

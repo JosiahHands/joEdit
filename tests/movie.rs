@@ -820,7 +820,7 @@ fn render_options_choose_codec_size_fps_quality_and_sound_only_outputs() {
     ok_json(&["movie", "render", &movie, &wav]);
     near(video::info(&wav).unwrap().duration, 3.0, 0.05);
     for (flags, says) in [
-        (vec!["--codec", "av1"], "--codec is h264 or hevc"),
+        (vec!["--codec", "av1"], "--codec is h264, hevc, hevc10, prores"),
         (vec!["--size", "320x320"], "not the movie's shape"),
         (vec!["--quality", "70"], "--quality is the encoder's CRF"),
     ] {
@@ -846,11 +846,11 @@ fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
         ],
     });
     let movie = write(&dir, "keys.json", &film);
-    // The names joEdit 3.2.0 (CACHE_VERSION 9) gives this movie's cached scenes and picture (a final and a draft).
+    // The names joEdit 4.0 (CACHE_VERSION 10) gives this movie's cached parts and picture (a final and a draft).
     ok_json(&["movie", "render", &movie, &at(&dir, "keys.mp4")]);
     ok_json(&["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]);
-    for name in ["scene-705a386d5c4b5ca4.mkv", "scene-e51246027e3cf00e.mkv", "picture-77df3aec33f98e71.mp4", "scene-b256fd595a8f8b65.mkv", "picture-8ceeca0212e18052.mp4"] {
-        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 9");
+    for name in ["part-2575b0d574c5369a.mp4", "part-25adc74a41c1d572.mp4", "picture-a840700b46810ac0.mp4", "part-3d234a65265ac287.mp4", "part-bb5aab1899629336.mp4", "picture-c47c3a4fe9306e85.mp4"] {
+        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 10");
     }
     // A movie written from the Rust types reads back as valid (fields not given are left out, not null).
     use joedit::areas::movie::{Movie, Scene, validate};
@@ -967,7 +967,7 @@ fn a_movie_render_job_reports_its_progress() {
 
 #[test]
 fn a_gpu_transition_keeps_the_cuts_after_it_on_their_frames() {
-    if !has_raylib() {
+    if !has_gpu() {
         return skip("no GPU");
     }
     let dir = folder("movie-gpu-cut", &[]);
@@ -984,4 +984,119 @@ fn a_gpu_transition_keeps_the_cuts_after_it_on_their_frames() {
         rgba(&at(&dir, "frame.png"), Some("1x1+32+32"))[1] > 128
     };
     assert!(!green(85.0) && green(86.0));
+}
+
+// ---------- 4.0: composed on the graphics chip ----------
+
+// How many frames a video has.
+fn frames_of(path: &str) -> u64 {
+    let out = std::process::Command::new(joedit::core::shared::FFPROBE.as_str())
+        .args(["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path])
+        .output()
+        .expect("ffprobe");
+    String::from_utf8_lossy(&out.stdout).trim().trim_end_matches(',').parse().expect("a number of frames")
+}
+
+#[test]
+fn brand_colors_are_exact_in_every_codec_whatever_the_look() {
+    let dir = folder("movie-codecs", &[]);
+    let brand = [("#7C5CFF", [124.0, 92.0, 255.0]), ("#D8362A", [216.0, 54.0, 42.0]), ("#101213", [16.0, 18.0, 19.0])];
+    let scenes: Vec<Value> = brand.iter().map(|(color, _)| json!({ "color": color, "duration": 0.5 })).collect();
+    let movie = write(&dir, "brand.json", &json!({ "size": "320x180", "fps": 10, "look": "film-print", "effects": { "grain": 0.4, "vignette": 0.6 }, "scenes": scenes }));
+    for (codec, output, format) in [("h264", "a.mp4", "yuv420p"), ("hevc", "b.mp4", "yuv420p"), ("hevc10", "c.mp4", "yuv420p10le"), ("prores", "d.mov", "yuv422p10le")] {
+        let film = at(&dir, output);
+        ok(&["movie", "render", &movie, &film, "--codec", codec]);
+        let probed = joedit::core::shared::probe(&film).unwrap();
+        assert_eq!(probed.video().unwrap().pix_fmt.as_deref(), Some(format), "{codec}");
+        assert_eq!(frames_of(&film), 15, "{codec}");
+        for (n, (color, wanted)) in brand.iter().enumerate() {
+            let still = at(&dir, "brand.png");
+            frame_at(&film, 0.5 * n as f64 + 0.25, &still);
+            let seen = rgb(&still, 5, 5);
+            assert!(seen.iter().zip(wanted).all(|(a, b)| (a - b).abs() <= 2.0), "{color} became {seen:?} in {codec}");
+        }
+    }
+    let wrong = cli(&["movie", "render", &movie, &at(&dir, "e.mp4"), "--codec", "prores"]);
+    assert!(wrong.code == 1 && wrong.stderr.contains(".mov"), "{}", wrong.stderr);
+}
+
+#[test]
+fn every_transition_goes_from_one_scene_to_the_next_in_its_own_frames() {
+    let dir = folder("movie-transitions", &[]);
+    let names: Vec<&str> = joedit::areas::movie::TRANSITIONS.to_vec();
+    let mut scenes = vec![json!({ "color": "#ff0000", "duration": 0.6 })];
+    for (n, name) in names.iter().enumerate() {
+        let color = if n % 2 == 0 { "#0000ff" } else { "#ff0000" };
+        scenes.push(json!({ "color": color, "duration": 1, "transition": { "type": name, "duration": 0.4 } }));
+    }
+    let movie = write(&dir, "all.json", &json!({ "size": "160x90", "fps": 10, "scenes": scenes }));
+    let film = at(&dir, "all.mp4");
+    ok(&["movie", "render", &movie, &film]);
+    // 6 frames, and 10 less 4 for each scene after it: parts are joined without losing or doubling a frame.
+    assert_eq!(frames_of(&film), 6 + 6 * names.len() as u64);
+    let still = at(&dir, "one.png");
+    for (n, name) in names.iter().enumerate() {
+        let start = 0.2 + 0.6 * n as f64;
+        let (old, new) = if n % 2 == 0 { (0, 2) } else { (2, 0) };
+        for (time, shown) in [(start - 0.15, old), (start + 0.35, new)] {
+            frame_at(&film, time, &still);
+            for (x, y) in [(3, 3), (80, 45), (156, 86)] {
+                let c = rgb(&still, x, y);
+                assert!(c[shown] > 235.0 && c[2 - shown] < 20.0, "{name}: {c:?} at {x},{y} at {time}s");
+            }
+        }
+        // (A time answers the first frame from there on: this is the third of the four that change. zoomin only zooms in
+        // the first two, which one flat colour does not show.)
+        frame_at(&film, start + 0.15, &still);
+        let pixels = rgba(&still, None);
+        let half = pixels.chunks(4).filter(|p| p[old] > 235 && p[2 - old] < 20).count();
+        assert!(half < pixels.len() / 4, "{name} has not begun in its third frame");
+    }
+}
+
+#[test]
+fn a_look_is_a_name_a_cube_file_or_settings_and_a_cube_domain_maps_its_inputs() {
+    let dir = folder("movie-looks", &[]);
+    paint(&at(&dir, "grey.png"), 160, 90, |_, _| [128, 128, 128, 255]);
+    // Nothing changes over 0..2: a table that is read with its domain ignored would double the picture instead.
+    let table = "LUT_3D_SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 2.0 2.0 2.0\n0 0 0\n2 0 0\n0 2 0\n2 2 0\n0 0 2\n2 0 2\n0 2 2\n2 2 2\n";
+    fs::write(at(&dir, "wide.cube"), table).unwrap();
+    fs::write(at(&dir, "half.cube"), table.replace("2 0 0", "1 0 0").replace("2 2 0", "1 2 0").replace("2 0 2", "1 0 2").replace("2 2 2\n", "1 2 2\n")).unwrap();
+    let shown = |look: Value| {
+        let movie = write(&dir, "look.json", &json!({ "size": "160x90", "fps": 10, "look": look, "scenes": [{ "image": "grey.png", "motion": "none", "duration": 0.5 }] }));
+        ok(&["movie", "render", &movie, &at(&dir, "look.mp4")]);
+        frame_at(&at(&dir, "look.mp4"), 0.2, &at(&dir, "look.png"));
+        rgb(&at(&dir, "look.png"), 80, 45)
+    };
+    let same = shown(json!("wide.cube"));
+    assert!(same.iter().all(|v| (v - 128.0).abs() < 3.0), "a table that changes nothing gave {same:?}");
+    let red = shown(json!({ "lut": "half.cube" }));
+    assert!((red[0] - 64.0).abs() < 4.0 && (red[1] - 128.0).abs() < 3.0, "half the red gave {red:?}");
+    let brighter = shown(json!({ "exposure": 1 }));
+    assert!((brighter[0] - 176.0).abs() < 4.0, "twice the light of 128 is 176, not {brighter:?}"); // sRGB
+    let warm = shown(json!({ "name": "film-silver", "palette": { "middle": "#ff8000" }, "paletteStrength": 0.5 }));
+    assert!(warm[0] > warm[2] + 15.0, "no orange in {warm:?}");
+    // Mistakes are named, with what there is.
+    let film = |look: Value| write(&dir, "bad.json", &json!({ "look": look, "scenes": [{ "image": "grey.png" }] }));
+    has_all(&errors(&film(json!("sepia"))), &["unknown look \"sepia\"", "film-print"]);
+    has_all(&errors(&film(json!("none.cube"))), &["file not found: none.cube"]);
+    has_all(&errors(&film(json!({ "exposure": 9 }))), &["\"exposure\" is a number from -4 to 4"]);
+    has_all(&errors(&film(json!({ "sparkle": 9 }))), &["look is a name, a .cube file, or settings: name, lut"]);
+}
+
+#[test]
+fn what_moves_fast_is_blurred_as_a_camera_would_and_motion_blur_0_is_sharp() {
+    let dir = folder("movie-blur", &[]);
+    paint(&at(&dir, "white.png"), 40, 40, |_, _| WHITE);
+    // 32 pixels a frame: the shutter is open for half of that.
+    let film = |blur: Value| json!({ "size": "320x180", "fps": 10, "motionBlur": blur, "scenes": [{ "color": "black", "duration": 1, "layers": [
+        { "image": "white.png", "width": 0.125, "keys": [{ "time": 0, "x": 0 }, { "time": 1, "x": 1 }] }] }] });
+    let greys = |blur: f64| {
+        let movie = write(&dir, "blur.json", &film(json!(blur)));
+        ok(&["movie", "render", &movie, &at(&dir, "blur.mp4")]);
+        frame_at(&at(&dir, "blur.mp4"), 0.5, &at(&dir, "blur.png"));
+        rgba(&at(&dir, "blur.png"), Some("320x1+0+90")).chunks(4).filter(|p| (40..215).contains(&p[0])).count()
+    };
+    let (blurred, sharp) = (greys(0.5), greys(0.0));
+    assert!(blurred > 16 && sharp < 8, "blurred: {blurred} grey pixels in the row, sharp: {sharp}");
 }
