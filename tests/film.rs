@@ -217,6 +217,30 @@ fn a_real_person_speaks_on_camera_only_with_consent() {
 }
 
 #[test]
+fn a_talking_clip_lasts_as_long_as_its_shot() {
+    let mut film = bakery();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=300:duration=1", &file("film-short-line.wav")]);
+    film["shots"][0]["line"] = json!({ "says": "Come in.", "file": file("film-short-line.wav") });
+    film["shots"][0]["speaks"] = json!(true);
+    film["shots"][0]["duration"] = json!(2);
+    let folder = film_folder("film-talk", &film);
+    let engines = Engines {
+        can_talk: || ready("faces"),
+        // A clip as long as the speech it is given, as the real one is.
+        talk: |photo, speech, output, _| {
+            run_ffmpeg(&["-loglevel", "error", "-y", "-loop", "1", "-framerate", "25", "-i", photo, "-i", speech, "-pix_fmt", "yuv420p", "-shortest", output]);
+            Ok(Answer::new())
+        },
+        ..studio()
+    };
+    film::stills(&folder, &["slap".into()], 1, &engines).unwrap();
+    film::pick(&folder, "slap", "1", "she looks at us", &engines).unwrap();
+    film::shoot(&folder, &["slap".into()], 1, &engines).unwrap();
+    let length = state(&folder)["shots"]["slap"]["clips"][0]["duration"].as_f64().unwrap();
+    assert!(length >= 2.0, "the shot would freeze after its line: {length} s");
+}
+
+#[test]
 fn a_line_makes_its_shot_longer_and_runs_over_the_cuts() {
     let mut film = bakery();
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=300:duration=3", &file("film-line.wav")]);

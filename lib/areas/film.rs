@@ -987,6 +987,13 @@ impl Slot {
     }
 }
 
+/// Where in its clip a shot starts: a little of the start is left out when there is room, because first frames are a
+/// generated clip's weakest. Not of a talking one: its lips follow the line.
+fn clip_start(shot: &Shot, slot: &Slot, duration: f64) -> f64 {
+    let most = if shot.source() == Source::Generated && !shot.speaks { 0.2 } else { 0.0 };
+    ((duration - slot.length() - slot.under) / 2.0).clamp(0.0, most)
+}
+
 /// The whole film in time.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Timeline {
@@ -2265,10 +2272,8 @@ impl Project {
         // A clip that was made for it.
         if let Some((take, unchosen)) = self.shown(&shot.id, true) {
             let need = slot.length() + slot.under;
-            // A little of the start is left out when there is room: first frames are a clip's weakest.
-            let from = ((take.duration - need) / 2.0).clamp(0.0, if shot.source() == Source::Generated { 0.2 } else { 0.0 });
             scene["video"] = json!(take.file);
-            scene["from"] = json!(round_to(from, 3));
+            scene["from"] = json!(round_to(clip_start(shot, slot, take.duration), 3));
             scene["volume"] = json!(shot.volume.unwrap_or(0.0));
             if unchosen {
                 faults.push(not_chosen(&self.folder, shot, "clip", take));
@@ -2921,7 +2926,7 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
                     let slot = &time.slots[from];
                     let picture = project.path(&format!(".joedit-cache/first-{}.png", shot.id));
                     make_folder(&picture)?;
-                    let take = project.take(&other, true).map_or(0.0, |t| ((t.duration - slot.length() - slot.under) / 2.0).clamp(0.0, 0.2));
+                    let take = project.take(&other, true).map_or(0.0, |t| clip_start(&film.shots[from], slot, t.duration));
                     video::frame(&clip, &picture, (take + slot.length() - 1.0 / time.fps).max(0.0))?;
                     Some(picture)
                 }
@@ -2957,7 +2962,12 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
                 let sound = line.file.clone().or_else(|| project.state.lines.get(&shot.id).map(|m| m.file.clone())).context("The line is not spoken yet.")?;
                 let who = line.by.as_ref().or(shot.cast.first()).and_then(|name| film.cast.get(name)).map(Described::full).unwrap_or_default();
                 let consent = who.consent.unwrap_or_else(|| "a face made by a picture model, not a real person".into());
-                (engines.talk)(first.as_deref().unwrap_or(""), &project.path(&sound), &file, &consent).with_context(failed)?;
+                // What the shot hears: the line from the cut on (`lead` starts it earlier), then quiet to the end of the shot.
+                let heard = project.path(&format!(".joedit-cache/speech-{}.wav", shot.id));
+                make_folder(&heard)?;
+                let early = slot.line.map_or(0.0, |[from, _]| slot.start - from);
+                ffmpeg(&strings!["-ss", early, "-i", project.path(&sound), "-af", "apad", "-t", need + 0.1, heard])?;
+                (engines.talk)(first.as_deref().unwrap_or(""), &heard, &file, &consent).with_context(failed)?;
             } else {
                 // A little longer than the shot, so the cut can leave out the clip's weak first and last frames.
                 let options = GenerateVideo {
