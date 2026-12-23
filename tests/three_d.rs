@@ -372,4 +372,13 @@ shoot([chair, sitter])
     let result = ok_json(&["3d", "render", &file("people.py"), &file("people.png"), "--duration", "1", "--width", "160", "--height", "90", "--draft"]);
     assert_eq!(result["printed"], serde_json::json!(["True True", "True True"]));
     assert_eq!(result["assets"].as_array().unwrap().len(), 4);
+    // The pose pass draws a face on the one looking at the camera, the right way up, and none on the back of a head.
+    let two = "person(\"man_suit\", \"idle\", location=(-0.6, 0, 0))\nperson(\"man_suit\", \"idle\", location=(0.6, 0, 0), facing=180)\ncamera((0, -5, 1.4), (0, 0, 1.2))\n";
+    fs::write(file("faces.py"), two).unwrap();
+    ok(&["3d", "render", &file("faces.py"), &file("faces.png"), "--passes", "pose", "--width", "640", "--height", "360", "--samples", "4"]);
+    let pose = image::open(file("faces-pose.png")).unwrap().to_rgb8();
+    let find = |color: [u8; 3]| -> Vec<(u32, u32)> { pose.enumerate_pixels().filter(|(_, _, p)| p.0 == color).map(|(x, y, _)| (x, y)).collect() };
+    let (nose, eye) = (find([255, 0, 0]), find([170, 0, 255]));
+    assert!(!nose.is_empty() && !eye.is_empty() && nose.iter().chain(&eye).all(|(x, _)| *x < 320), "{nose:?} {eye:?}");
+    assert!(nose.iter().map(|p| p.1).max() > eye.iter().map(|p| p.1).max(), "the nose is under the eyes");
 }

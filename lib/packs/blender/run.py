@@ -176,16 +176,18 @@ def draw_pose(path, width, height):
         # The face, from the head: its bone sits at the top of the neck.
         if "head" in spots and "r_shoulder" in spots and "l_shoulder" in spots:
             head = next(body.pose.bones[n] for n in JOINTS["head"] if n in body.pose.bones)
-            up = ((body.matrix_world @ head.tail) - spots["head"]).normalized()
             rest = (body.matrix_world.to_3x3() @ body.data.bones[head.name].matrix_local.to_3x3()).inverted()
-            turned = (body.matrix_world.to_3x3() @ head.matrix.to_3x3()) @ rest
-            holder = kit._root(body)
-            front = (turned @ (holder.matrix_world.to_3x3().normalized() @ Vector((0, -1, 0)))).normalized()
-            front = (front - up * front.dot(up)).normalized()
+            turned = (body.matrix_world.to_3x3() @ head.matrix.to_3x3()) @ rest @ kit._root(body).matrix_world.to_3x3().normalized()
+            up, front = (turned @ Vector((0, 0, 1))).normalized(), (turned @ Vector((0, -1, 0))).normalized()
             side = front.cross(up)
             size = (spots["r_shoulder"] - spots["l_shoulder"]).length / 0.36
-            for joint, (out, high, across) in {"nose": (0.12, 0.06, 0), "r_eye": (0.1, 0.1, 0.032), "l_eye": (0.1, 0.1, -0.032), "r_ear": (0.0, 0.08, 0.075), "l_ear": (0.0, 0.08, -0.075)}.items():
-                spots[joint] = spots["head"] + (front * out + up * high + side * across) * size
+            to_camera = (scene.camera.matrix_world.translation - spots["head"]).normalized()
+            # out, high, across; and which way the point looks: one turned away from the camera is left out, as OpenPose
+            # does, or a picture model paints a face on the back of the head.
+            face = {"nose": (0.12, 0.06, 0, front), "r_eye": (0.1, 0.1, 0.032, front + side * 0.5), "l_eye": (0.1, 0.1, -0.032, front - side * 0.5), "r_ear": (0.0, 0.08, 0.075, side), "l_ear": (0.0, 0.08, -0.075, -side)}
+            for joint, (out, high, across, looks) in face.items():
+                if looks.normalized().dot(to_camera) > -0.3:
+                    spots[joint] = spots["head"] + (front * out + up * high + side * across) * size
         flat = {}
         for joint, point in spots.items():
             seen = world_to_camera_view(scene, scene.camera, point)
