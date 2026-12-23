@@ -35,7 +35,7 @@ class Weights:
     PLAIN = {"F32": (np.float32, mx.float32), "F16": (np.uint16, mx.float16), "BF16": (np.uint16, mx.bfloat16), "U32": (np.uint32, mx.uint32)}
 
     def __init__(self, path):
-        self.file = os.open(path, os.O_RDONLY)
+        self.file = open(path, "rb", buffering=0)  # (closes itself when the model is let go)
         if sys.platform == "darwin":
             import fcntl
 
@@ -90,7 +90,7 @@ class Weights:
         size = whole if size is None else size
         data, done = bytearray(size), 0
         while done < size:
-            got = os.preadv(self.file, [memoryview(data)[done : done + (1 << 30)]], start + begin + done)
+            got = os.preadv(self.file.fileno(), [memoryview(data)[done : done + (1 << 30)]], start + begin + done)
             if not got:
                 raise ValueError("A model file is cut short. Install the pack again.")
             done += got
