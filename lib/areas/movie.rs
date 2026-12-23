@@ -572,9 +572,13 @@ fn transition_of(scene: &Scene) -> Option<Cut> {
     }
 }
 
-// GPU transitions are the fx ones that are not also ffmpeg xfade names.
+// GPU transitions are the fx ones that are not also ffmpeg xfade names, and the agent's own .glsl files.
 fn is_gpu_transition(kind: &str) -> bool {
-    !TRANSITIONS.contains(&kind) && fx::all_transitions().contains_key(kind)
+    is_own_transition(kind) || !TRANSITIONS.contains(&kind) && fx::all_transitions().contains_key(kind)
+}
+
+fn is_own_transition(kind: &str) -> bool {
+    kind.ends_with(".glsl")
 }
 
 // The fx settings of a scene or movie, always as the full settings (a plain string is the effect names).
@@ -1001,9 +1005,13 @@ impl Checker<'_> {
             if n == 0 {
                 self.error(format!("{place}: the first scene has nothing to transition from. Remove its transition."));
             }
-            if !TRANSITIONS.contains(&kind.as_str()) && !fx::all_transitions().contains_key(&kind) {
+            if is_own_transition(&kind) {
+                if !Path::new(&path_from(self.base, &kind)).is_file() {
+                    self.error(format!("{place}: file not found: {kind} (its transition)"));
+                }
+            } else if !TRANSITIONS.contains(&kind.as_str()) && !is_gpu_transition(&kind) {
                 self.error(format!(
-                    "{place}: unknown transition \"{kind}\". Transitions: {}, or any GPU transition from: {CLI} fx list",
+                    "{place}: unknown transition \"{kind}\". Transitions: {}, any GPU transition from {CLI} fx list, or your own .glsl file",
                     TRANSITIONS.join(", ")
                 ));
             }
@@ -1471,7 +1479,11 @@ fn part_key(movie: &Movie, frames: &std::ops::Range<i64>, plan: &Plan, captions:
     let mut scenes = Vec::new();
     for n in plan.scenes(frames) {
         let cut = plan.cuts[n].as_ref().filter(|(_, long)| plan.starts[n] + long > frames.start);
-        scenes.push(json!({ "scene": scene_key(&movie.scenes[n], plan.starts[n] as f64 / ctx.fps, ctx)?, "at": plan.starts[n] - frames.start, "count": plan.counts[n], "cut": cut }));
+        let mut scene = json!({ "scene": scene_key(&movie.scenes[n], plan.starts[n] as f64 / ctx.fps, ctx)?, "at": plan.starts[n] - frames.start, "count": plan.counts[n], "cut": cut });
+        if let Some((cut, _)) = cut.filter(|(cut, _)| is_own_transition(&cut.kind)) {
+            scene["cutFile"] = json!(file_stamp(&ctx.base, &cut.kind)?);
+        }
+        scenes.push(scene);
     }
     // What lies over the whole film, where it is on screen in this part.
     let (from, to) = (frames.start as f64 / ctx.fps, frames.end as f64 / ctx.fps);
@@ -2416,9 +2428,10 @@ enum Crossing {
     Fx(fx::TransitionShader),
 }
 
-fn open_crossing(cut: &Cut) -> Result<Crossing> {
+fn open_crossing(cut: &Cut, ctx: &Ctx) -> Result<Crossing> {
     if is_gpu_transition(&cut.kind) {
-        return Ok(Crossing::Fx(fx::prepare_transition(&cut.kind, &fx::parse_set(cut.set.as_deref().unwrap_or(""))?)?));
+        let name = if is_own_transition(&cut.kind) { path_from(&ctx.base, &cut.kind) } else { cut.kind.clone() };
+        return Ok(Crossing::Fx(fx::prepare_transition(&name, &fx::parse_set(cut.set.as_deref().unwrap_or(""))?)?));
     }
     Ok(Crossing::Own(Transition::new(&cut.kind)?))
 }
@@ -2558,7 +2571,7 @@ fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, outpu
                         (Some(under), Some((cut, long))) if at < *long => {
                             let crossing = match crossings.entry(scene) {
                                 Entry::Occupied(open) => open.into_mut(),
-                                Entry::Vacant(place) => place.insert(open_crossing(cut)?),
+                                Entry::Vacant(place) => place.insert(open_crossing(cut, ctx)?),
                             };
                             let progress = (at as f64 + 0.5) / *long as f64;
                             match crossing {

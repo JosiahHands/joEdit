@@ -1192,3 +1192,21 @@ fn a_clip_that_is_over_holds_its_last_frame_through_the_next_transition() {
     let held = rgb(&at(&dir, "held.png"), 32, 32);
     assert!(held[0] > 200.0 && held[1] < 60.0, "not the clip's last frame: {held:?}");
 }
+
+#[test]
+fn a_transition_can_be_the_agents_own_glsl_file_beside_the_movie() {
+    let dir = folder("movie-own-cut", &[]);
+    let wipe = |edge: &str| fs::write(at(&dir, "wipe.glsl"), format!("vec4 transition(vec2 p) {{ return p.x < {edge} ? getToColor(p) : getFromColor(p); }}")).unwrap();
+    wipe("0.5");
+    let film = |kind: &str| json!({ "size": "64x64", "fps": 24, "scenes": [{ "color": "blue", "duration": 1 }, { "color": "lime", "duration": 1, "transition": { "type": kind, "duration": 0.5 } }] });
+    let movie = write(&dir, "movie.json", &film("wipe.glsl"));
+    let middle = || {
+        ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+        frame_at(&at(&dir, "out.mp4"), 0.75, &at(&dir, "middle.png"));
+        [16, 48].map(|x| rgb(&at(&dir, "middle.png"), x, 32)[1] > 128.0)
+    };
+    assert_eq!(middle(), [true, false]);
+    wipe("0.9"); // a changed file is another film
+    assert_eq!(middle(), [true, true]);
+    has_all(&errors(&write(&dir, "wrong.json", &film("gone.glsl"))), &["file not found: gone.glsl"]);
+}
