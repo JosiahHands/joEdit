@@ -2334,8 +2334,7 @@ impl Reel {
 
     // Stretches of frames in a row (from, to) for which `test` is true.
     fn runs(&self, from: usize, to: usize, test: impl Fn(&ReelFrame) -> bool) -> Vec<(usize, usize)> {
-        let hits: Vec<usize> = (from..to.min(self.frames.len())).filter(|n| test(&self.frames[*n])).collect();
-        hits.chunk_by(|a, b| b - a == 1).map(|run| (run[0], run[run.len() - 1] + 1)).collect()
+        stretches(from, to.min(self.frames.len()), |n| test(&self.frames[n]))
     }
 
     // Stretches where the picture stays the same as at the stretch's start (a slow move soon differs from it).
@@ -3009,6 +3008,12 @@ fn draw_timeline(output: &str, shots: &[ReviewShot], heard: Option<&Heard>, faul
 
 // ---------- Review: a film, and a take ----------
 
+// Stretches of numbers in a row (from, to) for which `test` is true.
+fn stretches(from: usize, to: usize, test: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let hits: Vec<usize> = (from..to).filter(|n| test(*n)).collect();
+    hits.chunk_by(|a, b| b - a == 1).map(|run| (run[0], run[run.len() - 1] + 1)).collect()
+}
+
 // What is wrong with the picture of a film. plan_end: where the plan ends (None: the shots are the cuts that were found).
 fn picture_faults(reel: &Reel, shots: &[ReviewShot], clear: &[[f64; 2]], plan_end: Option<f64>, texts: &[ReadText]) -> Vec<Fault> {
     let mut faults = Vec::new();
@@ -3026,11 +3031,19 @@ fn picture_faults(reel: &Reel, shots: &[ReviewShot], clear: &[[f64; 2]], plan_en
     if opens_empty {
         faults.push(fault("empty-opening", "P1", shots.first(), [0.0, 0.3], "the first 0.3 s show an empty frame, which is also what a feed shows before it plays".into(), "start on the picture: no fade in from black, and no title that waits"));
     }
-    for (from, to) in reel.runs(0, count, ReelFrame::black) {
+    // A shot with a `hold` may be black for that long. It excuses its own frames, not black that goes on in the next shot.
+    let mut black: Vec<bool> = reel.frames.iter().map(ReelFrame::black).collect();
+    for (n, shot) in shots.iter().enumerate().filter(|(_, s)| s.hold.is_some()) {
+        let until = shots.get(n + 1).map_or(count, |next| reel.frame(next.start));
+        for (from, to) in reel.runs(reel.frame(shot.start), until, ReelFrame::black).into_iter().filter(|(from, to)| reel.time(to - from) <= held(Some(shot))) {
+            black[from..to].fill(false);
+        }
+    }
+    for (from, to) in stretches(0, count, |n| black[n]) {
         let (at, seconds) = ([reel.time(from), reel.time(to)], reel.time(to - from));
         let shot = shot_at(at[0]);
         // A film may end in black for a second.
-        if seconds < if to == count { 1.2 } else { 0.4 } || (seconds <= held(shot) && shot.is_some_and(|s| s.hold.is_some())) || (from == 0 && opens_empty && seconds < 1.0) {
+        if seconds < if to == count { 1.2 } else { 0.4 } || (from == 0 && opens_empty && seconds < 1.0) {
             continue;
         }
         faults.push(fault("black", if seconds >= 1.0 { "P0" } else { "P1" }, shot, at, format!("black for {} s", round(seconds)), "give the shot a picture, or cut the time out; black that is meant needs a `hold`"));
@@ -3156,7 +3169,7 @@ pub fn review_cut(video: &str, shots: &[ReviewShot], folder: &str) -> Result<Val
     let planned = !shots.is_empty();
     let plan_end = shots.last().map(|s| s.end);
     let shots: Vec<ReviewShot> = if planned {
-        shots.iter().filter(|s| s.start < length - 0.05).cloned().collect() // a plan may go on after the film ends
+        shots.iter().filter(|s| s.start < length - 0.5 / rate).cloned().collect() // a plan may go on after the film ends
     } else {
         let mut edges = vec![0.0];
         edges.extend(scenes(video, 0.3)?.cuts.into_iter().filter(|c| *c < length));

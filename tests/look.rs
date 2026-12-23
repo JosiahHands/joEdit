@@ -568,6 +568,36 @@ fn review_measures_planted_faults_and_a_hold_excuses_a_still() {
 }
 
 #[test]
+fn a_hold_excuses_black_in_its_own_shot_only() {
+    setup();
+    let film = film("black-next.mp4", &[MOVING, "color=black:r=24:d=1", "color=black:r=24:d=2", OTHER], "");
+    let shots = file("black-shots.json");
+    let review = |end: f64| {
+        fs::write(&shots, format!(r#"[{{ "id": "a", "start": 0, "end": 3 }}, {{ "id": "card", "start": 3, "end": {end}, "hold": 3 }}, {{ "id": "next", "start": {end}, "end": 9 }}]"#)).unwrap();
+        let result = ok_json(&["look", "review", &film, "--shots", &shots, "--output", &file("black-review")]);
+        result["faults"].as_array().unwrap().iter().filter(|f| f["code"] == "black").cloned().collect::<Vec<_>>()
+    };
+    let found = review(4.0);
+    assert_eq!((found.len(), found[0]["shot"].as_str(), found[0]["at"][0].as_f64()), (1, Some("next"), Some(4.0)), "{found:?}");
+    assert_eq!(review(6.0), Vec::<serde_json::Value>::new(), "all of it is the card's");
+}
+
+#[test]
+fn review_looks_at_shots_of_one_frame() {
+    setup();
+    let shots = file("frame-shots.json");
+    let frame = 1.0 / 24.0;
+    // A film that is one frame, and one that ends on one.
+    fs::write(&shots, format!(r#"[{{ "id": "only", "start": 0, "end": {frame} }}]"#)).unwrap();
+    let one = film("one-frame.mp4", &["testsrc2=s=640x360:r=24:d=3,trim=end_frame=1"], "");
+    ok_json(&["look", "review", &one, "--shots", &shots, "--output", &file("frame-review")]);
+    fs::write(&shots, format!(r#"[{{ "id": "a", "start": 0, "end": 3 }}, {{ "id": "last", "start": 3, "end": {}, "hold": 1 }}]"#, 3.0 + frame)).unwrap();
+    let last = film("last-frame.mp4", &[MOVING, "testsrc2=s=640x360:r=24:d=3,trim=end_frame=1"], "");
+    let result = ok_json(&["look", "review", &last, "--shots", &shots, "--output", &file("frame-review")]);
+    assert!(!codes(&result).iter().any(|c| c.ends_with("unplanned-cut") || c.ends_with("length-off")), "{result}");
+}
+
+#[test]
 fn review_measures_words_on_screen() {
     if !has_model("read") {
         return skip("read model not installed");
