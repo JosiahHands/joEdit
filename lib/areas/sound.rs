@@ -2281,7 +2281,8 @@ pub fn sfx(output: &str, kind: &str, duration: Option<f64>) -> Result<Answer> {
 // ---------- Sounds from a description (AI models on the audio engine) ----------
 
 /// What to make. duration: seconds (default 3). seed: the same seed and prompt give the same sound again.
-/// model: "auto" (stable-audio when it is installed, else sfx), "sfx" or "stable-audio".
+/// model: "sfx" (the best match, about half a minute), "stable-audio" (a few seconds, up to 2 minutes long, licence with
+/// conditions) or "auto" (the first of them that is installed and can make it this long).
 #[derive(Debug, Clone, Default)]
 pub struct GenerateSound {
     pub prompt: String,
@@ -2291,7 +2292,7 @@ pub struct GenerateSound {
 }
 
 // The models that make sounds, the one "auto" prefers first: (name, the engine's name for it, the longest sound in seconds).
-const SOUND_MODELS: &[(&str, &str, f64)] = &[("stable-audio", "stable_audio", 120.0), ("sfx", "moss_soundeffect", 30.0)];
+const SOUND_MODELS: &[(&str, &str, f64)] = &[("sfx", "moss_soundeffect", 30.0), ("stable-audio", "stable_audio", 120.0)];
 
 /// Can `generate` run here: { installed, engine, install, secondsPerItem (the last sound made on this computer) }.
 pub fn can_generate() -> Value {
@@ -2313,12 +2314,15 @@ pub fn generate(output: &str, options: &GenerateSound) -> Result<Answer> {
         bail!("Describe the sound with --prompt, e.g. --prompt \"dough slapped on a steel table, close, heavy\".");
     }
     let wanted = options.model.as_deref().unwrap_or("auto");
+    let duration = options.duration.unwrap_or(3.0);
     let model = match wanted {
-        "auto" => SOUND_MODELS.iter().find(|(name, ..)| is_model_installed(name)).or(SOUND_MODELS.last()),
+        "auto" => {
+            let installed = || SOUND_MODELS.iter().filter(|(name, ..)| is_model_installed(name));
+            installed().find(|(.., longest)| duration <= *longest).or_else(|| installed().next()).or(SOUND_MODELS.first())
+        }
         name => SOUND_MODELS.iter().find(|(n, ..)| *n == name),
     };
     let Some(&(model, family, longest)) = model else { bail!("Unknown model \"{wanted}\". Models: auto, sfx, stable-audio.") };
-    let duration = options.duration.unwrap_or(3.0);
     if !(0.2..=longest).contains(&duration) {
         bail!("--duration is 0.2 to {longest} seconds with the {model} model. For a longer ambience, repeat one: {CLI} sound loop, or \"loop\" in a sound timeline or movie.");
     }
@@ -2332,7 +2336,8 @@ pub fn generate(output: &str, options: &GenerateSound) -> Result<Answer> {
         // At least a second: the models know few shorter sounds, and a click still sits at the start.
         let length = duration.max(1.0);
         let mut args = strings!["--text", prompt, "--seed", seed, "--out", raw];
-        args.extend(if model == "sfx" { strings!["--request-option", format!("duration_sec={length}")] } else { strings!["--duration-seconds", length] });
+        // MOSS in 25 steps, not its own 100: a quarter of the time, and it matches the words as well.
+        args.extend(if model == "sfx" { strings!["--request-option", format!("duration_sec={length}"), "--request-option", "num_steps=25"] } else { strings!["--duration-seconds", length] });
         let note = run_audio_engine(model, family, "gen", &args)?;
         let gain = -3.0 - peak_db(&raw)?;
         if gain > 60.0 {
@@ -2637,7 +2642,7 @@ pub fn commands() -> Commands {
         ),
         (
             "generate",
-            Command::new(r#"generate <output.wav> --prompt "dough slapped on a steel table, close, heavy" [--duration 3] [--seed N] [--model auto|sfx|stable-audio]  (any effect or ambience; needs: install sfx)"#, |a| {
+            Command::new(r#"generate <output.wav> --prompt "dough slapped on a steel table, close, heavy" [--duration 3] [--seed N] [--model auto|sfx|stable-audio]  (any effect or ambience, about half a minute each; needs: install sfx. stable-audio takes seconds: install stable-audio)"#, |a| {
                 if a.arg(0).is_empty() {
                     bail!("Missing output path.");
                 }

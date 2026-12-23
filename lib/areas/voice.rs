@@ -1,6 +1,7 @@
-//! Voice: speaks text (the kokoro model via ONNX Runtime, or macOS `say`), clones voices with required consent
-//! (the clone model: Chatterbox via ONNX Runtime) and splits music into stems (the stems model: Demucs v4 via ONNX
-//! Runtime). Movies use it for "voiceover".
+//! Voice: speaks text (the kokoro model via ONNX Runtime, the expressive model on the audio engine, or macOS `say`),
+//! makes a photo talk (the talk model on the audio engine) and clones voices (the clone model: Chatterbox via ONNX
+//! Runtime), both with required consent, and splits music into stems (the stems model: Demucs v4 via ONNX Runtime).
+//! Movies use it for "voiceover".
 //! Kokoro reads sounds (phonemes), which eSpeak NG makes from the text (the pure Rust `espeak-ng` crate).
 
 use crate::areas::listen::{lock, mono_samples, tensor};
@@ -51,14 +52,18 @@ pub fn voice(name: &str) -> Option<&'static str> {
     VOICES.iter().find(|(n, _)| *n == name).map(|(_, description)| *description)
 }
 
-/// How to speak. engine: "kokoro" (default) or "say" (the macOS voice, needs no model).
-/// words: also save the time of every word to this words.json (kokoro), for captions.
+/// How to speak. engine: "auto" (default), "kokoro" (steady narration), "expressive" (takes direction) or "say" (the
+/// macOS voice, needs no model). auto is expressive when the voice, style, language or [Laughter]-like tags need it, else kokoro.
+/// words: also save the time of every word to this words.json, for captions.
 #[derive(Debug, Clone, Default)]
 pub struct SpeakOptions {
     pub voice: Option<String>,
     pub speed: Option<f64>, // 1 = normal, 0.8 = slower, 1.2 = faster
     pub engine: Option<String>,
     pub words: Option<String>,
+    pub style: Option<String>,    // expressive: how to say it ("warm, unhurried")
+    pub language: Option<String>, // expressive: en, zh, de, es, fr, ja, ko
+    pub seed: Option<f64>,        // expressive: another number is another take
 }
 
 // ---------- Text to sounds (phonemes) ----------
@@ -439,7 +444,7 @@ fn speakable(text: &str, voice: &str, kokoro: bool) -> Result<(String, Vec<Strin
             let script = script_name(other[0]);
             if other.len() * 2 > letters {
                 bail!(
-                    "This text is mostly in {script}, which the Kokoro voices cannot speak ({voice} speaks {}). Kokoro speaks English, Spanish, French, Italian and Portuguese. On macOS, --engine say with a voice for that language works (see: {CLI} voice voices).",
+                    "This text is mostly in {script}, which the Kokoro voices cannot speak ({voice} speaks {}). Kokoro speaks English, Spanish, French, Italian and Portuguese. The expressive voice also speaks Chinese, Japanese, Korean and German ({CLI} install expressive). On macOS, --engine say with a voice for that language works (see: {CLI} voice voices).",
                     language_name(voice)
                 );
             }
@@ -653,53 +658,310 @@ pub fn line_up(script: &[&str], heard: &[crate::areas::listen::Word]) -> Vec<(f6
     times
 }
 
+// ---------- The expressive voice (Ming 3.0 TTS on the audio engine) ----------
+// It takes direction in plain words ("warm, unhurried") and sounds written in the text ([Laughter]). A voice is kept the
+// same across lines and moods by its voice print (192 numbers), made once from a sample of that voice and kept in
+// the model's voices/ folder: for the named voices below, and for any voice described in words.
+
+/// The expressive voices: (name, the model's own voice or a description it makes one from, how it sounds).
+/// Any other voice is a description of one.
+pub const EXPRESSIVE_VOICES: &[(&str, &str, &str)] = &[
+    ("james", "US_James", "American man, low and calm"),
+    ("emma", "US_Emma", "American woman, clear and friendly"),
+    ("george", "UK_George", "British man, measured"),
+    ("charlotte", "A young British woman with a bright, clear, friendly voice.", "British woman, bright and clear"),
+];
+
+fn expressive_names() -> String {
+    EXPRESSIVE_VOICES.iter().map(|(name, ..)| *name).collect::<Vec<_>>().join(", ")
+}
+
+/// Sounds that can be written in the text: (what the model reads, other ways to write it).
+pub const VOICE_TAGS: &[(&str, &[&str])] = &[
+    ("Laughter", &["laugh", "laughs", "laughing", "chuckle", "chuckles"]),
+    ("Sigh", &["sighs", "sighing"]),
+    ("Breathing", &["breath", "breathe", "breathes", "inhale", "inhales"]),
+    ("Cough", &["coughs"]),
+    ("Uhm", &["um", "uh", "hesitates"]),
+    ("Surprise-oh", &["oh", "gasp", "gasps"]),
+    ("Surprise-ah", &["ah"]),
+];
+
+// The languages the expressive voice speaks.
+const EXPRESSIVE_LANGUAGES: &[&str] = &["en", "zh", "de", "es", "fr", "ja", "ko"];
+
+// The text with its tags the way the model reads them, the same text without tags (for word times and for the other
+// engines), and the tags nothing can say (left out). Only [one or two words] in square brackets are tags.
+fn read_tags(text: &str) -> (String, String, Vec<String>) {
+    let mut unknown = Vec::new();
+    let tidy = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tag = pattern(r"\[([A-Za-z][A-Za-z -]{0,30})\]");
+    let tagged = tag.replace_all(text, |found: &fancy_regex::Captures| {
+        let name = found[1].to_lowercase();
+        match VOICE_TAGS.iter().find(|(tag, others)| tag.to_lowercase() == name || others.contains(&name.as_str())) {
+            Some((tag, _)) => format!("[{tag}]"),
+            None => {
+                unknown.push(found[0].to_string());
+                String::new()
+            }
+        }
+    });
+    let plain = tidy(tag.replace_all(text, "").into_owned());
+    (tidy(tagged.into_owned()), plain, unknown)
+}
+
+// The language of a text by its script (the Latin alphabet: English, unless --language says otherwise).
+fn script_language(text: &str) -> &'static str {
+    let scripts: Vec<&str> = text.chars().filter(|c| c.is_alphabetic() && !is_latin_letter(*c)).map(script_name).collect();
+    if scripts.len() * 2 <= text.chars().filter(|c| c.is_alphabetic()).count() {
+        return "en";
+    }
+    if scripts.contains(&"Japanese") {
+        "ja"
+    } else if scripts.contains(&"Korean") {
+        "ko"
+    } else if scripts.contains(&"Chinese") {
+        "zh"
+    } else {
+        "" // a script it cannot speak
+    }
+}
+
+// The voice print of a named or described voice: made the first time (about 10 s), then kept.
+fn voice_print(voice: &str) -> Result<std::path::PathBuf> {
+    use sha2::Digest;
+    let named = EXPRESSIVE_VOICES.iter().find(|(name, ..)| *name == voice);
+    let name = if named.is_some() { voice.to_string() } else { hex::encode(&sha2::Sha256::digest(voice.trim().to_lowercase().as_bytes())[..8]) };
+    let print = require_model("expressive")?.join("voices").join(format!("{name}.safetensors"));
+    if print.exists() {
+        return Ok(print);
+    }
+    with_temp_dir(|folder| {
+        let (sample, made) = (file_in(folder, "sample.wav"), file_in(folder, "print.safetensors"));
+        let text = "The harbor is quiet this evening, and the last boats are coming home. I have walked this road since I was young, and it still surprises me. Some things change slowly, and some things never change at all.";
+        let mut args = strings!["--text", text, "--out", sample, "--request-option", "language=en", "--request-option"];
+        let source = named.map_or(voice.trim(), |(_, source, _)| source);
+        let task = if source.contains(' ') {
+            args.push(format!("instruct={source}"));
+            "vdes"
+        } else {
+            args.extend(strings![format!("voice_id={source}"), "--request-option", "template_name=ip"]);
+            "tts"
+        };
+        run_audio_engine("expressive", "ming3_tts", task, &args)?;
+        // Cloning a few words from the sample writes down its voice print.
+        let words = strings![
+            "--text", "Good evening.", "--voice-ref", sample, "--out", file_in(folder, "words.wav"), "--request-option", "language=en",
+            "--request-option", format!("export_speaker_embedding_file={made}")
+        ];
+        run_audio_engine("expressive", "ming3_tts", "clon", &words)?;
+        let voices = print.parent().context("no folder")?;
+        std::fs::create_dir_all(voices)?;
+        // Copied aside, then renamed: another joEdit making the same voice never reads half a file.
+        let part = voices.join(format!(".{name}-{}", random_id(6)));
+        std::fs::copy(&made, &part)?;
+        std::fs::rename(&part, &print)?;
+        Ok(())
+    })?;
+    Ok(print)
+}
+
+// How long speaking a text may take, in seconds: a slow voice, with time for every tag. Longer means the voice ran on
+// after the words (a laugh that never ends).
+fn longest(untagged: &str, tags: usize, language: &str) -> f64 {
+    let speech = if matches!(language, "zh" | "ja" | "ko") { untagged.chars().count() as f64 * 0.4 } else { untagged.split_whitespace().count() as f64 * 0.7 };
+    speech + tags as f64 * 3.0 + 3.0
+}
+
+// How much of a text is heard in a recording of it (0..1), and what was heard. None without the whisper model, or in a
+// script where one sound is written many ways.
+fn words_heard(speech: &str, text: &str, language: &str) -> Result<Option<(f64, String)>> {
+    if !is_model_installed("whisper") || matches!(language, "zh" | "ja" | "ko") {
+        return Ok(None);
+    }
+    let heard_file = format!("{speech}.json");
+    crate::areas::listen::transcribe(speech, &heard_file, "base", language)?;
+    let heard = read_json_as::<crate::areas::listen::Transcript>(&heard_file)?.text; // whole, not shortened as in the answer
+    // Letters, not words, so "joEdit" heard as "Joe Edit" still counts.
+    Ok(Some((strsim::normalized_levenshtein(&plain(text), &plain(&heard)), heard.trim().to_string())))
+}
+
+// Speak text (with its tags; untagged: without) with the expressive voice into a .wav at the level of the Kokoro voices,
+// so lines of both, and quiet and loud moods, sit together in a mix. The voice now and then skips words or runs on, so
+// each take is checked, and more are made with the next seeds (a laugh runs on in about half of its takes). Answers the seed of the take, and the warnings.
+fn expressive_speak(text: &str, untagged: &str, output: &str, voice: &str, language: &str, options: &SpeakOptions) -> Result<(f64, Vec<String>)> {
+    let print = voice_print(voice)?;
+    let first = options.seed.unwrap_or(1.0);
+    let longest = longest(untagged, text.matches('[').count(), language);
+    with_temp_dir(|folder| {
+        // A take that runs on is stopped soon after the longest it may be (12.5 tokens are a second of speech).
+        let most = ((longest + 1.0) * 12.5).ceil();
+        let mut args = strings!["--text", text, "--request-option", format!("language={language}"), "--request-option", format!("speaker_embedding_file={}", path_string(&print)), "--request-option", format!("max_tokens={most}")];
+        if let Some(style) = options.style.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            args.extend(strings!["--request-option", "template_name=freeform", "--request-option", format!("instruct={style}")]);
+        }
+        let mut best: Option<(f64, String, String, f64)> = None; // how much was heard, what, the take, its seed
+        let mut warnings = Vec::new();
+        let mut heard_takes = 0;
+        for seed in (0..5).map(|n| first + f64::from(n)) {
+            let take = file_in(folder, &format!("take-{seed}.wav"));
+            let note = run_audio_engine("expressive", "ming3_tts", "tts", &[args.clone(), strings!["--seed", seed, "--out", take]].concat())?;
+            if warnings.is_empty() {
+                warnings.extend(note);
+            }
+            if probe(&take)?.duration() > longest {
+                continue;
+            }
+            let (heard, words) = words_heard(&take, untagged, language)?.unwrap_or((1.0, String::new()));
+            if best.as_ref().is_none_or(|(most, ..)| heard > *most) {
+                best = Some((heard, words, take, seed));
+            }
+            heard_takes += 1;
+            if heard >= 0.9 || heard_takes == 3 {
+                break;
+            }
+        }
+        let Some((heard, words, take, seed)) = best else {
+            bail!("The voice ran on after the words in 5 takes. Try another --seed, or leave out the tag and ask for it in --style (\"laughing\").");
+        };
+        if heard < 0.8 {
+            warnings.push(format!("Listening back, this was heard: \"{words}\". If words are wrong, try another --seed or spell them as they sound."));
+        }
+        let level = file_in(folder, "level.wav");
+        crate::areas::sound::normalize_to(&take, &level, -20.0, -3.0)?;
+        ffmpeg(&strings!["-i", level, "-af", format!("atempo={}", options.speed.unwrap_or(1.0)), output])?;
+        Ok((seed, warnings))
+    })
+}
+
+/// Can `speak` run here: { installed, engine (the best one here), install, expressive, secondsPerItem (its last line) }.
+pub fn can_generate() -> Value {
+    let expressive = require_audio_model("expressive").is_ok();
+    let kokoro = is_model_installed("kokoro") && require_add_on("onnxruntime").is_ok();
+    json!({
+        "installed": expressive || kokoro,
+        "engine": if expressive { "expressive" } else { "kokoro" },
+        "install": format!("{CLI} install {}", if audio_engine_here().is_ok() { "expressive" } else { "kokoro" }),
+        "expressive": expressive,
+        "secondsPerItem": if expressive { seconds_last_time("voice expressive") } else { Value::Null },
+    })
+}
+
+// Which engine "auto" is, and a warning when the expressive one is needed but not here.
+fn choose_engine(text: &str, options: &SpeakOptions) -> (&'static str, Option<String>) {
+    let voice_name = options.voice.as_deref().unwrap_or("");
+    let (tagged, _, _) = read_tags(text);
+    let needs = !voice_name.is_empty() && voice(voice_name).is_none()
+        || options.style.is_some()
+        || options.language.is_some()
+        || tagged.contains('[') && VOICE_TAGS.iter().any(|(tag, _)| tagged.contains(&format!("[{tag}]")))
+        || script_language(text) != "en";
+    if !needs || voice(voice_name).is_some() {
+        return ("kokoro", options.style.as_ref().map(|_| format!("{voice_name} is a Kokoro voice, which takes no direction: --style was left out. Use an expressive voice ({}).", expressive_names())));
+    }
+    if require_audio_model("expressive").is_ok() {
+        return ("expressive", None);
+    }
+    let missing = audio_engine_here().err().map_or_else(|| format!("add it with: {CLI} install expressive"), |error| format!("{error:#}"));
+    ("kokoro", Some(format!("Spoken by the plain Kokoro voice, without direction or tags: the expressive voice is not here ({missing}).")))
+}
+
 /// Speak text into a sound file. Answers { engine, ... }.
 /// Any sound format works for the output (.wav, .mp3, …).
 pub fn speak(output: &str, text: &str, options: &SpeakOptions) -> Result<Answer> {
     if text.trim().is_empty() {
         bail!("Give the words to say with --text (or --file script.txt).");
     }
-    let engine = options.engine.as_deref().unwrap_or("kokoro");
-    if engine != "kokoro" && engine != "say" {
-        bail!("Unknown engine \"{engine}\". Engines: kokoro (the default), say (macOS).");
-    }
     let speed = options.speed.unwrap_or(1.0);
     if !(0.5..=2.0).contains(&speed) {
         bail!("--speed must be between 0.5 (slower) and 2 (faster), got {}.", json_text(&speed));
     }
+    let mut warnings = Vec::new();
+    let mut voice_name = options.voice.clone();
+    let engine = match options.engine.as_deref().unwrap_or("auto") {
+        "auto" => {
+            let (engine, warning) = choose_engine(text, options);
+            // An expressive voice's words, said by Kokoro's own voice while the expressive model is not here.
+            if engine == "kokoro" && warning.is_some() && voice_name.as_deref().is_some_and(|name| voice(name).is_none()) {
+                voice_name = None;
+            }
+            warnings.extend(warning);
+            engine
+        }
+        engine @ ("kokoro" | "expressive" | "say") => engine,
+        other => bail!("Unknown engine \"{other}\". Engines: auto (the default), kokoro, expressive, say (macOS)."),
+    };
+    let (tagged, untagged, unknown) = read_tags(text);
+    if !unknown.is_empty() {
+        let tags: Vec<String> = VOICE_TAGS.iter().map(|(tag, _)| format!("[{tag}]")).collect();
+        warnings.push(format!("Left out {}: no voice can say it. Tags: {}. Put a mood in --style and a sound effect in sound generate.", unknown.join(" "), tags.join(" ")));
+    }
+    if engine != "expressive" && options.engine.is_some() && options.style.is_some() {
+        warnings.push(format!("The {engine} engine takes no direction: --style was left out. Use --engine expressive."));
+    }
+    let started = std::time::Instant::now();
     with_temp_dir(|folder| {
         let raw = file_in(folder, if engine == "say" { "speech.aiff" } else { "speech.wav" });
         let mut result = Answer::new();
         result.insert("engine".into(), json!(engine));
-        let (spoken, warnings, language) = if engine == "say" {
-            if !has_program("say") {
-                bail!("The say engine is only on macOS. Use the kokoro engine (the default).");
+        let (spoken, more, language) = match engine {
+            "say" => {
+                if !has_program("say") {
+                    bail!("The say engine is only on macOS. Use the kokoro engine (the default).");
+                }
+                let (spoken, warnings) = speakable(&untagged, "say", false)?;
+                let mut args = Vec::new();
+                if let Some(voice) = &voice_name {
+                    args.extend(strings!["-v", voice]);
+                }
+                args.extend(strings!["-r", js_round(180.0 * speed), "-o", raw, spoken]);
+                run("say", &args)?;
+                result.insert("voice".into(), json!(voice_name.as_deref().unwrap_or("default")));
+                (spoken, warnings, "") // the say voice's language is found by listening
             }
-            let (spoken, warnings) = speakable(text, "say", false)?;
-            let mut args = Vec::new();
-            if let Some(voice) = &options.voice {
-                args.extend(strings!["-v", voice]);
+            "expressive" => {
+                require_audio_model("expressive")?;
+                let name = voice_name.as_deref().map(str::trim).unwrap_or("james");
+                if voice(name).is_some() || !name.contains(' ') && !EXPRESSIVE_VOICES.iter().any(|(n, ..)| *n == name) {
+                    bail!("\"{name}\" is not an expressive voice. Voices: {}, or describe one: --voice \"an elderly British man, deep and slow\".", expressive_names());
+                }
+                let language = options.language.as_deref().unwrap_or_else(|| script_language(&untagged));
+                let Some(language) = EXPRESSIVE_LANGUAGES.iter().find(|l| **l == language) else {
+                    bail!("The expressive voice speaks {}. Kokoro also speaks Italian and Portuguese; on macOS, --engine say speaks many more.", EXPRESSIVE_LANGUAGES.join(", "));
+                };
+                let (words, mut warnings) = speakable(&tagged, name, false)?;
+                let (seed, more) = expressive_speak(&words, &untagged, &raw, name, language, options)?;
+                warnings.extend(more);
+                remember_seconds("voice expressive", started.elapsed().as_secs_f64());
+                result.insert("voice".into(), json!(name));
+                result.insert("language".into(), json!(language));
+                result.insert("seed".into(), json!(seed));
+                if let Some(style) = &options.style {
+                    result.insert("style".into(), json!(style));
+                }
+                (untagged.clone(), warnings, *language)
             }
-            args.extend(strings!["-r", js_round(180.0 * speed), "-o", raw, spoken]);
-            run("say", &args)?;
-            result.insert("voice".into(), json!(options.voice.as_deref().unwrap_or("default")));
-            (spoken, warnings, "") // the say voice's language is found by listening
-        } else {
-            let voice_name = options.voice.as_deref().unwrap_or("af_heart");
-            if voice(voice_name).is_none() {
-                bail!("Unknown voice \"{voice_name}\". See: {CLI} voice voices");
+            _ => {
+                let voice_name = voice_name.as_deref().unwrap_or("af_heart");
+                if voice(voice_name).is_none() {
+                    bail!("Unknown voice \"{voice_name}\". See: {CLI} voice voices");
+                }
+                let (spoken, warnings) = speakable(&untagged, voice_name, true)?;
+                let speech = kokoro_speak(&spoken, voice_name, speed)?;
+                crate::areas::sound::write_wav(&raw, std::slice::from_ref(&speech), 24000)?;
+                result.insert("voice".into(), json!(voice_name));
+                (spoken, warnings, language(voice_name))
             }
-            let (spoken, warnings) = speakable(text, voice_name, true)?;
-            let speech = kokoro_speak(&spoken, voice_name, speed)?;
-            crate::areas::sound::write_wav(&raw, std::slice::from_ref(&speech), 24000)?;
-            result.insert("voice".into(), json!(voice_name));
-            (spoken, warnings, language(voice_name))
         };
+        warnings.extend(more);
         if let Some(words) = &options.words {
             result.insert("words".into(), json!(word_times(&raw, &spoken, language, words)?));
         }
         ffmpeg(&strings!["-i", raw, output])?;
         result.insert("duration".into(), json!(round(probe(output)?.duration())));
+        if engine == "expressive" {
+            result.insert("seconds".into(), json!(round_to(started.elapsed().as_secs_f64(), 1)));
+        }
         if !warnings.is_empty() {
             result.insert("warnings".into(), json!(warnings));
         }
@@ -707,7 +969,7 @@ pub fn speak(output: &str, text: &str, options: &SpeakOptions) -> Result<Answer>
     })
 }
 
-/// The Kokoro voices and the macOS say voices. Answers { kokoro, say }.
+/// The Kokoro, expressive and macOS say voices, and the tags. Answers { kokoro, expressive, tags, say }.
 pub fn voices() -> Result<Answer> {
     let kokoro: Vec<Value> = VOICES.iter().map(|(name, description)| json!({ "name": name, "description": description })).collect();
     let mut say = Vec::new();
@@ -719,7 +981,9 @@ pub fn voices() -> Result<Answer> {
             say.push(spaces.replace_all(line, " ").into_owned());
         }
     }
-    answer(json!({ "kokoro": kokoro, "say": say }))
+    let expressive: Vec<Value> = EXPRESSIVE_VOICES.iter().map(|(name, _, description)| json!({ "name": name, "description": description })).collect();
+    let tags: Vec<String> = VOICE_TAGS.iter().map(|(tag, _)| format!("[{tag}]")).collect();
+    answer(json!({ "kokoro": kokoro, "expressive": expressive, "tags": tags, "say": say }))
 }
 
 // Stop with the message unless --consent says who agreed.
@@ -1345,20 +1609,23 @@ pub fn commands() -> Commands {
     Commands::from([
         (
             "speak",
-            Command::new(r#"speak <output.wav> --text "..." [--file script.txt] [--voice af_heart] [--speed 1] [--words words.json] [--engine kokoro|say]"#, |a| {
+            Command::new(r#"speak <output.wav> --text "..." [--file script.txt] [--voice af_heart|james|"a description"] [--style "warm, unhurried"] [--speed 1] [--words words.json] [--engine auto|kokoro|expressive|say] [--language en|zh|de|es|fr|ja|ko] [--seed N]  (--style, a described voice and [Laughter] [Sigh] tags need: install expressive)"#, |a| {
                 if a.arg(0).is_empty() {
                     bail!("Missing output path.");
                 }
                 let options = SpeakOptions {
                     voice: a.flag_string("voice"),
                     speed: Some(optional_number_flag(a, "speed", 1.0)?),
-                    engine: Some(a.flag("engine").unwrap_or("kokoro").to_string()),
+                    engine: a.flag_string("engine"),
                     words: a.flag_string("words"),
+                    style: a.flag_string("style"),
+                    language: a.flag_string("language"),
+                    seed: a.number("seed")?,
                 };
                 speak(a.arg(0), &text_flag(a)?, &options)
             }),
         ),
-        ("voices", Command::new("voices  → Kokoro voices and macOS say voices", |_| voices())),
+        ("voices", Command::new("voices  → Kokoro, expressive and macOS say voices, and the tags the expressive one says", |_| voices())),
         (
             "clone",
             Command::new(r#"clone <output.wav> --sample voice.wav --text "..." [--file script.txt] --consent "who agreed, and when" [--emotion 0.5] [--pace 0.5]"#, |a| {

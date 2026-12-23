@@ -2341,6 +2341,10 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
     match attempt() {
         Ok(()) => 0,
         Err(error) => {
+            // Stopped (see stop_now): the work fails as the program ends, which is not a failed job.
+            while STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                sleep_ms(1000);
+            }
             let mut message = format!("{error:#}");
             if let (Some(temporary), Some(output)) = (&temporary, &output) {
                 let _ = fs::remove_file(temporary);
@@ -3259,10 +3263,12 @@ fn format_seconds(seconds: f64) -> String {
 // The pack job this program is waiting for: Ctrl+C (or `jobs cancel`) stops it too.
 static WAITING_FOR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static STOP_HANDLER: std::sync::Once = std::sync::Once::new();
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // Ctrl+C, or `jobs cancel` (which also stops the programs this one started): call off the pack job it waits for,
 // delete its temporary folders and leave. A temporary output file (see run_cli) is in a temporary folder's place.
 fn stop_now() {
+    STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
     if let Some(base) = WAITING_FOR.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let request = with_suffix(&base, ".json");
         if request.exists() {
@@ -3807,7 +3813,7 @@ pub fn run_audio_engine(model: &str, family: &str, task: &str, args: &[String]) 
 /// The line of the audio engine's messages that says what went wrong.
 pub fn audio_engine_error(messages: &str) -> String {
     let lines = || messages.lines().map(str::trim).filter(|line| !line.is_empty());
-    lines().find_map(|line| line.strip_prefix("audiocpp_cli failed: ")).or_else(|| lines().last()).unwrap_or("it stopped without a message").to_string()
+    lines().find_map(|line| line.strip_prefix("audiocpp_cli failed: ")).or_else(|| lines().next_back()).unwrap_or("it stopped without a message").to_string()
 }
 
 /// Keep how many seconds a generator took on this computer (.models/seconds.json), for `can_generate`.

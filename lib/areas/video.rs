@@ -2314,7 +2314,7 @@ pub fn commands() -> Commands {
         ),
         (
             "talk",
-            Command::new(r#"talk <photo> <voice.wav> <output.mp4> --consent "who is pictured, and that they agreed" [--emotion neutral|happy|sad|angry|surprise|fear|disgust|contempt] [--motion 1] [--seed N]  (the face in the photo speaks; needs: install talk)"#, |a| {
+            Command::new(r#"talk <photo> <voice.wav> <output.mp4> --consent "who is pictured, and that they agreed" [--emotion neutral|happy|sad|angry|surprise|fear|disgust|contempt] [--motion 1] [--seed N]  (only the face and head move; best: a face towards the camera with its mouth closed or nearly; needs: install talk)"#, |a| {
                 if a.positional.len() < 3 {
                     bail!("Give the photo, the voice recording and the output.");
                 }

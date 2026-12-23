@@ -672,3 +672,45 @@ fn design_stops_a_script_that_never_ends() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("endless loop"), "{}", String::from_utf8_lossy(&output.stderr));
 }
+
+// ---------- Effects from words (the sfx and stable-audio models) ----------
+
+#[test]
+fn generate_checks_its_flags_and_names_the_install() {
+    let home = fake_home("generate-home");
+    let run = |args: &[&str]| cli_in(&home, &home, &[&["sound", "generate", "hit.wav"], args].concat(), &[]);
+    for (args, words) in [
+        (&["--duration", "3"][..], "--prompt"),
+        (&["--prompt", "a door slams", "--duration", "0"][..], "--duration"),
+        (&["--prompt", "a door slams", "--model", "nonsense"][..], "nonsense"),
+        (&["--prompt", "a door slams"][..], "joedit "), // what to install, or that there is no engine for this system
+    ] {
+        let result = run(args);
+        assert_eq!(result.code, 1, "{args:?}");
+        assert!(result.stderr.contains(words), "{args:?}: {}", result.stderr);
+    }
+    assert!(!home.join("hit.wav").exists());
+    let can = sound::can_generate();
+    assert!(can["install"].as_str().unwrap().starts_with("joedit install "), "{can}");
+}
+
+#[test]
+fn a_model_with_conditions_asks_for_its_licence_first() {
+    let home = fake_home("licence-home");
+    let result = cli_in(&home, &home, &["install", "stable-audio"], &[]);
+    assert_eq!(result.code, 1);
+    assert!(result.stderr.contains("--accept-licence") && result.stderr.contains("Stability"), "{}", result.stderr);
+    assert!(!home.join(".models").join("licences.json").exists());
+}
+
+#[test]
+fn generate_makes_an_effect_from_words() {
+    // The sfx model takes half a minute, so only the quick one runs in tests.
+    if !has_model("stable-audio") {
+        return skip("stable-audio model not installed");
+    }
+    let result = ok_json(&["sound", "generate", &file("door.wav"), "--prompt", "a heavy wooden door slams shut", "--duration", "2", "--seed", "7", "--model", "stable-audio"]);
+    near(duration(&file("door.wav")), 2.0, 0.1);
+    assert_eq!(result["seed"], 7);
+    assert!(result["hit"].as_f64().unwrap() < 2.0);
+}
