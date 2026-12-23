@@ -25,7 +25,7 @@ fn draw(output: &str, seed: u32, width: u32, height: u32) {
 fn move_bar(output: &str, options: &GenerateVideo) {
     let still = options.image.clone().expect("a first frame");
     let graph = "[1]format=rgba[bar];[0][bar]overlay=x='mod(t*200,W)':y=20,format=yuv420p";
-    let seconds = options.seconds.to_string();
+    let seconds = options.seconds.unwrap_or(5.0).to_string();
     run_ffmpeg(&["-loglevel", "error", "-y", "-loop", "1", "-framerate", "24", "-i", &still, "-f", "lavfi", "-i", "color=white:s=30x100:r=24", "-filter_complex", graph, "-t", &seconds, output]);
 }
 
@@ -46,7 +46,8 @@ fn studio() -> Engines {
     Engines {
         can_picture: || ready("pictures"),
         picture: |output, options| {
-            draw(output, options.seed, options.width, options.height);
+            let number = |value: Option<f64>| value.unwrap_or_default() as u32;
+            draw(output, number(options.seed), number(options.width), number(options.height));
             Ok(Answer::new())
         },
         can_video: || ready("clips"),

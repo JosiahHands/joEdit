@@ -578,51 +578,11 @@ fn together(faults: Vec<Fault>) -> Vec<Fault> {
 }
 
 // ---------- The engines film directs ----------
-// The contracts of picture, video, sound, voice and look for 4.0. Each `stand_in` function answers with what 3.2 can
-// do. AT MERGE: point `Engines::here()` at the areas' own functions and delete the stand-ins.
 
-/// picture generate's settings.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Generate {
-    pub prompt: String,
-    pub refs: Vec<String>, // up to 3 pictures: the place, then the cast
-    pub depth: Option<String>,
-    pub width: u32,
-    pub height: u32,
-    pub seed: u32,
-}
-
-/// video generate's settings.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct GenerateVideo {
-    pub prompt: String,
-    pub image: Option<String>,
-    pub end_image: Option<String>,
-    pub seconds: f64,
-    pub width: u32,
-    pub height: u32,
-    pub seed: u32,
-    pub sound: bool,
-}
-
-/// sound generate's settings.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct GenerateSound {
-    pub prompt: String,
-    pub duration: f64,
-    pub seed: u32,
-}
-
-/// What a reviewer is told about each shot.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ReviewShot {
-    pub id: String,
-    pub start: f64,
-    pub end: f64,
-    pub see: String,
-    pub hold: Option<f64>,
-    pub text: Option<String>,
-}
+pub use look::ReviewShot;
+pub use picture::Generate;
+pub use sound::GenerateSound;
+pub use video::GenerateVideo;
 
 /// The engines a film uses. `can_...` answers { installed, engine, install, secondsPerItem }.
 #[derive(Clone, Copy)]
@@ -647,166 +607,29 @@ impl Engines {
     /// What this computer has.
     pub fn here() -> Engines {
         Engines {
-            can_picture: || json!({ "installed": is_pack_installed("image"), "engine": "z-image", "install": format!("{CLI} install image"), "secondsPerItem": null, "references": false }),
-            picture: stand_in::picture,
-            can_video: || json!({ "installed": is_pack_installed("videogen"), "engine": "fastwan", "install": format!("{CLI} install videogen"), "secondsPerItem": null }),
-            video: stand_in::video,
-            can_talk: || json!({ "installed": false, "engine": null, "install": null, "secondsPerItem": null }),
-            talk: |_, _, _, _| bail!("This joEdit has no engine for people who speak on camera."),
-            can_sound: || json!({ "installed": false, "engine": null, "install": null, "secondsPerItem": null }),
-            sound: |_, _| bail!("This joEdit has no engine that makes sounds from words."),
-            can_voice: stand_in::can_voice,
-            voice: stand_in::voice,
+            can_picture: picture::can_generate,
+            picture: picture::generate,
+            can_video: video::can_generate,
+            video: video::generate,
+            can_talk: voice::can_talk,
+            talk: |photo, speech, output, consent| voice::talk(photo, speech, output, consent, &voice::TalkOptions::default()),
+            can_sound: sound::can_generate,
+            sound: sound::generate,
+            can_voice: voice::can_generate,
+            voice: |output, text, spec| {
+                let options = voice::SpeakOptions { voice: spec.name.clone(), speed: spec.speed, engine: spec.engine.clone(), style: spec.style.clone(), ..Default::default() };
+                voice::speak(output, text, &options)
+            },
             can_music: || json!({ "installed": is_pack_installed("song"), "engine": "ace-step", "install": format!("{CLI} install song"), "secondsPerItem": null }),
             music: |output, prompt, seconds| music::song(output, prompt, &music::SongOptions { duration: Some(seconds), seed: Some(f64::from(seed_of(prompt, 1))), ..Default::default() }),
-            review_clip: stand_in::review_clip,
-            review_cut: stand_in::review_cut,
+            review_clip: look::review_clip,
+            review_cut: look::review_cut,
         }
     }
 }
 
 fn installed(can: &Value) -> bool {
     can["installed"] == json!(true)
-}
-
-mod stand_in {
-    use super::*;
-
-    pub fn picture(output: &str, options: &Generate) -> Result<Answer> {
-        let old = picture::GenerateOptions { width: Some(f64::from(options.width)), height: Some(f64::from(options.height)), steps: None, seed: Some(f64::from(options.seed)) };
-        picture::generate(output, &options.prompt, &old)
-    }
-
-    pub fn video(output: &str, options: &GenerateVideo) -> Result<Answer> {
-        let old = video::GenerateOptions {
-            image: options.image.clone(),
-            seconds: Some(options.seconds),
-            width: Some(f64::from(options.width)),
-            height: Some(f64::from(options.height)),
-            seed: Some(f64::from(options.seed)),
-            ..Default::default()
-        };
-        video::generate(output, &options.prompt, &old)
-    }
-
-    pub fn can_voice() -> Value {
-        let kokoro = is_model_installed("kokoro");
-        json!({ "installed": kokoro || has_program("say"), "engine": if kokoro { "kokoro" } else { "say" }, "install": format!("{CLI} install kokoro"), "secondsPerItem": null })
-    }
-
-    pub fn voice(output: &str, text: &str, spec: &VoiceSpec) -> Result<Answer> {
-        // `say` has other voices than Kokoro, so a Kokoro name is not passed on to it.
-        let engine = spec.engine.clone().filter(|e| e != "auto" && e != "expressive").unwrap_or_else(|| if is_model_installed("kokoro") { "kokoro".into() } else { "say".into() });
-        let name = spec.name.clone().filter(|name| engine != "say" || voice::voice(name).is_none());
-        voice::speak(output, text, &voice::SpeakOptions { voice: name, speed: spec.speed, engine: Some(engine), words: None })
-    }
-
-    fn measured(code: &str, level: &str, shot: Option<&str>, at: [f64; 2], evidence: String, fix: &str) -> Value {
-        json!({ "code": code, "level": level, "shot": shot, "at": [round(at[0]), round(at[1])], "evidence": evidence, "fix": fix })
-    }
-
-    /// One take: black or frozen stretches.
-    pub fn review_clip(clip: &str, _still: Option<&str>) -> Result<Value> {
-        let moments = crate::cli::picture_moments(clip)?;
-        let mut faults = Vec::new();
-        for at in moments.black {
-            faults.push(measured("black", "P0", None, at, "the picture is black".into(), "make another take, or trim it"));
-        }
-        for at in moments.frozen {
-            faults.push(measured("frozen", "P1", None, at, "nothing moves".into(), "make another take with a clearer `action`"));
-        }
-        Ok(json!({ "faults": faults, "unseen": ["flicker, drift from the still and unasked cuts: look at the strip"] }))
-    }
-
-    /// The finished cut: four pictures, and black, frozen, silent and badly loud stretches.
-    pub fn review_cut(file: &str, shots: &[ReviewShot], folder: &str) -> Result<Value> {
-        fs::create_dir_all(folder)?;
-        let details = video::info(file)?;
-        let frame = 1.0 / details.fps.max(1.0);
-        let last = (look::picture_length(file) - frame).max(0.0);
-        let tile = |time: f64, width: u32, label: String| -> Result<Option<look::Tile>> {
-            Ok(grab_frame(file, time.clamp(0.0, last), Some(width))?.map(|f| look::Tile { pixels: f.pixels, width: f.width, height: f.height, label }))
-        };
-        let wide = details.width >= details.height;
-        // 1. The start and the middle of every shot. 2. The frames on both sides of every cut. 3. Phone size.
-        let (mut starts, mut cuts, mut phone) = (Vec::new(), Vec::new(), Vec::new());
-        for (n, shot) in shots.iter().enumerate() {
-            let middle = (shot.start + shot.end) / 2.0;
-            starts.extend(tile(shot.start + 2.0 * frame, if wide { 380 } else { 220 }, format!("{} start {}", shot.id, format_time(shot.start)))?);
-            starts.extend(tile(middle, if wide { 380 } else { 220 }, format!("{} middle", shot.id))?);
-            phone.extend(tile(middle, if wide { 320 } else { 180 }, shot.id.clone())?);
-            if n > 0 {
-                for k in [-6.0, -3.0, -1.0, 1.0, 3.0, 6.0] {
-                    let label = if k < 0.0 { format!("{} {k}f", shots[n - 1].id) } else { format!("{} +{k}f", shot.id) };
-                    // -1 is the last frame before the cut, +1 the first after it.
-                    cuts.extend(tile(shot.start + (k - if k > 0.0 { 1.25 } else { 0.25 }) * frame, if wide { 200 } else { 120 }, label)?);
-                }
-            }
-        }
-        let mut pictures = Answer::new();
-        for (name, tiles, columns) in [("shots", &starts, if wide { 4 } else { 6 }), ("cuts", &cuts, 6), ("phone", &phone, if wide { 4 } else { 6 })] {
-            if !tiles.is_empty() {
-                let output = file_in(folder, &format!("{name}.png"));
-                look::board(tiles, columns, &output, None)?;
-                pictures.insert(name.into(), json!(output));
-            }
-        }
-        // 4. The loudness against the cuts.
-        let in_shot = |time: f64| shots.iter().find(|s| time >= s.start - 0.01 && time < s.end);
-        let mut faults = Vec::new();
-        let (width, height) = (1400.0, 220.0);
-        let mut surface = new_surface(width as u32, height as u32)?;
-        let canvas = surface.canvas();
-        canvas.clear(parse_color("#1c1c1c")?);
-        let mut paint = skia_safe::Paint::default();
-        let x_of = |time: f64| (time / details.duration.max(0.1) * width) as f32;
-        if details.has_audio {
-            paint.set_color(parse_color("#7fb3a6")?);
-            let levels = listen::levels(file, 50.0)?;
-            for (n, level) in levels.iter().enumerate() {
-                let tall = (level * 160.0) as f32;
-                canvas.draw_rect(skia_safe::Rect::from_xywh(x_of(n as f64 / 50.0), 200.0 - tall, (width / levels.len().max(1) as f64) as f32 + 0.5, tall), &paint);
-            }
-        }
-        paint.set_color(parse_color("#e8c26a")?);
-        for shot in shots {
-            canvas.draw_rect(skia_safe::Rect::from_xywh(x_of(shot.start), 0.0, 1.5, height as f32), &paint);
-            draw_text(canvas, &shot.id, f64::from(x_of(shot.start)) + 5.0, 6.0, &TextStyle { size: Some(13.0), weight: Some(Weight::Number(500.0)), ..Default::default() })?;
-        }
-        let output = file_in(folder, "timeline.png");
-        save_canvas(&mut surface, &output, 0)?;
-        pictures.insert("timeline".into(), json!(output));
-
-        let moments = crate::cli::picture_moments(file)?;
-        for at in moments.black {
-            faults.push(measured("black", "P0", in_shot(at[0]).map(|s| s.id.as_str()), at, format!("black for {} s", round(at[1] - at[0])), "give the shot a picture, or cut the time out"));
-        }
-        for at in moments.frozen {
-            let shot = in_shot(at[0] + 0.05);
-            let meant = shot.and_then(|s| s.hold).unwrap_or(0.0);
-            if at[1] - at[0] > meant + 0.1 {
-                let evidence = format!("nothing moves for {} s{}", round(at[1] - at[0]), if meant > 0.0 { format!(" (hold is {meant})") } else { String::new() });
-                faults.push(measured("frozen", "P1", shot.map(|s| s.id.as_str()), at, evidence, "shorten the shot, give it a move or an action, or say how long it is meant to hold with `hold`"));
-            }
-        }
-        if details.has_audio {
-            let level = listen::loudness(file)?;
-            if level.lufs <= -60.0 {
-                faults.push(measured("silent", "P1", None, [0.0, details.duration], "the film has no sound".into(), "give it a line, cues, ambience or music"));
-            } else {
-                for issue in &level.issues {
-                    faults.push(measured("loudness", "P1", None, [0.0, details.duration], issue.problem.clone(), "change the `volume` of the loudest cue, line or music"));
-                }
-                for gap in listen::silences(file, -50.0, 1.5)?.silences {
-                    let shot = in_shot(gap.start + 0.05);
-                    if gap.duration > shot.and_then(|s| s.hold).unwrap_or(0.0) + 0.1 {
-                        faults.push(measured("silence", "P1", shot.map(|s| s.id.as_str()), [gap.start, gap.end], format!("{} s with no sound at all", gap.duration), "give the place ambience, or let a sound run over the cut (lead, tail)"));
-                    }
-                }
-            }
-        }
-        Ok(json!({ "pictures": pictures, "faults": faults, "unseen": ["text contrast and color jumps between shots (look at phone.png and cuts.png)"] }))
-    }
 }
 
 // ---------- The film's folder ----------
@@ -2007,7 +1830,7 @@ impl Project {
         if script {
             sound::design(&self.path(sound), &file, seconds)?;
         } else {
-            let made = (engines.sound)(&file, &GenerateSound { prompt: sound.to_string(), duration: seconds, seed: seed_of(&recipe, 1) })?;
+            let made = (engines.sound)(&file, &GenerateSound { prompt: sound.to_string(), duration: Some(seconds), seed: Some(f64::from(seed_of(&recipe, 1))), ..Default::default() })?;
             hit = made.get("hit").and_then(Value::as_f64).unwrap_or(0.0);
         }
         let duration = sound::info(&file)?.duration;
@@ -2757,7 +2580,7 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
             job_progress(&format!("film: still {number} of \"{}\"", shot.id));
             let started = Instant::now();
             let seed = seed_of(&recipe, number);
-            let options = Generate { prompt: prompt.clone(), refs: refs.iter().map(|(picture, _)| project.path(picture)).collect(), depth: shot.depth.as_ref().map(|d| project.path(d)), width, height, seed };
+            let options = Generate { prompt: prompt.clone(), refs: refs.iter().map(|(picture, _)| project.path(picture)).collect(), depth: shot.depth.as_ref().map(|d| project.path(d)), width: Some(f64::from(width)), height: Some(f64::from(height)), seed: Some(f64::from(seed)), ..Default::default() };
             let result = (engines.picture)(&file, &options).with_context(|| format!("The still of \"{}\" failed (what was made before it is kept)", shot.id))?;
             let faults = still_faults(&shot, &file)?;
             let take = Take {
@@ -2841,7 +2664,7 @@ impl Project {
         let file = format!("refs/{safe}.png");
         make_folder(&self.path(&file))?;
         job_progress(&format!("film: a reference picture of the {name}"));
-        (engines.picture)(&self.path(&file), &Generate { prompt, width: 1024, height: 1024, seed: seed_of(&recipe, 1), ..Default::default() })?;
+        (engines.picture)(&self.path(&file), &Generate { prompt, width: Some(1024.0), height: Some(1024.0), seed: Some(f64::from(seed_of(&recipe, 1))), ..Default::default() })?;
         self.change(|state| {
             state.references.insert(name.to_string(), Made { file: file.clone(), recipe, ..Default::default() });
         })?;
@@ -3116,11 +2939,12 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
                     prompt: prompt.clone(),
                     image: first.clone(),
                     end_image: shot.end.as_ref().map(|end| project.path(end)),
-                    seconds: round((need + 0.5).max(2.0)),
-                    width: time.width,
-                    height: time.height,
-                    seed,
+                    seconds: Some(round((need + 0.5).max(2.0))),
+                    width: Some(f64::from(time.width)),
+                    height: Some(f64::from(time.height)),
+                    seed: Some(f64::from(seed)),
                     sound: shot.volume.is_some_and(|v| v > 0.0),
+                    ..Default::default()
                 };
                 (engines.video)(&file, &options).with_context(failed)?;
             }
@@ -3760,9 +3584,9 @@ pub fn new_film(folder: &str, request: &str, kind: Option<&str>, shape: Option<&
 /// `joedit install film`: everything a film needs on this computer, one after another. What cannot be installed here is
 /// said, and the rest goes on.
 pub fn install_film(engines: &Engines) -> Result<Answer> {
-    let mut names: Vec<String> = ["raylib", "kokoro", "depth", "read", "whisper", "instruments"].map(String::from).to_vec();
+    let mut names: Vec<String> = ["kokoro", "depth", "read", "whisper", "vision", "instruments"].map(String::from).to_vec();
     for can in [engines.can_picture, engines.can_video, engines.can_talk, engines.can_voice, engines.can_sound, engines.can_music] {
-        // Each engine says its own install command: "joedit install image".
+        // Each engine says its own install command: "joedit install videogen --extra 14b".
         if let Some(name) = can()["install"].as_str().and_then(|install| install.split(" install ").nth(1)).map(str::to_string)
             && !names.contains(&name)
         {
@@ -3772,8 +3596,9 @@ pub fn install_film(engines: &Engines) -> Result<Answer> {
     let (mut added, mut failed) = (Vec::new(), Vec::new());
     for name in &names {
         job_progress(&format!("install film: {name}"));
-        match install(name, "") {
-            Ok(_) => added.push(name.clone()),
+        let (name, extra) = name.split_once(" --extra ").unwrap_or((name, ""));
+        match install(name, extra, false) {
+            Ok(_) => added.push(name.to_string()),
             Err(error) => failed.push(json!({ "name": name, "why": first_line(&error) })),
         }
     }
