@@ -3160,6 +3160,9 @@ pub fn install_pack(name: &str, extra: &str) -> Result<Answer> {
     }
     let mut env = pack_environment(name);
     env.push(("JOEDIT_EXTRA".into(), extra.to_string()));
+    // Two packs installed at the same moment share the big downloads (PyTorch is 3 GB): the second waits for the first,
+    // where uv would give up after 5 minutes.
+    env.push(("UV_LOCK_TIMEOUT".into(), "7200".into()));
     let project = path_string(&folder);
     let script = path_string(folder.join("run.py"));
     // Progress is shown on stderr so the person waiting can see something is happening.
