@@ -32,6 +32,48 @@ def in_4bit(kind, config, source, part, **options):
     return kind.from_pretrained(saved_4bit(part), **options)
 
 
+def packed_weights(file):
+    """The weights of a .gguf file, left in the file: the system reads them when they are used and keeps them while there
+    is memory to spare. (Copied into memory, as diffusers does, two 10 GB models push everything else out of 32 GB.)"""
+    import warnings
+
+    from diffusers.quantizers.gguf.utils import GGUFParameter
+    from gguf import GGMLQuantizationType, GGUFReader
+
+    plain = (GGMLQuantizationType.F32, GGMLQuantizationType.F16)
+    weights = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # (PyTorch would rather have numbers it may change; nothing here does)
+        for part in GGUFReader(file).tensors:
+            values = torch.from_numpy(part.data)
+            weights[part.name] = values if part.tensor_type in plain else GGUFParameter(values, quant_type=part.tensor_type)
+    return weights
+
+
+def by_block(network, device):
+    """Run a model block by block: each is copied onto the GPU for its turn and then let go. The weights stay where they
+    are and are never copied back (diffusers' group offload does that, which would bring them all into memory)."""
+    for name, part in network.named_children():
+        if name != "blocks":
+            part.to(device)
+    for own in network._parameters.values():
+        own.data = own.data.to(device)
+    for block in network.blocks:
+        home = [(weight, weight.data) for weight in block.parameters()]
+
+        def come(*_, home=home):
+            for weight, kept in home:
+                weight.data = kept.to(device)
+
+        def leave(*_, home=home):
+            for weight, kept in home:
+                weight.data = kept
+
+        block.register_forward_pre_hook(come)
+        block.register_forward_hook(leave)
+    return network
+
+
 class Engine:
     def __init__(self, places):
         self.places = places
@@ -97,23 +139,21 @@ class Engine:
         dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
 
         def load():
-            by_layer = self.memory == "offload"
             if model == "wan-14b":
                 from diffusers import GGUFQuantizationConfig
 
                 network = WanTransformer3DModel.from_single_file(
-                    os.path.join(self.places["distilled"], DISTILLED.format(part)), config=self.places["wan-14b"], subfolder="transformer",
+                    packed_weights(os.path.join(self.places["distilled"], DISTILLED.format(part))), config=self.places["wan-14b"], subfolder="transformer",
                     quantization_config=GGUFQuantizationConfig(compute_dtype=dtype), torch_dtype=dtype)
-                by_layer = by_layer or self.memory == "small"
-            elif self.memory == "small":
+                return by_block(network, self.device) if self.memory in ("small", "offload") else network.to(self.device)
+            if self.memory == "small":
                 from diffusers import BitsAndBytesConfig
 
                 return in_4bit(WanTransformer3DModel, BitsAndBytesConfig, self.places[model], "transformer", torch_dtype=dtype)
-            else:
-                network = WanTransformer3DModel.from_pretrained(self.places[model], subfolder="transformer", torch_dtype=dtype)
-            if by_layer:  # the weights stay in RAM; two blocks at a time go onto the GPU, while the ones before are working
+            network = WanTransformer3DModel.from_pretrained(self.places[model], subfolder="transformer", torch_dtype=dtype)
+            if self.memory == "offload":  # the weights stay in RAM; two blocks at a time go onto the GPU, while the ones before are working
                 network.enable_group_offload(onload_device=torch.device(self.device), offload_device=torch.device("cpu"),
-                                             offload_type="block_level", num_blocks_per_group=2, use_stream=self.device == "cuda" and model == "wan-5b")
+                                             offload_type="block_level", num_blocks_per_group=2, use_stream=self.device == "cuda")
                 return network
             return network.to(self.device)
 
