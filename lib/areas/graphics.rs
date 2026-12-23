@@ -2052,7 +2052,7 @@ fn paint_frames<'a>(output: Out, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'
         let canvas = canvas();
         (canvas.width(), canvas.height())
     };
-    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), transparent: size.transparent, draft: false };
+    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), transparent: size.transparent, draft: false };
     let mut writer = write_video(output, &options)?.behind(3);
     for n in 0..frames {
         paint(f64::from(n) / size.fps)?;
@@ -3873,6 +3873,14 @@ impl CaptionLook {
         }
     }
 
+    // A word's color: its speaker's (in the order they first speak in the video), when there is more than one.
+    fn word_color(&self, word: &CaptionWord) -> &str {
+        match word.speaker.as_deref().filter(|s| !s.is_empty()) {
+            Some(speaker) if self.speakers.len() > 1 => SPEAKER_COLORS[self.speakers.iter().position(|s| s == speaker).unwrap_or(0) % SPEAKER_COLORS.len()],
+            _ => &self.color,
+        }
+    }
+
     // The most characters in one caption: subtitles (minimal) hold two lines of up to 42; the word-by-word styles
     // hold a short phrase (fewer characters on a tall frame).
     fn max_chars(&self, layout: &CaptionLayout) -> usize {
@@ -3965,11 +3973,7 @@ fn draw_caption(ctx: &mut Canvas2D, group: &[CaptionWord], active: Option<usize>
         for (n, &i) in order.iter().enumerate() {
             let on = Some(i) == active;
             let said = active.is_some_and(|a| i < a);
-            let speaker = group[i].speaker.as_deref().filter(|s| !s.is_empty());
-            let mut color = match speaker {
-                Some(speaker) if o.speakers.len() > 1 => SPEAKER_COLORS[o.speakers.iter().position(|s| s == speaker).unwrap_or(0) % SPEAKER_COLORS.len()],
-                _ => o.color.as_str(),
-            };
+            let mut color = o.word_color(&group[i]);
             if (o.style == Karaoke && (on || said)) || (o.style == Bold && on) {
                 color = &o.highlight;
             }
@@ -4148,10 +4152,13 @@ impl CaptionPainter {
         Ok(CaptionPainter { captions: plan_captions(words, options, layout)?, canvas: Canvas2D::new(options.width, options.height)? })
     }
 
-    /// Everything on screen between two moments, with times from the first one: equal for equal pictures.
+    /// Everything on screen between two moments, with times from the first one: equal for equal pictures. Where the
+    /// captions are and the colors of their words are in it too: other parts of the video decide those.
     pub fn shown(&self, from: f64, to: f64) -> Value {
+        let look = &self.captions.look;
+        let words = |g: usize| self.captions.groups[g].iter().map(|w| (&w.word, look.word_color(w))).collect::<Vec<_>>();
         let states = self.captions.states.iter().filter(|s| s.group.is_some() && s.end > from && s.start < to);
-        states.map(|s| json!([round_to(s.start - from, 4), round_to(s.end - from, 4), s.group.map(|g| &self.captions.groups[g]).map(|g| g.iter().map(|w| (&w.word, &w.speaker)).collect::<Vec<_>>()), s.active, s.entrance])).collect()
+        states.map(|s| json!([round_to(s.start - from, 4), round_to(s.end - from, 4), s.group.map(words), look.position, s.active, s.entrance])).collect()
     }
 
     // The number of the state on screen at a moment.
