@@ -47,6 +47,48 @@ def rename(old, new):
     os.rename(old, new)
 
 
+def packed_weights(file):
+    """The weights of a .gguf file, left in the file: the system reads them when they are used and keeps them while there
+    is memory to spare. (Copied into memory, as diffusers does, two 10 GB models push everything else out of 32 GB.)"""
+    import warnings
+
+    from diffusers.quantizers.gguf.utils import GGUFParameter
+    from gguf import GGMLQuantizationType, GGUFReader
+
+    plain = (GGMLQuantizationType.F32, GGMLQuantizationType.F16)
+    weights = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # (PyTorch would rather have numbers it may change; nothing here does)
+        for part in GGUFReader(file).tensors:
+            values = torch.from_numpy(part.data)
+            weights[part.name] = values if part.tensor_type in plain else GGUFParameter(values, quant_type=part.tensor_type)
+    return weights
+
+
+def by_block(network, device):
+    """Run a model block by block: each is copied onto the GPU for its turn and then let go. The weights stay where they
+    are and are never copied back (diffusers' group offload does that, which would bring them all into memory)."""
+    for name, part in network.named_children():
+        if name != "blocks":
+            part.to(device)
+    for own in network._parameters.values():
+        own.data = own.data.to(device)
+    for block in network.blocks:
+        home = [(weight, weight.data) for weight in block.parameters()]
+
+        def come(*_, home=home):
+            for weight, kept in home:
+                weight.data = kept.to(device)
+
+        def leave(*_, home=home):
+            for weight, kept in home:
+                weight.data = kept
+
+        block.register_forward_pre_hook(come)
+        block.register_forward_hook(leave)
+    return network
+
+
 class Engine:
     def __init__(self, places):
         self.places = places
@@ -112,27 +154,29 @@ class Engine:
         dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
 
         def load():
-            by_layer = self.memory == "offload"
             if model == "wan-14b":
                 from diffusers import GGUFQuantizationConfig
 
                 network = WanTransformer3DModel.from_single_file(
-                    os.path.join(self.places["distilled"], DISTILLED.format(part)), config=self.places["wan-14b"], subfolder="transformer",
+                    packed_weights(os.path.join(self.places["distilled"], DISTILLED.format(part))), config=self.places["wan-14b"], subfolder="transformer",
                     quantization_config=GGUFQuantizationConfig(compute_dtype=dtype), torch_dtype=dtype)
-                by_layer = by_layer or self.memory == "small"
-            elif self.memory == "small":
+                return by_block(network, self.device) if self.memory in ("small", "offload") else network.to(self.device)
+            if self.memory == "small":
                 from diffusers import BitsAndBytesConfig
 
                 return in_4bit(WanTransformer3DModel, BitsAndBytesConfig, self.places[model], "transformer", torch_dtype=dtype)
-            else:
-                network = WanTransformer3DModel.from_pretrained(self.places[model], subfolder="transformer", torch_dtype=dtype)
-            if by_layer:  # the weights stay in RAM; two blocks at a time go onto the GPU, while the ones before are working
+            network = WanTransformer3DModel.from_pretrained(self.places[model], subfolder="transformer", torch_dtype=dtype)
+            if self.memory == "offload":  # the weights stay in RAM; two blocks at a time go onto the GPU, while the ones before are working
                 network.enable_group_offload(onload_device=torch.device(self.device), offload_device=torch.device("cpu"),
-                                             offload_type="block_level", num_blocks_per_group=2, use_stream=self.device == "cuda" and model == "wan-5b")
+                                             offload_type="block_level", num_blocks_per_group=2, use_stream=self.device == "cuda")
                 return network
             return network.to(self.device)
 
         def run(latents, words, noise, tick):
+            if self.memory in ("small", "offload") and "vae" in self.loaded:
+                # The VAE beside the network is a little too much for these GPUs, and Windows does not say so: it moves the
+                # rest into ordinary memory, and every step takes 15 times as long. Loading it again takes 2 s.
+                self._drop("vae")
             # Fetched here, not outside: whoever holds this function must not keep one 14B model alive while the next loads.
             network = self._get("network", (model, part, self.memory), load)
             blocks = len(network.blocks)
@@ -159,33 +203,37 @@ class Engine:
 
         return run
 
-    def _vae(self, model):
+    def _vae(self, model, width, height):
         from diffusers import AutoencoderKLWan
 
         def load():
             half = self.memory == "small"
-            vae = AutoencoderKLWan.from_pretrained(self.places[model], subfolder="vae", torch_dtype=torch.bfloat16 if half else torch.float32).to(self.device)
-            if self.memory != "full":
-                vae.enable_tiling()
-            return vae
+            return AutoencoderKLWan.from_pretrained(self.places[model], subfolder="vae", torch_dtype=torch.bfloat16 if half else torch.float32).to(self.device)
 
         vae = self._get("vae", (model, self.memory), load)
+        if self.memory != "full":
+            # Two or three tiles along the long side, each as deep as the picture. The usual 256-pixel tiles overlap so much
+            # that they draw everything more than twice.
+            wide = width >= height
+            vae.enable_tiling(height if wide else 448, 448 if wide else width, height if wide else 384, 384 if wide else width)
         side = lambda values: torch.tensor(values, device=vae.device, dtype=torch.float32).view(1, -1, 1, 1, 1)
         return vae, side(vae.config.latents_mean), side(vae.config.latents_std)
 
     def encode(self, model, pictures):
         """Pictures (1 frame, then fours; -1..1) as latents."""
-        vae, mean, spread = self._vae(model)
-        clip = torch.from_numpy(numpy.concatenate(list(pictures))).permute(3, 0, 1, 2)[None].to(vae.device, vae.dtype)
+        clip = numpy.concatenate(list(pictures))
+        vae, mean, spread = self._vae(model, clip.shape[2], clip.shape[1])
+        clip = torch.from_numpy(clip).permute(3, 0, 1, 2)[None].to(vae.device, vae.dtype)
         with torch.no_grad():
             latents = (vae.encode(clip).latent_dist.mode().float() - mean) / spread
         return latents[0].permute(1, 2, 3, 0).cpu().numpy()
 
     def decode(self, model, latents):
         """The finished latents as pictures, one at a time: arrays of (height, width, 3) bytes."""
-        if self.ram < 48 and self.memory != "full":
+        if (self.ram < 48 and self.memory != "full") or (self.memory == "small" and model == "wan-5b"):
             self._drop("network")
-        vae, mean, spread = self._vae(model)
+        block = 16 if model == "wan-5b" else 8  # pixels a latent covers
+        vae, mean, spread = self._vae(model, latents.shape[2] * block, latents.shape[1] * block)
         latents = torch.from_numpy(latents.astype(numpy.float32)).permute(3, 0, 1, 2)[None].to(vae.device)
         with torch.no_grad():
             clip = vae.decode((latents * spread + mean).to(vae.dtype), return_dict=False)[0][0]  # 3 x frames x height x width, -1..1

@@ -802,11 +802,13 @@ fn a_depth_map_and_a_reference_shape_the_picture() {
         return skip("image pack not installed");
     }
     setup();
-    // A near ball on the left of a far wall, and a red ball to look like.
+    // A near ball on the left of a far wall, and its color. (A reference that shows one plain thing in the middle of nothing
+    // can win from the depth map: the model then keeps that thing where it was.)
+    paint(&file("ball-red.png"), 320, 240, |_, _| [220, 30, 30, 255]);
     paint(&file("ball-depth.png"), 512, 320, |x, y| if in_circle(x, y, 130.0, 160.0, 90.0) { [230, 230, 230, 255] } else { [20, 20, 20, 255] });
     let result = ok_json(&[
-        "picture", "generate", &file("ball.png"), "--prompt", "The glossy red ball from image 1 floats in front of a plain white wall. Studio photograph.",
-        "--ref", &subject(), "--depth", &file("ball-depth.png"), "--width", "512", "--height", "320", "--seed", "1",
+        "picture", "generate", &file("ball.png"), "--prompt", "A glossy ball in the color of image 1 floats in front of a plain white wall. Studio photograph.",
+        "--ref", &file("ball-red.png"), "--depth", &file("ball-depth.png"), "--width", "512", "--height", "320", "--seed", "1",
     ]);
     assert_eq!((result["model"].as_str(), result["steps"].as_f64()), (Some("klein"), Some(4.0)), "{result}");
     let redness = |region: &str| {

@@ -90,7 +90,7 @@ def download():
 
 def remember(**facts):
     """What joEdit wants to know without starting Python (video.rs can_generate): {"models": installed ones, "seconds":
-    {model: what the last 5-second clip took}}."""
+    {model: what 5 seconds take, going by the last clip}}."""
     path = os.path.join(joedit_pack.PACKS, "videogen", "clips.json")
     known = joedit_pack._read_json(path) or {}
     known["seconds"] = {**known.get("seconds", {}), **facts.pop("seconds", {})}
@@ -286,8 +286,8 @@ def make(models, args, progress):
             made += 1
             progress(phase="turning it into pictures")
         last, start = frame, frame[None].astype(numpy.float32) / 127.5 - 1
-    if not args.draft and frames > PIECE_SECONDS * fps:
-        remember(seconds={model: round((time.time() - started) / pieces)})
+    if not args.draft:
+        remember(seconds={model: round((time.time() - started) / pieces * PIECE_SECONDS * fps / frames)})
     return {"frames": made, "fps": fps, "width": width, "height": height, "pieces": pieces, "model": model, "memory": plan, "seed": seed, "device": engine.device}
 
 

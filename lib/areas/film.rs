@@ -1770,21 +1770,42 @@ fn counts(faults: &[Fault]) -> Value {
 
 // ---------- The prompts joEdit writes ----------
 
-fn sentence(text: &str) -> String {
-    let text = text.trim().trim_end_matches(['.', ',', ';']);
+fn capitalized(text: &str) -> String {
     let mut letters = text.chars();
     match letters.next() {
-        Some(first) => format!("{}{}. ", first.to_uppercase(), letters.as_str()),
+        Some(first) => format!("{}{}", first.to_uppercase(), letters.as_str()),
         None => String::new(),
     }
 }
 
-/// The still's prompt: the opening frame, whole. refs: what each reference picture shows, in order.
+fn sentence(text: &str) -> String {
+    let text = text.trim().trim_end_matches(['.', ',', ';']);
+    if text.is_empty() { String::new() } else { format!("{}. ", capitalized(text)) }
+}
+
+/// What the prompt calls a cast member: "Ines" when the shot's words do, else "The baker". Two names for one person
+/// ("Ines runs. The ines is a woman ...") made the picture model draw two people.
+fn called(name: &str, shot: &Shot) -> String {
+    let proper = capitalized(name);
+    let words = format!("{} {}", shot.see, shot.start.as_deref().unwrap_or(""));
+    if words.split(|c: char| !c.is_alphanumeric()).any(|word| word == proper) { proper } else { format!("The {name}") }
+}
+
+/// The reference picture of a match cut.
+const SHOT_BEFORE: &str = "the shot before";
+
+/// The still's prompt: the opening frame, whole. refs: what each reference picture shows, in order. Each is named where its
+/// place or person is described, and only there: a sentence of its own for each gave pictures split in two halves.
 fn still_prompt(film: &Film, shot: &Shot, refs: &[String]) -> String {
     match &shot.prompt {
         Some(PromptSpec::Still(prompt)) | Some(PromptSpec::Both { still: Some(prompt), .. }) => return prompt.clone(),
         _ => {}
     }
+    let image = |shown: &str| refs.iter().position(|what| what == shown).map(|n| n + 1);
+    let described = |name: &str, words: &str| match image(&format!("the {name}")) {
+        Some(number) => format!("the one in image {number}: {words}"),
+        None => words.to_string(),
+    };
     let mut prompt = String::new();
     prompt += &sentence(&film.look.medium);
     let framing: Vec<&str> = [shot.size.as_str(), shot.angle.as_str()].into_iter().filter(|w| !w.trim().is_empty()).collect();
@@ -1797,11 +1818,13 @@ fn still_prompt(film: &Film, shot: &Shot, refs: &[String]) -> String {
     }
     for name in &shot.cast {
         if let Some(who) = film.cast.get(name) {
-            prompt += &sentence(&format!("The {name} is {}", who.full().is));
+            prompt += &sentence(&format!("{} is {}", called(name, shot), described(name, &who.full().is)));
         }
     }
-    if let Some(place) = shot.place.as_ref().and_then(|place| film.places.get(place)) {
-        prompt += &sentence(&format!("The place: {}", place.full().is));
+    if let Some(name) = &shot.place
+        && let Some(place) = film.places.get(name)
+    {
+        prompt += &sentence(&format!("The place is {}", described(name, &place.full().is)));
     }
     if !film.look.light.trim().is_empty() {
         prompt += &sentence(&format!("Light: {}", film.look.light));
@@ -1811,8 +1834,8 @@ fn still_prompt(film: &Film, shot: &Shot, refs: &[String]) -> String {
     if colors.len() == 2 {
         prompt += &sentence(&format!("Colors: {} in the shadows, {} in the light", colors[0], colors[1]));
     }
-    for (n, what) in refs.iter().enumerate() {
-        prompt += &sentence(&format!("Image {} shows {what}: keep it the same, seen from this shot's camera", n + 1));
+    if let Some(number) = image(SHOT_BEFORE) {
+        prompt += &sentence(&format!("Repeat the shapes of image {number}"));
     }
     if !film.look.avoid.trim().is_empty() {
         prompt += &sentence(&format!("Without {}", film.look.avoid));
@@ -2740,13 +2763,15 @@ impl Project {
         }
     }
 
-    // The still that shows what a place looks like: the real picture of it, or the first approved still there.
-    fn place_picture(&self, place: &str, but: &str) -> Option<String> {
+    // The still that shows what a place looks like: the real picture of it, or an approved still there. One without people who
+    // are not in this shot comes first: the picture model copies whoever it sees.
+    fn place_picture(&self, place: &str, shot: &Shot) -> Option<String> {
         if let Some(picture) = self.film.places.get(place).and_then(|p| p.full().picture) {
             return Some(picture);
         }
-        let shots = self.film.shots.iter().filter(|s| s.place.as_deref() == Some(place) && s.id != but);
-        shots.filter_map(|s| self.take(&s.id, false)).map(|t| t.file.clone()).next()
+        let there = self.film.shots.iter().filter(|s| s.place.as_deref() == Some(place) && s.id != shot.id);
+        let stills = there.filter_map(|s| Some((s.cast.iter().filter(|name| !shot.cast.contains(name)).count(), self.take(&s.id, false)?)));
+        stills.min_by_key(|(strangers, _)| *strangers).map(|(_, take)| take.file.clone())
     }
 }
 
@@ -2791,7 +2816,7 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
         let mut refs: Vec<(String, String)> = Vec::new();
         if references {
             if let Some(place) = &shot.place {
-                match project.place_picture(place, &shot.id) {
+                match project.place_picture(place, &shot) {
                     Some(picture) => refs.push((picture, format!("the {place}"))),
                     None => {
                         let opens = film.shots.iter().find(|s| s.source() == Source::Generated && s.place.as_ref() == Some(place)).is_some_and(|s| s.id == shot.id);
@@ -2812,7 +2837,7 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
                 && let Some(n) = film.shots.iter().position(|s| s.id == shot.id).filter(|n| *n > 0)
                 && let Some((take, _)) = project.shown(&film.shots[n - 1].id, false)
             {
-                refs.push((take.file.clone(), "the shot before, whose shapes this one repeats".into()));
+                refs.push((take.file.clone(), SHOT_BEFORE.into()));
             }
             refs.truncate(3);
         }
