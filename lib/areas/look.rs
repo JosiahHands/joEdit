@@ -2351,14 +2351,15 @@ impl Reel {
         runs
     }
 
-    // Where footage stops dead: the whole picture moves, and from one frame to the next nothing does. An animation that
+    // Where footage stops dead: the whole picture moves for 0.8 s or more, and from one frame to the next nothing does. An animation that
     // lands slows down first, and only a part of it moves.
     fn stops(&self, from: usize, to: usize) -> Option<(usize, usize)> {
         let to = to.min(self.frames.len());
         let change = |n: usize| self.frames[n].change(&self.frames[n - 1]);
-        let before = (self.fps * 0.4).ceil() as usize;
+        let (before, long) = ((self.fps * 0.4).ceil() as usize, (self.fps * 0.8).ceil() as usize);
         (from + 1..to).collect::<Vec<_>>().chunk_by(|a, b| (change(*a) < 0.06) == (change(*b) < 0.06)).filter(|run| change(run[0]) < 0.06).map(|run| (run[0], run[run.len() - 1] + 1)).find(|(start, end)| {
-            if *start < from + 1 + before || self.time(end - start) < 0.5 {
+            // Footage was moving all the time; something that happened quickly and is over was not.
+            if *start < from + 1 + long || self.time(end - start) < 0.5 || (start - long..*start).filter(|n| change(*n) < 0.06).count() * 10 > long {
                 return false;
             }
             let moving: Vec<f64> = (start - before..*start).map(change).collect();
@@ -2763,7 +2764,7 @@ fn sound_faults(heard: &Heard, shots: &[ReviewShot], length: f64) -> Vec<Fault> 
         let fall = levels[levels.len() * 85 / 100] - levels[levels.len() / 10];
         if fall < 11.0 {
             let level = if fall < 10.0 { "P1" } else { "P2" };
-            faults.push(fault("voice-buried", level, shot_at(sentence.start), [sentence.start, sentence.end], format!("\"{}\": the sound falls only {} dB between its syllables, so something almost as loud plays under it (a clear voice falls 12 or more)", short(&sentence.text, 40), round_to(fall, 1)), "turn the music down under the voice (duck it), or the voice up"));
+            faults.push(fault("voice-buried", level, shot_at((sentence.start + sentence.end) / 2.0), [sentence.start, sentence.end], format!("\"{}\": the sound falls only {} dB between its syllables, so something almost as loud plays under it (a clear voice falls 12 or more)", short(&sentence.text, 40), round_to(fall, 1)), "turn the music down under the voice (duck it), or the voice up"));
         }
     }
     if let Some(word) = heard.words.last().filter(|w| w.end >= length - 0.05 && heard.level.len() > 6 && heard.level[heard.level.len() - 6..heard.level.len() - 2].iter().any(|l| *l > -35.0)) {
