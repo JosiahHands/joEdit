@@ -1884,10 +1884,26 @@ pub struct TransitionShader {
     softens: bool, // both pictures go out of focus on the way (the "blur" transition)
 }
 
-/// Turn a transition name and --set values into a ready shader.
+// An agent's own transition: a .glsl file with `vec4 transition(vec2 p)` and settings like `uniform float soft = 0.1;`.
+fn own_transition(file: &str) -> Result<Transition> {
+    let (glsl, declared) = own_settings(&std::fs::read_to_string(require_file(file)?)?);
+    if !glsl.contains("vec4 transition(") {
+        bail!("{file} has no `vec4 transition(vec2 p)`. Example: vec4 transition(vec2 p) {{ return mix(getFromColor(p), getToColor(p), progress); }}");
+    }
+    let settings = declared.into_iter().map(|(name, (kind, value))| (name, TransitionSetting { kind, value: json!(value) })).collect();
+    Ok(Transition { glsl, settings })
+}
+
+/// Turn a transition name (or a .glsl file) and --set values into a ready shader.
 pub fn prepare_transition(name: &str, set: &IndexMap<String, String>) -> Result<TransitionShader> {
-    let Some(transition) = all_transitions().get(name) else {
-        bail!("Unknown transition \"{name}\". See them all: {CLI} fx list (or fx gallery t.png --kind transitions)");
+    let own;
+    let transition = if name.ends_with(".glsl") {
+        own = own_transition(name)?;
+        &own
+    } else if let Some(known) = all_transitions().get(name) {
+        known
+    } else {
+        bail!("Unknown transition \"{name}\". See them all: {CLI} fx list (or fx gallery t.png --kind transitions), or give your own file.glsl");
     };
     let mut used = HashSet::new();
     let defaults: IndexMap<String, Numbers> = transition.settings.iter().map(|(key, s)| (key.clone(), value_numbers(&s.value))).collect();
@@ -2476,7 +2492,7 @@ pub fn commands() -> Commands {
         ),
         (
             "transition",
-            Command::new(r#"transition <first> <second> <output> --name fade|cross-zoom|whip-left|... [--duration 1] [--set "k=v"]  (pictures count as stills)"#, |a| {
+            Command::new(r#"transition <first> <second> <output> --name fade|cross-zoom|whip-left|...|my.glsl [--duration 1] [--set "k=v"]  (pictures count as stills)"#, |a| {
                 if a.arg(2).is_empty() {
                     bail!("Give two clips and an output: transition a.mp4 b.mp4 out.mp4 --name fade");
                 }
