@@ -1160,11 +1160,6 @@ pub const MOST_REFS: usize = 3;
 /// The picture models of the image pack.
 pub const PICTURE_MODELS: &[&str] = &["auto", "z-image", "klein"];
 
-// A model of the image pack that is on disk (packs/image/run.py writes <name>.ready when it has downloaded one).
-fn has_picture_model(name: &str) -> bool {
-    PACK_ENVIRONMENTS.join("image").join("models").join(format!("{name}.ready")).exists()
-}
-
 // How long the last picture took on this computer, for can_generate.
 fn last_seconds_file() -> std::path::PathBuf {
     PACK_ENVIRONMENTS.join("image").join("last-seconds")
@@ -1174,9 +1169,9 @@ fn last_seconds_file() -> std::path::PathBuf {
 /// computer, null before the first), references, depth, models }.
 pub fn can_generate() -> Value {
     let seconds = std::fs::read_to_string(last_seconds_file()).ok().and_then(|text| text.trim().parse::<f64>().ok());
-    let models: Vec<&str> = ["klein", "z-image"].into_iter().filter(|name| has_picture_model(name)).collect();
+    let models: Vec<&str> = ["klein", "z-image"].into_iter().filter(|name| has_pack_model("image", name)).collect();
     json!({
-        "installed": is_pack_installed("image") && has_picture_model("klein"),
+        "installed": is_pack_installed("image") && has_pack_model("image", "klein"),
         "engine": "FLUX.2 klein 4B",
         "install": format!("{CLI} install image"),
         "secondsPerItem": seconds,
@@ -1317,7 +1312,7 @@ pub fn upscale(input: &str, output: &str, scale: f64, style: &str, engine: &str)
         bail!("--engine must be one of {}, got \"{engine}\".", UPSCALE_ENGINES.join(", "));
     }
     let esrgan = ASSETS.join("upscaler").join(exe_name("realesrgan-ncnn-vulkan")).exists();
-    if engine == "seedvr2" || (engine == "auto" && has_picture_model("upscale") && (style != "art" || !esrgan)) {
+    if engine == "seedvr2" || (engine == "auto" && has_pack_model("image", "upscale") && (style != "art" || !esrgan)) {
         return upscale_seedvr2(input, output, scale);
     }
     if !esrgan {

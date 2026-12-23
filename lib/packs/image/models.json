@@ -1,0 +1,108 @@
+{
+  "mac": {
+    "klein": [
+      {
+        "repo": "mflux-community/flux2-klein-4b-mflux-q4",
+        "revision": "794cd159538149ad9830848508c31f0ea7088e58",
+        "files": {
+          "text_encoder/0.safetensors": 2135435237,
+          "text_encoder/1.safetensors": 127582075,
+          "text_encoder/model.safetensors.index.json": 51332,
+          "tokenizer/chat_template.jinja": 4168,
+          "tokenizer/tokenizer.json": 11422650,
+          "tokenizer/tokenizer_config.json": 376,
+          "transformer/0.safetensors": 2145323769,
+          "transformer/1.safetensors": 34727728,
+          "transformer/model.safetensors.index.json": 26908,
+          "vae/0.safetensors": 165107888,
+          "vae/model.safetensors.index.json": 17547
+        }
+      }
+    ],
+    "z-image": [
+      {
+        "repo": "mflux-community/z-image-turbo-mflux-q4",
+        "revision": "f427e257d8e6ffa03edd4d9ac554a05809da456c",
+        "files": {
+          "text_encoder/0.safetensors": 2135435241,
+          "text_encoder/1.safetensors": 127582075,
+          "text_encoder/model.safetensors.index.json": 51332,
+          "tokenizer/chat_template.jinja": 4168,
+          "tokenizer/tokenizer.json": 11422650,
+          "tokenizer/tokenizer_config.json": 692,
+          "transformer/0.safetensors": 2140225820,
+          "transformer/1.safetensors": 1323528823,
+          "transformer/model.safetensors.index.json": 61606,
+          "vae/0.safetensors": 164654177,
+          "vae/model.safetensors.index.json": 17378
+        }
+      }
+    ],
+    "upscale": [
+      {
+        "repo": "numz/SeedVR2_comfyUI",
+        "revision": "09ced71023636e9bc8cdf9cdecfb2625d1e691e8",
+        "files": {
+          "ema_vae_fp16.safetensors": 501324814,
+          "seedvr2_ema_3b_fp16.safetensors": 6783018808
+        }
+      }
+    ]
+  },
+  "other": {
+    "klein": [
+      {
+        "repo": "black-forest-labs/FLUX.2-klein-4B",
+        "revision": "e7b7dc27f91deacad38e78976d1f2b499d76a294",
+        "files": {
+          "LICENSE.md": 9584,
+          "model_index.json": 446,
+          "scheduler/scheduler_config.json": 486,
+          "text_encoder/config.json": 1536,
+          "text_encoder/generation_config.json": 214,
+          "text_encoder/model-00001-of-00002.safetensors": 4967215360,
+          "text_encoder/model-00002-of-00002.safetensors": 3077766632,
+          "text_encoder/model.safetensors.index.json": 32855,
+          "tokenizer/added_tokens.json": 707,
+          "tokenizer/chat_template.jinja": 4168,
+          "tokenizer/merges.txt": 1671853,
+          "tokenizer/special_tokens_map.json": 613,
+          "tokenizer/tokenizer.json": 11422654,
+          "tokenizer/tokenizer_config.json": 5404,
+          "tokenizer/vocab.json": 2776833,
+          "transformer/config.json": 541,
+          "transformer/diffusion_pytorch_model.safetensors": 7751109744,
+          "vae/config.json": 821,
+          "vae/diffusion_pytorch_model.safetensors": 168120878
+        }
+      }
+    ],
+    "z-image": [
+      {
+        "repo": "Tongyi-MAI/Z-Image-Turbo",
+        "revision": "f332072aa78be7aecdf3ee76d5c247082da564a6",
+        "files": {
+          "model_index.json": 467,
+          "scheduler/scheduler_config.json": 173,
+          "text_encoder/config.json": 726,
+          "text_encoder/generation_config.json": 239,
+          "text_encoder/model-00001-of-00003.safetensors": 3957900840,
+          "text_encoder/model-00002-of-00003.safetensors": 3987450520,
+          "text_encoder/model-00003-of-00003.safetensors": 99630640,
+          "text_encoder/model.safetensors.index.json": 32819,
+          "tokenizer/merges.txt": 1671853,
+          "tokenizer/tokenizer.json": 11422654,
+          "tokenizer/tokenizer_config.json": 9732,
+          "tokenizer/vocab.json": 2776833,
+          "transformer/config.json": 473,
+          "transformer/diffusion_pytorch_model-00001-of-00003.safetensors": 9973693184,
+          "transformer/diffusion_pytorch_model-00002-of-00003.safetensors": 9973714824,
+          "transformer/diffusion_pytorch_model-00003-of-00003.safetensors": 4672282880,
+          "transformer/diffusion_pytorch_model.safetensors.index.json": 48969,
+          "vae/config.json": 805,
+          "vae/diffusion_pytorch_model.safetensors": 167666902
+        }
+      }
+    ]
+  }
+}

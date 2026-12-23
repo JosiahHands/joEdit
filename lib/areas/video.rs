@@ -2180,11 +2180,11 @@ pub struct GenerateVideo {
 
 /// Can `generate` run here: { installed, engine (the model it takes for a picture), models, endImage (it can go to a last
 /// picture: only wan-14b), install (with the 14B model, the one to have for pictures), secondsPerItem (what 5 seconds
-/// of clip take, going by the last one made here) }. The pack keeps these facts in .packs/videogen/clips.json.
+/// of clip take, going by the last one made here) }. The pack keeps that time in .packs/videogen/clips.json.
 pub fn can_generate() -> Value {
-    let installed = is_pack_installed("videogen");
+    let models: Vec<&str> = ["wan-5b", "wan-14b"].into_iter().filter(|model| has_pack_model("videogen", model)).collect();
+    let installed = is_pack_installed("videogen") && models.contains(&"wan-5b");
     let facts = read_json(&path_string(PACK_ENVIRONMENTS.join("videogen").join("clips.json"))).unwrap_or_default();
-    let models: Vec<&str> = facts["models"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let engine = if models.contains(&"wan-14b") { "wan-14b" } else { "wan-5b" };
     json!({
         "installed": installed,

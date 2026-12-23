@@ -29,26 +29,12 @@ MAC = sys.platform == "darwin"
 PIECE_SECONDS = 5
 FPS = {"wan-5b": 24, "wan-14b": 16}
 
-# Every model file: (Hugging Face repo, revision, files). Pinned, so an install today and one next year are the same.
-FASTMETAL = ("FastVideo/FastMetal-5B-QAD", "5e4819ec9c8dd062443cf015bd9022c700eca458")
-FASTWAN = ("FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers", "3e187042a324f6f5fb68fd22110a78725253de8f")
-WAN_14B = ("Wan-AI/Wan2.2-I2V-A14B-Diffusers", "596658fd9ca6b7b71d5057529bbf319ecbc61d74")
-DISTILLED_14B = ("jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF", "338fb8eedd8f485c9188cf1b1de541721fc81d66")
-TEXT_GGUF = ("city96/umt5-xxl-encoder-gguf", "b535255bee98c2b0a59ea7c0ae2dcd0c6657b3b7")
+# Every model file is pinned in models.json, so an install today and one next year are the same.
+MODELS = joedit_pack.pinned_models("videogen")
 # The small decoder for the 5B model on Macs (MIT): the address names the commit, and the file is checked.
 TINY = ("https://raw.githubusercontent.com/madebyollin/taehv/9055eee0391548d1787938d040a161cbe396bf98/safetensors/taew2_2_super.safetensors",
         "06503c1f388993e5314e2d1c7ab1276af57b4adab2f467196ceff100d3a216c4")
 TINY_FILE = os.path.join(joedit_pack.PACKS, "videogen", "models", "taew2_2_super.safetensors")
-VAE = ["vae/config.json", "vae/diffusion_pytorch_model.safetensors"]
-MODELS = {
-    "wan-5b": [(*FASTMETAL, ["mlx_dit.safetensors", "tokenizer/tokenizer.json", *VAE]), (*TEXT_GGUF, ["umt5-xxl-encoder-Q8_0.gguf"])]
-    if MAC
-    else [(*FASTWAN, ["model_index.json", "text_encoder/*", "tokenizer/*", "transformer/*", "vae/*"])],
-    "wan-14b": [
-        (*WAN_14B, ["transformer/config.json", *VAE]),
-        (*DISTILLED_14B, [f"{part}_noise_260412/wan2.2_i2v_A14b_{part}_noise_lightx2v_4step_720p_260412-Q5_K_S.gguf" for part in ("high", "low")]),
-    ],
-}
 
 parser = argparse.ArgumentParser()
 parser.add_argument("folder")
@@ -67,15 +53,12 @@ parser.add_argument("--memory", default="auto", choices=["auto", "full", "gpu", 
 # `joedit install videogen` runs this once to add the 5B model and what both share (`--extra 14b` adds the 14B one);
 # after that every run is offline.
 def download():
-    from huggingface_hub import snapshot_download
-
     extra = [name.strip().removeprefix("wan-") for name in os.environ.get("JOEDIT_EXTRA", "").split(",") if name.strip()]
     if set(extra) - {"14b"}:
         raise SystemExit("videogen's extra model is: 14b")
     wanted = ["wan-5b"] + [f"wan-{name}" for name in extra]
     for model in wanted:
-        for repo, revision, files in MODELS[model]:
-            snapshot_download(repo, revision=revision, allow_patterns=files)
+        joedit_pack.download_model("videogen", MODELS[model])
     if MAC and not os.path.exists(TINY_FILE):
         with urllib.request.urlopen(TINY[0]) as page:
             data = page.read()
@@ -84,32 +67,15 @@ def download():
         with open(TINY_FILE + ".part", "wb") as file:
             file.write(data)
         os.replace(TINY_FILE + ".part", TINY_FILE)
-    remember(models=[model for model in MODELS if is_installed(model)])
     return {"downloaded": wanted}
 
 
-def remember(**facts):
-    """What joEdit wants to know without starting Python (video.rs can_generate): {"models": installed ones, "seconds":
-    {model: what 5 seconds take, going by the last clip}}."""
+def remember(model, seconds):
+    """What 5 seconds of clip take with this model, going by the last one: joEdit reads it without starting Python
+    (can_generate in video.rs)."""
     path = os.path.join(joedit_pack.PACKS, "videogen", "clips.json")
     known = joedit_pack._read_json(path) or {}
-    known["seconds"] = {**known.get("seconds", {}), **facts.pop("seconds", {})}
-    joedit_pack._write_json(path, {**known, **facts})
-
-
-def folder_of(source):
-    """Where a repo's files are on this computer (an error when one is missing)."""
-    from huggingface_hub import snapshot_download
-
-    repo, revision, files = source
-    return snapshot_download(repo, revision=revision, allow_patterns=files, local_files_only=True)
-
-
-def is_installed(model):
-    try:
-        return bool([folder_of(source) for source in MODELS[model]])
-    except Exception:
-        return False
+    joedit_pack._write_json(path, {"seconds": {**known.get("seconds", {}), model: seconds}})
 
 
 def load():
@@ -117,15 +83,18 @@ def load():
         import wan_mlx as engines
     else:
         import wan_torch as engines
+    folders = joedit_pack.model_folders("videogen", MODELS["wan-5b"])
+    if not folders or (MAC and not os.path.exists(TINY_FILE)):
+        raise SystemExit("The wan-5b video model is not here whole. Run: joedit install videogen")
     # On a Mac the text model is a repo of its own; the full FastWan repo has it inside.
-    places = {"wan-5b": folder_of(MODELS["wan-5b"][0]), "text": folder_of(MODELS["wan-5b"][-1]), "tiny": TINY_FILE}
-    return {"engine": engines.Engine(places), "words": {}}
+    return {"engine": engines.Engine({"wan-5b": folders[0], "text": folders[-1], "tiny": TINY_FILE}), "words": {}}
 
 
 def find_14b(places):
     """Add the 14B model's folders once it is installed. Every job looks: it can be installed while a worker runs."""
-    if "wan-14b" not in places and is_installed("wan-14b"):
-        places["wan-14b"], places["distilled"] = (folder_of(source) for source in MODELS["wan-14b"])
+    folders = joedit_pack.model_folders("videogen", MODELS["wan-14b"])
+    if folders:
+        places["wan-14b"], places["distilled"] = folders
 
 
 KEPT_PROMPTS = 24  # 8 MB each; the longest clip has 12
@@ -220,6 +189,16 @@ def render_size(most, width, height):
     return round(width * scale / 32) * 32, round(height * scale / 32) * 32
 
 
+def divide(seconds, fps):
+    """How many frames a clip of this length has (never shorter than asked), and how many the model makes in each piece of
+    up to 5 seconds. A piece has 4n + 1 frames, and every piece but the first starts with the last frame of the one
+    before: the pieces share the whole length, and together make at most 3 frames too many."""
+    wanted = math.ceil(seconds * fps - 1e-6)
+    pieces = math.ceil(seconds / PIECE_SECONDS - 1e-9)
+    fours = math.ceil((wanted - 1) / 4)
+    return wanted, [4 * (fours // pieces + (k < fours % pieces)) + 1 for k in range(pieces)]
+
+
 def picture(path, width, height):
     """A picture as the models read it: filling the frame (cropped, never stretched), -1..1, as (1, height, width, 3)."""
     import numpy
@@ -253,15 +232,17 @@ def make(models, args, progress):
     width, height = render_size(min(most, (DRAFT if args.draft else MOST)[model]), args.width, args.height)
     fps = FPS[model]
     prompts = [p.strip() for p in args.prompt.split("|") if p.strip()]
-    pieces = math.ceil(args.seconds / PIECE_SECONDS - 1e-9)
-    frames = max(1, round(args.seconds / pieces * fps / 4)) * 4 + 1  # the models make 4n + 1 frames
+    wanted, sizes = divide(args.seconds, fps)
+    if args.end_image:
+        wanted += 3  # the clip ends on the given picture: the few frames too many stay
+    pieces = len(sizes)
     prompts = [prompts[min(k, len(prompts) - 1)] for k in range(pieces)]
     read_prompts(engine, models["words"], prompts, progress)
 
     os.makedirs(args.folder, exist_ok=True)
     start = picture(args.image, width, height) if args.image else None
     last, made = None, 0
-    for k in range(pieces):
+    for k, frames in enumerate(sizes):
         name = f"piece {k + 1} of {pieces}" if pieces > 1 else "making the clip"
 
         def tick(step, steps):
@@ -282,12 +263,14 @@ def make(models, args, progress):
                     shift = last.mean(axis=(0, 1)) - frame.mean(axis=(0, 1))
                     continue
                 frame = (frame + shift + 0.5).clip(0, 255).astype(numpy.uint8)
+            if made == wanted:
+                break
             Image.fromarray(frame).save(os.path.join(args.folder, f"{made:05d}.png"), compress_level=1)
             made += 1
             progress(phase="turning it into pictures")
         last, start = frame, frame[None].astype(numpy.float32) / 127.5 - 1
     if not args.draft:
-        remember(seconds={model: round((time.time() - started) / pieces * PIECE_SECONDS * fps / frames)})
+        remember(model, round((time.time() - started) * PIECE_SECONDS * fps / sum(sizes)))
     return {"frames": made, "fps": fps, "width": width, "height": height, "pieces": pieces, "model": model, "memory": plan, "seed": seed, "device": engine.device}
 
 

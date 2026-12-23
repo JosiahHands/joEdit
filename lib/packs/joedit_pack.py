@@ -20,6 +20,10 @@
 #   <id>.progress.json  {"phase", "step", "total", "eta"}, written by the worker
 #   <id>.result.json    {"ok": true, "result": {...}} or {"ok": false, "error": "..."}
 #   <id>.cancel         written by joEdit to stop the job
+# A pack whose models are pinned lists them in models.json beside its run.py: for "mac" and for "other" systems, each model's
+# Hugging Face repos, their revision and every file with its size. joEdit (has_pack_model in shared.rs) and the pack
+# (model_folders) both look at the files themselves, so a model counts as installed only when all of it is there.
+#
 # A worker holds .packs/gpu.lock while its models are loaded, so only one pack's models use the GPU at a time.
 # An idle worker leaves as soon as another pack has a job waiting, which frees the GPU for it.
 # A worker holds .packs/<pack>/worker.lock for as long as it runs, so there is never more than one per pack, even when
@@ -43,6 +47,47 @@ RAM_GB = float(os.environ.get("JOEDIT_RAM_GB", 0) or 0)
 
 class Cancelled(Exception):
     pass
+
+
+# ---------- Models ----------
+
+
+def pinned_models(pack):
+    """The pack's models on this system: {name: [{"repo", "revision", "files": {path: size}}, ...]}."""
+    return _read_json(os.path.join(LIB, "packs", pack, "models.json"))["mac" if sys.platform == "darwin" else "other"]
+
+
+def _snapshot(pack, source):
+    """Where Hugging Face keeps this revision of a repo, inside the pack's own folder."""
+    return os.path.join(PACKS, pack, "models", "hub", "models--" + source["repo"].replace("/", "--"), "snapshots", source["revision"])
+
+
+def _missing(folder, files):
+    """The files that are not there whole."""
+    size = lambda path: os.path.getsize(path) if os.path.isfile(path) else -1
+    return [name for name in files if size(os.path.join(folder, *name.split("/"))) != files[name]]
+
+
+def model_folders(pack, sources):
+    """The folder of each repo of a model, or None when the model is not on this computer whole."""
+    folders = [_snapshot(pack, source) for source in sources]
+    return None if any(_missing(folder, source["files"]) for folder, source in zip(folders, sources)) else folders
+
+
+def download_model(pack, sources):
+    """Add a model (only `joedit install` does this). What is there already is not downloaded again."""
+    from huggingface_hub import snapshot_download
+
+    for source in sources:
+        folder = _snapshot(pack, source)
+        for name in _missing(folder, source["files"]):  # a broken file would be taken for the real one
+            path = os.path.join(folder, *name.split("/"))
+            for part in {os.path.realpath(path), path}:
+                if os.path.lexists(part):
+                    os.remove(part)
+        snapshot_download(source["repo"], revision=source["revision"], allow_patterns=list(source["files"]), cache_dir=os.path.join(PACKS, pack, "models", "hub"))
+        if _missing(folder, source["files"]):
+            raise SystemExit(f"{source['repo']} did not arrive whole. Run the install again.")
 
 
 # ---------- Measuring ----------

@@ -24,20 +24,7 @@ import joedit_pack
 APPLE = sys.platform == "darwin" and platform.machine() == "arm64"
 HOME = os.environ.get("HF_HOME", "")  # .packs/image/models
 
-# Each model: the repo, its pinned revision, and the files to leave out or to take ("" = all).
-if APPLE:
-    MODELS = {
-        "klein": ("mflux-community/flux2-klein-4b-mflux-q4", "794cd159538149ad9830848508c31f0ea7088e58", {}),
-        "z-image": ("mflux-community/z-image-turbo-mflux-q4", "f427e257d8e6ffa03edd4d9ac554a05809da456c", {}),
-        "upscale": ("numz/SeedVR2_comfyUI", "09ced71023636e9bc8cdf9cdecfb2625d1e691e8",
-                    {"allow_patterns": ["ema_vae_fp16.safetensors", "seedvr2_ema_3b_fp16.safetensors"]}),
-    }
-else:
-    MODELS = {
-        "klein": ("black-forest-labs/FLUX.2-klein-4B", "e7b7dc27f91deacad38e78976d1f2b499d76a294",
-                  {"ignore_patterns": ["flux-2-klein-4b.safetensors", "*.jpg", "*.png"]}),  # the same weights a second time
-        "z-image": ("Tongyi-MAI/Z-Image-Turbo", "f332072aa78be7aecdf3ee76d5c247082da564a6", {"ignore_patterns": ["assets/*"]}),
-    }
+MODELS = joedit_pack.pinned_models("image")  # each model's repo, pinned revision and files
 STEPS = {"klein": 4, "z-image": 9}
 
 # The most pixels drawn at once. Bigger pictures are drawn at this size (joEdit then enlarges them).
@@ -67,40 +54,29 @@ parser.add_argument("--model", default="klein", choices=["klein", "z-image"])
 # ---------- The models on disk ----------
 
 
-def ready_file(name):
-    """Written when a model has been downloaded whole; holds its revision (picture.rs looks for it too)."""
-    return os.path.join(HOME, f"{name}.ready")
-
-
 def model_folder(name):
-    from huggingface_hub import snapshot_download
-
     if name not in MODELS:
         raise SystemExit(f'The "{name}" model runs on Apple Silicon only.')
-    if not os.path.exists(ready_file(name)):
+    folders = joedit_pack.model_folders("image", MODELS[name])
+    if not folders:
         extra = "" if name == "klein" else f" --extra {name}"
         raise SystemExit(f'The "{name}" picture model is not installed. Run: joedit install image{extra}')
-    repo, revision, files = MODELS[name]
-    return snapshot_download(repo, revision=revision, local_files_only=True, **files)
+    return folders[0]
 
 
 # `joedit install image` runs this once to add klein; JOEDIT_EXTRA (from `install image --extra z-image,upscale`) adds
 # the others. After that every run is offline.
 def download():
-    from huggingface_hub import snapshot_download
-
     extra = [name.strip() for name in os.environ.get("JOEDIT_EXTRA", "").split(",") if name.strip()]
     for name in extra:
         if name not in MODELS:
             raise SystemExit(f"Unknown picture model {name}. Models here: {', '.join(MODELS)}")
-    for name in dict.fromkeys(["klein", *extra]):
-        repo, revision, files = MODELS[name]
-        snapshot_download(repo, revision=revision, **files)
-        with open(ready_file(name), "w") as file:
-            file.write(revision)
+    wanted = list(dict.fromkeys(["klein", *extra]))
+    for name in wanted:
+        joedit_pack.download_model("image", MODELS[name])
     # joEdit 3's Mac model, replaced by klein and the Apache-2.0 copy of Z-Image.
     shutil.rmtree(os.path.join(HOME, "hub", "models--filipstrand--Z-Image-Turbo-mflux-4bit"), ignore_errors=True)
-    return {"downloaded": list(dict.fromkeys(["klein", *extra]))}
+    return {"downloaded": wanted}
 
 
 # ---------- Loading ----------
@@ -162,7 +138,7 @@ def load_diffusers(name, folder, device=None):
     # Smaller cards (8 GB and up): 4-bit weights, as on a Mac, and only the part at work (reading the prompt, drawing,
     # developing the picture) on the GPU. The rest waits in RAM, about 5 GB of it.
     # Made from the full model (15 GB to read) the first time, then kept beside it: later starts read only that.
-    small = os.path.join(HOME, f"{name}-4bit-{MODELS[name][1][:8]}")
+    small = os.path.join(HOME, f"{name}-4bit-{MODELS[name][0]['revision'][:8]}")
     if os.path.exists(small):
         pipe = pipeline.from_pretrained(small, torch_dtype=torch.bfloat16)
     else:
