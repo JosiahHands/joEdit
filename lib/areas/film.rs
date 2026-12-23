@@ -2518,13 +2518,15 @@ impl Project {
         takes.into_iter().flatten().map(|t| t.take).max().unwrap_or(0) + 1
     }
 
-    // The still that shows what a place looks like: the real picture of it, or the first approved still there.
-    fn place_picture(&self, place: &str, but: &str) -> Option<String> {
+    // The still that shows what a place looks like: the real picture of it, or an approved still there. One without people who
+    // are not in this shot comes first: the picture model copies whoever it sees.
+    fn place_picture(&self, place: &str, shot: &Shot) -> Option<String> {
         if let Some(picture) = self.film.places.get(place).and_then(|p| p.full().picture) {
             return Some(picture);
         }
-        let shots = self.film.shots.iter().filter(|s| s.place.as_deref() == Some(place) && s.id != but);
-        shots.filter_map(|s| self.take(&s.id, false)).map(|t| t.file.clone()).next()
+        let there = self.film.shots.iter().filter(|s| s.place.as_deref() == Some(place) && s.id != shot.id);
+        let stills = there.filter_map(|s| Some((s.cast.iter().filter(|name| !shot.cast.contains(name)).count(), self.take(&s.id, false)?)));
+        stills.min_by_key(|(strangers, _)| *strangers).map(|(_, take)| take.file.clone())
     }
 }
 
@@ -2569,7 +2571,7 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
         let mut refs: Vec<(String, String)> = Vec::new();
         if references {
             if let Some(place) = &shot.place {
-                match project.place_picture(place, &shot.id) {
+                match project.place_picture(place, &shot) {
                     Some(picture) => refs.push((picture, format!("the {place}"))),
                     None => {
                         let opens = film.shots.iter().find(|s| s.source() == Source::Generated && s.place.as_ref() == Some(place)).is_some_and(|s| s.id == shot.id);

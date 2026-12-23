@@ -253,6 +253,22 @@ fn a_still_names_each_person_and_picture_once() {
 }
 
 #[test]
+fn a_place_is_shown_by_a_still_without_strangers() {
+    let mut film = bakery();
+    film["cast"] = json!({ "baker": "a man in an apron" });
+    film["shots"][0]["cast"] = json!(["baker"]);
+    film["shots"][2]["place"] = json!("kitchen");
+    let folder = film_folder("film-strangers", &film);
+    let engines = studio();
+    for shot in ["slap", "fire"] {
+        film::stills(&folder, &[shot.into()], 1, &engines).unwrap();
+        film::pick(&folder, shot, "1", "it is clear", &engines).unwrap();
+    }
+    film::stills(&folder, &["door".into()], 1, &engines).unwrap();
+    assert_eq!(state(&folder)["shots"]["door"]["stills"][0]["refs"], json!(["stills/fire-1.png"]), "the baker in \"slap\" would be copied into it");
+}
+
+#[test]
 fn stills_wait_for_the_place_and_follow_the_plan() {
     let folder = film_folder("film-stills", &bakery());
     let engines = studio();
