@@ -307,6 +307,26 @@ fn a_line_makes_its_shot_longer_and_runs_over_the_cuts() {
     near(answer["length"].as_f64().unwrap(), 4.8, 0.05);
 }
 
+#[test]
+fn a_line_that_nothing_follows_makes_the_last_shot_longer() {
+    let mut film = bakery();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=300:duration=3", &file("film-tail.wav")]);
+    film["shots"][2]["line"] = json!({ "says": "Warm at five.", "file": file("film-tail.wav") });
+    film["shots"][2]["tail"] = json!(2);
+    let folder = film_folder("film-tail", &film);
+    // The last shot asks for 2 s and its line is 3 s: there is no next shot for the line to run on over.
+    let answer = check(&folder);
+    assert!(codes(&answer).contains(&"line-lengthens".into()));
+    near(answer["length"].as_f64().unwrap(), 1.2 + 1.6 + 3.15, 0.06);
+    // From the shot before it, the line runs on over the 2 s that follow, and no further.
+    film["shots"][1]["line"] = json!({ "says": "Warm at five.", "file": file("film-tail.wav") });
+    film["shots"][1]["duration"] = json!(0.5);
+    film["shots"][1]["tail"] = json!(9);
+    film["shots"][2]["line"] = Value::Null;
+    write(&folder, &film);
+    near(check(&folder)["length"].as_f64().unwrap(), 1.2 + 3.0, 0.06);
+}
+
 // ---------- stills, shoot and pick ----------
 
 #[test]
@@ -595,6 +615,53 @@ fn a_shot_with_no_picture_is_a_card_that_review_reports() {
     film["shots"][0]["durration"] = json!(1);
     write(&folder, &film);
     assert!(cli(&["film", "render", &folder]).stderr.contains("duration"));
+}
+
+#[test]
+fn footage_is_not_shown_past_its_to_under_a_transition() {
+    let red_then_lime = "color=red:s=320x180:r=24:d=1[a];color=lime:s=320x180:r=24:d=2[b];[a][b]concat=n=2,format=yuv420p";
+    let film = json!({ "idea": "x", "shape": "320x180", "shots": [
+        { "id": "one", "see": "Red", "video": "two.mp4", "from": 0, "to": 0.9 },
+        { "id": "two", "see": "Blue", "color": "#0000FF", "duration": 2, "cut": "dissolve" }
+    ] });
+    let folder = film_folder("film-to", &film);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", red_then_lime, &at(&folder, "two.mp4")]);
+    assert!(!codes(&check(&folder)).contains(&"footage-short".into()));
+    ok_json(&["film", "render", &folder]);
+    // The dissolve goes from 0.9 to 1.26 s: the footage's green starts at 1 s and must not be in it.
+    for time in [1.0, 1.08, 1.16] {
+        frame_at(&at(&folder, "film.mp4"), time, &file("film-to.png"));
+        let color = rgba(&file("film-to.png"), Some("1x1+160+90"));
+        assert!(color[1] < 40, "at {time} s: {color:?}");
+    }
+    // More than `from` to `to` is asked for: the plan is told.
+    let mut longer = film.clone();
+    longer["shots"][0]["duration"] = json!(1.5);
+    write(&folder, &longer);
+    assert!(codes(&check(&folder)).contains(&"footage-short".into()));
+}
+
+#[test]
+fn a_generated_shot_gets_its_own_sound_from_words() {
+    let mut film = bakery();
+    film["shots"] = json!([
+        { "id": "slap", "beat": "hook", "place": "kitchen", "see": "Hands slam dough", "action": "the dough lands", "volume": 0.5, "duration": 1.2 },
+        { "id": "door", "beat": "payoff", "place": "street", "see": "A door opens", "prompt": { "clip": "The door swings in. Sound: a shop bell rings" }, "duration": 1.6 },
+        { "id": "quiet", "beat": "ask", "place": "street", "see": "A sign", "action": "it swings", "duration": 1.2 }
+    ]);
+    let folder = film_folder("film-own-sound", &film);
+    // Nothing here makes sounds: the two that ask for one are named, with their words, and the third is not.
+    let missing = |folder: &str| -> Vec<String> {
+        let made = value(film::render(folder, "", true, &Engines { can_picture: nothing, can_sound: nothing, ..studio() }).unwrap());
+        made["faults"].as_array().unwrap().iter().filter(|f| f["code"] == "sound-missing").map(|f| f["evidence"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(missing(&folder), ["nothing here can make \"the dough lands\"", "nothing here can make \"a shop bell rings\""]);
+    // The clip itself is asked for silent, without the words about sound.
+    let engines = studio();
+    film::stills(&folder, &["door".into()], 1, &engines).unwrap();
+    film::pick(&folder, "door", "still-1", "good", &engines).unwrap();
+    film::shoot(&folder, &["door".into()], 1, &engines).unwrap();
+    assert_eq!(state(&folder)["shots"]["door"]["clips"][0]["prompt"], "The door swings in.");
 }
 
 #[test]

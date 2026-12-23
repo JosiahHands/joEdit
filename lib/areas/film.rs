@@ -254,7 +254,7 @@ pub struct Shot {
     pub from: Option<FromSpec>,
     pub to: Option<f64>,
     pub speed: Option<f64>,
-    pub volume: Option<f64>,
+    pub volume: Option<f64>, // of its own sound: the footage's, or for a generated shot one made from words (own_sound)
     pub reframe: Option<String>,
     pub fit: Option<String>,
     pub data: Option<Value>,
@@ -1114,28 +1114,40 @@ impl Project {
         let fps = self.film.fps.filter(|f| *f > 0.0).unwrap_or(24.0);
         let (width, height) = frame_size(&self.film).unwrap_or((1920, 1080));
         let snap = |t: f64| js_round(t * fps) / fps;
-        let mut slots: Vec<Slot> = Vec::new();
-        let (mut clock, mut estimated) = (0.0, false);
-        for shot in &self.film.shots {
-            let asked = self.asked_length(shot);
-            let line = shot.spoken().map(|line| self.line_length(shot, &line));
-            let mut length = asked.unwrap_or(if line.is_some() { 0.5 } else { 2.5 });
-            if let Some((spoken, measured)) = line {
-                estimated |= !measured;
-                let (lead, tail) = (shot.lead.unwrap_or(0.0), shot.tail.unwrap_or(0.0));
-                // A breath before the cut, unless the line runs over it.
-                length = length.max(spoken - lead - tail + if tail == 0.0 { 0.15 } else { 0.0 });
+        let shots = &self.film.shots;
+        let facts: Vec<(Option<f64>, Option<(f64, bool)>)> = shots.iter().map(|shot| (self.asked_length(shot), shot.spoken().map(|line| self.line_length(shot, &line)))).collect();
+        let estimated = facts.iter().any(|(_, line)| line.is_some_and(|(_, measured)| !measured));
+        // The shots one after another, each line running on after its shot for its tail.
+        let lay = |tails: &[f64]| -> Vec<Slot> {
+            let mut clock = 0.0;
+            let mut slots = Vec::new();
+            for ((shot, (asked, line)), tail) in shots.iter().zip(&facts).zip(tails) {
+                let start: f64 = clock;
+                let lead = shot.lead.unwrap_or(0.0).min(start); // nothing is heard before the film starts
+                let mut length = asked.unwrap_or(if line.is_some() { 0.5 } else { 2.5 });
+                if let Some((spoken, _)) = line {
+                    // A breath before the cut, unless the line runs over it.
+                    length = length.max(spoken - lead - tail + if *tail == 0.0 { 0.15 } else { 0.0 });
+                }
+                let end = snap(start + length).max(start + 1.0 / fps);
+                clock = end;
+                let longer = asked.filter(|asked| end - start > asked + 1.5 / fps);
+                slots.push(Slot { start, end, enter: None, under: 0.0, line: line.map(|(spoken, _)| [start - lead, start - lead + spoken]), asked: longer });
             }
-            let start = clock;
-            let end = snap(clock + length).max(start + 1.0 / fps);
-            clock = end;
-            let longer = asked.filter(|asked| end - start > asked + 1.5 / fps);
-            let line = line.map(|(spoken, _)| {
-                let from = (start - shot.lead.unwrap_or(0.0)).max(0.0);
-                [from, from + spoken]
-            });
-            slots.push(Slot { start, end, enter: None, under: 0.0, line, asked: longer });
+            slots
+        };
+        let end_of = |slots: &[Slot]| slots.last().map_or(0.0, |slot| slot.end);
+        let mut tails: Vec<f64> = shots.iter().map(|shot| shot.tail.unwrap_or(0.0)).collect();
+        let mut slots = lay(&tails);
+        // A line can only run on over what follows: when that is too short (nothing follows the last shot), the shot it
+        // starts in is made longer.
+        for n in 0..slots.len() {
+            if slots[n].line.is_some_and(|[_, until]| until > end_of(&slots) + 0.6 / fps) {
+                tails[n] = end_of(&slots) - slots[n].end;
+                slots = lay(&tails);
+            }
         }
+        let clock = end_of(&slots);
         // Transitions, in whole frames, at most 40% of the shorter shot.
         for n in 1..slots.len() {
             if let Some((kind, seconds, set)) = self.film.shots[n].enters_with() {
@@ -1482,9 +1494,14 @@ fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults
                     _ => 0.0,
                 };
                 let until = from + slot.length() * shot.speed.unwrap_or(1.0);
-                if until > info.duration + 0.05 || from < 0.0 {
-                    let evidence = format!("it shows {clip} from {from} to {} s, the file is {} s", round(until), round(info.duration));
-                    faults.push(fault("footage-short", id, evidence, "start earlier, make the shot shorter, or slow it down with `speed`").path(at("from")));
+                let to = shot.to.filter(|to| *to < info.duration);
+                if until > to.unwrap_or(info.duration) + 0.05 || from < 0.0 {
+                    let last = to.map_or_else(|| format!("the file is {} s", round(info.duration)), |to| format!("`to` is {to}, so its last frame would be held"));
+                    let evidence = format!("it needs {clip} from {from} to {} s, {last}", round(until));
+                    faults.push(fault("footage-short", id, evidence, "start earlier, end later, make the shot shorter, or slow it down with `speed`").path(at("from")));
+                }
+                if shot.to.is_some_and(|to| to <= from) {
+                    faults.push(value("to", format!("`to` ({}) is not after `from` ({from})", shot.to.unwrap_or(0.0)), "seconds in the footage where the shot ends"));
                 }
             }
         }
@@ -1795,7 +1812,7 @@ fn still_prompt(film: &Film, shot: &Shot, refs: &[String]) -> String {
 /// The clip's prompt: only what moves, because the still holds the rest.
 fn clip_prompt(shot: &Shot) -> String {
     if let Some(PromptSpec::Both { clip: Some(prompt), .. }) = &shot.prompt {
-        return prompt.clone();
+        return prompt.split("Sound:").next().unwrap_or("").trim().to_string(); // what is heard is made apart: own_sound
     }
     let action = if shot.action.trim().is_empty() { &shot.see } else { &shot.action };
     let camera = shot.camera.trim();
@@ -2010,6 +2027,19 @@ impl Project {
                 }
             }
         }
+        for (shot, slot) in shots.iter().zip(&time.slots) {
+            let Some((words, volume)) = self.own_sound(shot) else { continue };
+            let length = slot.length() + slot.under;
+            match self.sound_file(&words, (length * 2.0).ceil().clamp(2.0, 20.0) / 2.0, engines) {
+                Ok(Some(file)) => {
+                    let file = self.long_enough(&file, length)?;
+                    let fade = round_to((length * 0.2).min(0.2), 3);
+                    tracks.push(json!({ "file": file, "at": round_to(slot.start, 3), "duration": round_to(length.min(time.length - slot.start), 3), "volume": volume, "role": "effect", "fadeIn": 0.05, "fadeOut": fade }));
+                }
+                Ok(None) => faults.push(no_sound(&shot.id, &words, engines)),
+                Err(error) => faults.push(fault("sound-missing", Some(&shot.id), format!("\"{words}\": {}", first_line(&error)), "correct the words after \"Sound:\" in `prompt.clip`, or give the shot a cue")),
+            }
+        }
         // The music: until the shot it stops before, and again from the shot it comes back with.
         if let Some(music) = self.film.sound.music.clone() {
             match self.music_file(time.length, engines) {
@@ -2068,6 +2098,22 @@ impl Project {
             tracks.push(json!({ "file": file, "at": round_to(from, 3), "duration": round_to(to - from, 3), "volume": volume, "role": "effect", "fadeIn": if from > 0.0 { 0.4 } else { 0.05 }, "fadeOut": 0.4 }));
         }
         Ok((tracks, faults))
+    }
+
+    // What a generated shot sounds like, as (words, volume). Video models are silent, so joEdit makes it from words, like
+    // a cue: the words after "Sound:" in `prompt.clip`, else the shot's action when `volume` asks for sound. It is made
+    // apart from the clip, so it is there under a still too, and changing it makes no new clip.
+    fn own_sound(&self, shot: &Shot) -> Option<(String, f64)> {
+        if !shot.wants_clip() || shot.talks() || self.own_clip(shot) {
+            return None;
+        }
+        let written = match &shot.prompt {
+            Some(PromptSpec::Both { clip: Some(prompt), .. }) => prompt.split_once("Sound:").map(|(_, words)| words.trim()).filter(|words| !words.is_empty()),
+            _ => None,
+        };
+        let volume = shot.volume.unwrap_or(if written.is_some() { 0.8 } else { 0.0 });
+        let action = if shot.action.trim().is_empty() { &shot.see } else { &shot.action };
+        (volume > 0.0).then(|| (written.unwrap_or(action.trim()).to_string(), volume))
     }
 
     // The words of every line with the time they are said in the film, for captions.
@@ -2264,6 +2310,10 @@ impl Project {
                 if let Some(FromSpec::Seconds(from)) = shot.from {
                     scene["from"] = json!(from);
                 }
+                // Under a transition, or a line that made the shot longer, the last frame before `to` is held.
+                if let Some(to) = shot.to.filter(|to| video::info(&self.path(&clip)).is_ok_and(|info| *to < info.duration)) {
+                    scene["to"] = json!(to);
+                }
                 for (key, value) in [("speed", shot.speed), ("volume", shot.volume)] {
                     if let Some(value) = value {
                         scene[key] = json!(value);
@@ -2303,7 +2353,8 @@ impl Project {
             let from = clip_from(shot, take, slot);
             scene["video"] = json!(take.file);
             scene["from"] = json!(from);
-            scene["volume"] = json!(shot.volume.unwrap_or(0.0));
+            // Only the agent's own clip has a sound of its own: joEdit's are silent, or say the line that is mixed apart.
+            scene["volume"] = json!(shot.volume.filter(|_| take.recipe == "given").unwrap_or(0.0));
             if unchosen {
                 faults.push(not_chosen(&self.folder, shot, "clip", take));
             }
@@ -2991,7 +3042,7 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
     let film = project.film.clone();
     let time = project.timeline();
     let (mut made, mut waiting, mut limit, mut without) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut install = Value::Null;
+    let (mut install, mut endless) = (Value::Null, Vec::new());
     for (n, shot) in film.shots.iter().enumerate().filter(|(_, s)| wanted.is_empty() || wanted.contains(&s.id)) {
         let scene3d = match shot.source() {
             Source::Scene3d(script) => Some(script),
@@ -3037,6 +3088,10 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
                 install = can["install"].clone();
             }
             continue;
+        }
+        let takes_end = can["endImage"] == json!(true);
+        if shot.end.is_some() && !takes_end {
+            endless.push(shot.id.clone());
         }
         // Its first frame: the approved still, or the last frame of the shot it carries on from.
         let first = if scene3d.is_some() {
@@ -3086,12 +3141,11 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
                 let options = GenerateVideo {
                     prompt: prompt.clone(),
                     image: first.clone(),
-                    end_image: shot.end.as_ref().map(|end| project.path(end)),
+                    end_image: shot.end.as_ref().filter(|_| takes_end).map(|end| project.path(end)),
                     seconds: Some(round((need + 0.5).max(2.0))),
                     width: Some(f64::from(time.width)),
                     height: Some(f64::from(time.height)),
                     seed: Some(f64::from(seed)),
-                    sound: shot.volume.is_some_and(|v| v > 0.0),
                     ..Default::default()
                 };
                 (engines.video)(&file, &options).with_context(failed)?;
@@ -3138,6 +3192,9 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
     }
     if !without.is_empty() {
         out.insert("withoutAClip".into(), json!({ "shots": without, "install": install, "instead": "film render moves a camera over their stills" }));
+    }
+    if !endless.is_empty() {
+        out.insert("withoutItsEnd".into(), json!({ "shots": endless, "why": "the engine here takes no last picture, so `end` was left out", "install": (engines.can_video)()["install"] }));
     }
     out.insert("next".into(), json!(next_step(&project, engines)));
     Ok(out)
