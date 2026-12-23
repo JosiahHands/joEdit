@@ -321,8 +321,15 @@ static SPAWNING: Mutex<()> = Mutex::new(());
 /// Start a program that has pipes (stdin, stdout or stderr piped), one at a time across all threads (see above).
 /// Every area that starts programs with pipes should use this instead of `Command::spawn`.
 pub fn spawn_safely(command: &mut Process) -> std::io::Result<Child> {
-    let _one_at_a_time = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-    command.spawn()
+    loop {
+        let one_at_a_time = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        if !STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+            return command.spawn();
+        }
+        // joEdit is being stopped (see stop_now): it starts nothing new, or that would run on without it.
+        drop(one_at_a_time);
+        sleep_ms(1000);
+    }
 }
 
 /// `Command::output()` made safe the same way: stdout through a pipe started with `spawn_safely`, stderr to a file.
@@ -3383,6 +3390,7 @@ static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 // delete its temporary folders and leave. A temporary output file (see run_cli) is in a temporary folder's place.
 fn stop_now() {
     STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(SPAWNING.lock().unwrap_or_else(|e| e.into_inner())); // a program just being started is in the list of what to stop
     if let Some(base) = WAITING_FOR.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let request = with_suffix(&base, ".json");
         if request.exists() {

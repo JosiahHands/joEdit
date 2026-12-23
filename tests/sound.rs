@@ -797,7 +797,9 @@ fn a_short_effect_is_cut_at_its_hit_and_levelled_after_the_cut() {
 fn stopping_joedit_stops_the_engine_it_started() {
     let home = fake_home("stop-engine-home");
     fake_audio_engine(&home, "sfx", &file("tone.wav"), 2, 2);
-    fs::write(home.join("libs").join("audio").join("audiocpp_cli"), format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", home.join("engine.pid").display())).unwrap();
+    // It takes a moment to stop, as the real one does.
+    let engine = format!("#!/bin/sh\ntrap 'sleep 0.05; exit 1' TERM\necho $$ >> '{}'\nwhile :; do sleep 0.1; done\n", home.join("engine.pid").display());
+    fs::write(home.join("libs").join("audio").join("audiocpp_cli"), engine).unwrap();
     let mut joedit = std::process::Command::new(env!("CARGO_BIN_EXE_joedit")).args(["sound", "generate", "x.wav", "--prompt", "a tap"]).env("JOEDIT_HOME", &home).current_dir(&home).spawn().unwrap();
     let engine = || fs::read_to_string(home.join("engine.pid")).unwrap_or_default().trim().to_string();
     assert!(wait_until(10.0, || !engine().is_empty()), "the engine never started");
@@ -805,6 +807,8 @@ fn stopping_joedit_stops_the_engine_it_started() {
     let signal = |name: &str, pid: &str| std::process::Command::new("kill").args([name, pid]).stderr(std::process::Stdio::null()).status().unwrap().success();
     assert!(signal("-TERM", &joedit.id().to_string()));
     joedit.wait().unwrap();
+    // An engine that was stopped is not one that failed: it is not started again on the processor.
+    assert_eq!(engine().lines().count(), 1, "the engine was started again");
     assert!(wait_until(3.0, || !signal("-0", &engine())), "the engine runs on without joEdit");
 }
 

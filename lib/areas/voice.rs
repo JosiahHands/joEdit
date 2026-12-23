@@ -1155,7 +1155,7 @@ fn talk_frames(args: &[String], folder: &std::path::Path, output: &str, speech: 
     std::fs::create_dir_all(&frames)?;
     let (messages, stderr) = Messages::new()?;
     let mut command = audio_engine("talk", "talkinghead", "gen", backend)?;
-    let mut engine = command.args(args).arg("--out-dir").arg(&frames).stdout(std::process::Stdio::null()).stderr(stderr).spawn()?;
+    let mut engine = spawn_safely(command.args(args).arg("--out-dir").arg(&frames).stdout(std::process::Stdio::null()).stderr(stderr))?;
     let total = js_round(duration * TALK_FPS);
     let encoded = (|| -> Result<usize> {
         let mut video = write_video(output, &VideoOptions { width, height, fps: TALK_FPS, audio: Some(speech.to_string()), audio_end: Some(duration), ..Default::default() })?;
