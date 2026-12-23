@@ -29,6 +29,9 @@ same thing, or change the angle by 30 degrees or more.
 | profile | private; we're watching, not invited |
 | through something | a door, leaves, a window: secrecy, depth, a cheap and beautiful foreground |
 
+In a prompt, **overhead** needs what is seen from there: "the camera points straight down, no horizon, only the round tops of the umbrellas and the top of her head". If it still comes out at eye
+level, a front-view picture of a person is pulling it there: take them out of that shot's `cast` and describe the hair and coat from above in `start`.
+
 ## Lens
 | Words for the prompt | Looks like | Use |
 |---|---|---|
@@ -63,7 +66,8 @@ Write the move as **what + how far + how fast + where it ends**: "slow push in, 
 - **One move per shot,** begun for a reason: somebody moved, somebody looked, or we need to know more.
 - **Moves have a start and a stop.** Settle 0.3 s before the cut, or cut in full motion into another motion. Half a move is an accident.
 - **Move, or cut, not both.** A locked shot after three moving ones feels like a held breath.
-- Generated clips keep their shape best with a locked camera or one slow move, and with subjects that stay at the same distance.
+- Generated clips keep their shape best with a locked camera or one slow move, and with subjects that stay at the same distance. A small pull back or push in can be added after, exactly as slow as you want it: `fx` on the shot, with a `.glsl` of three lines
+  (`float zoom = mix(1.09, 1.0, progress); vec2 c = vec2(0.5, 0.48); return pixel(c + (uv - c) / zoom);` inside `vec4 effect(vec2 uv)`).
 
 ## Compose
 - **One thing first.** What's brightest, sharpest, moving, or a face, wins the eye. Make sure it's the right one.

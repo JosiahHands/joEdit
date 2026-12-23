@@ -22,20 +22,20 @@ the folder above. `joedit <area>` lists an area's commands, and `--help` after a
 | a song, a picture, a voice-over, a 3D render on its own | `joedit guide music`, `picture`, `voice`, `3d` |
 
 **First time on a computer:** `joedit setup` (adds FFmpeg; the installers have already run it), then `joedit doctor`.
-`joedit install film` adds everything a film uses here, in one go: say how big it is and ask before a large download.
-Without it a film still renders from footage, drawings, type and synthesized sound. `joedit guide setup` lists every extra.
-CONFIRM: the download size of `joedit install film` on each system.
+`joedit install film` adds everything a film uses here, in one go: about 60 GB on a Mac and 95 GB with an NVIDIA GPU, most of it
+for clips. Say so and ask first. A good small start is `image`, `kokoro`, `depth` and `sfx` (9 GB on a Mac, 30 with NVIDIA): films of
+stills with a moving camera, voices and sounds. With none of them a film still renders from footage, drawings and type. `joedit guide setup` lists every extra.
 
 ## The loop
 ```
 joedit film new bakery --idea "Make an ad for my bakery that opens at 5am" --kind ad --shape 9:16 --length 16
 (write bakery/film.json: the idea, the look, the cast, the places, the shots)
 joedit film check bakery                          faults in the plan, instantly, before anything slow runs
-joedit film stills bakery                         two stills per shot to choose from, and a storyboard
+joedit film stills bakery [shot ...] [--takes 2]  two stills per shot to choose from, and a storyboard
 joedit film pick bakery slap still-2 --why "flour catches the light, hands fill the frame"
-joedit film render bakery --draft                 the whole film from stills: judge the story before paying for motion
+joedit film render bakery [out.mp4] --draft       the whole film from stills: judge the story before paying for motion
 joedit film review bakery                         look at it, answer, fix the plan
-joedit film shoot bakery                          speaks the lines and animates the approved stills
+joedit film shoot bakery [shot ...] [--takes 1]   speaks the lines and animates the approved stills
 joedit film render bakery                         cuts, mixes, sets type, grades, masters → bakery/film.mp4
 joedit film review bakery                         four pictures to look at, measured faults, what to compare
 joedit film status bakery                         where things stand
@@ -140,19 +140,19 @@ A 16 second ad, from the one sentence "make an ad for my bakery that opens at 5a
 |---|---|
 | `id`, `beat`, `see` | its name in files and commands; its job; what a stranger can say after one look (the review compares against it) |
 | `video`, `image`, `canvas`, `html`, `scene3d`, `color`, `from` | what the shot is made of, when it isn't generated: your footage, a picture, your drawing module, a page, a Blender script, a plain card, or another shot's last frame (`"from": "door"`; with an `action` it goes on moving) |
-| `from`, `to`, `speed`, `volume` | with `video`: seconds in the footage, its speed, and how loud its own sound is |
-| `cast`, `place` | names from the top of the file: joEdit pastes their descriptions word for word and attaches their pictures. For a real person, product or place: `{"is": "...", "picture": "ana.jpg"}` |
+| `from`, `to`, `speed`, `volume` | with `video`: seconds in the footage, its speed, and how loud its own sound is. On a generated shot, `volume` gives it a sound of its own, made from its `action` |
+| `cast`, `place` | names from the top of the file: joEdit pastes their descriptions word for word and attaches their pictures, so list only what this frame shows (for hands alone, try it without the person and put the sleeves and nails in `start`). For a real person, product or place: `{"is": "...", "picture": "ana.jpg"}` |
 | `size`, `angle`, `lens`, `move` | the camera, one move per shot (`lens` falls back to the film's) |
 | `action` | what moves, and how it ends: this becomes the video prompt |
-| `start`, `end`, `depth` | the first frame in words; a picture of the last frame, for a model that takes one; a depth map the still must follow |
+| `start`, `end`, `depth` | the first frame in words; a picture of the last frame (needs `install videogen --extra 14b`); a depth map the still must follow |
 | `line`, `lead`, `tail` | what is said, or `{"says", "by": "baker", "style", "file": "take.wav"}`; seconds the sound starts before the picture (J-cut) or runs on after it (L-cut) |
 | `cues` | sounds, timed from the start of the shot: `{"sound": "words or a file", "at": 0.3, "volume": 1}` |
 | `events` | what must happen, checked in the finished film: `{"id": "off", "at": 1.2, "expect": "darker"}` (or brighter, changes, moves, still, sound; `region` for a part of the frame). A cue can sound `"at": "off+0.1"` |
 | `text` | words on screen: `{"words", "place", "at", "duration", "size", "weight", "color"}`, or a list of them |
 | `cut` | how we enter: `cut` (default), `on action`, `match`, `dissolve`, `push`, `whip`, `dip`, or any transition as `{"type", "duration"}` |
 | `duration`, `hold` | seconds; stillness you mean, before a payoff (so the checks know it is on purpose). A `line` can lengthen a shot |
-| `prompt` | used exactly as written, in place of the prompt joEdit builds: `"..."` for the still, or `{"still", "clip"}` |
-| `speaks` | the `line` is said on camera, by the first name in `cast` (a real person's needs `consent` beside their `picture`) |
+| `prompt` | used exactly as written, in place of the prompt joEdit builds: `"..."` for the still, or `{"still", "clip"}`. Words after `Sound:` at the end of `clip` become the shot's own sound |
+| `speaks` | the `line` is said on camera, by the first name in `cast` (with a real person's `picture`, say who agreed in `consent` beside it) |
 | `allow` | a fault you mean, and why: `{"same-length": "a metronome"}`. It stops being reported |
 | `layers`, `fx` | anything a movie scene can do: `joedit guide movie` |
 
@@ -162,7 +162,8 @@ Two shots that need no AI model, footage and a drawing:
 {"id": "reply", "beat": "payoff", "canvas": "street.mjs", "data": {"on": 0.5}, "duration": 4, "see": "One window lights up across the street"}
 ```
 Times inside a shot count from its own start, so nothing slips when an earlier shot changes length. Cues and ambience
-take a sound file or a sound design script in place of words; music takes `{"file": "song.mp3"}` or `{"score": "score.json"}`, and its
+take a sound file or a sound design script in place of words. `voice` takes `engine`, `name`, `speed` and, for the expressive voice, `style`
+(`"close, low, half a smile"`). Music takes `{"file": "song.mp3"}` or `{"score": "score.json"}`, and its
 `out` and `back` name the shots where it stops and returns. For the whole film: `"captions": true`, `look.lut` (a `.cube`), `look.grain`, `fps`.
 
 ## Taste, as numbers
@@ -212,7 +213,7 @@ lists what joEdit can't judge, such as whether the ending lands. "No measured fa
 | What is wrong | Change |
 |---|---|
 | the idea, the order, the framing | the shot in film.json |
-| the wrong person, place or object | the still: `picture edit` from the approved reference |
+| the wrong person, place or object, or one wrong detail | the still: `picture edit` from the approved picture ("Change only the hands ..."), then `film pick` it |
 | right frame, broken motion | `shoot` that shot again (a new seed), then a simpler `action` |
 | weak only at the start or end | a shorter `duration`, or name the clip in `video` with the `from` and `to` you want |
 | fails twice | change the shot: hands, an object, a wide. Then a depth move on the still. Then type |

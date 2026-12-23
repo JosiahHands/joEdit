@@ -4,9 +4,12 @@
 A real product has an exact shape, label and colour, and a generated one will not. Build from what the user has:
 1. **Their photo, cut out:** `picture cutout`, then a new place and light behind it. True label, true shape.
 2. **Their 3D model:** `3d turntable`, or `scene3d` for any camera path and light you like.
-3. **A model you build** in Blender for simple forms (a bottle, a box, a puck), with their label as a picture on it.
+3. **A model you build** in Blender for simple forms (a bottle, a box, a puck), with their label as a picture on it. Render it on plain grey from the angles you need: those are its reference pictures, and the hero shot at the end can be the model itself, with a generated, out-of-focus street or room behind it.
 4. **Generated pictures** for the world around it: hands, tables, weather, splashes. Keep the product itself out of the prompt, or use
    it as a `--ref` and compare the label letter by letter.
+
+In film.json each form of the product is a `cast` entry of its own with its own `picture`: the pair in its case, the single earbud. A shot lists only the form it shows, so the model is never asked to choose. A small part that came out wrong is one `picture edit` away, with that
+part's picture as `--ref`. No photo and no model? Design one, use it everywhere, and say so in `assumed`.
 
 Put names, numbers and claims on with `text`, never inside a generated picture. Compare the colour with the brand's `#hex` at the end.
 

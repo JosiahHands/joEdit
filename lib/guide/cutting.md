@@ -46,6 +46,14 @@ Seven are enough for nearly any film; the first does nine tenths of the work.
 Another length, or any transition from `joedit guide movie` and `fx`: `"cut": {"type": "dissolve", "duration": 1.2}`, when it has a reason. Two or three kinds in a film is
 a style; six is a demo reel.
 
+## One place, two states
+Ground that dries, a room that lights up, winter turning to spring: a change like that is a strong turn, and a video model will rarely time it for you. Make it from two clips of one frame.
+1. The first state as a still. The second as an edit of it (`picture edit --mask`, with only the changing part white), so everything else stays where it was.
+2. Animate both, and say what must not change: "the round patch of dry stone does not change and stays empty".
+3. Go from one to the other with a transition: `dissolve`, or one with a shape that grows (`circleopen`). In the same framing it looks as if the place itself changes.
+
+The hook's frame once more, with one thing different, says it without a word. The plan check will ask about it: `"allow": {"same-framing": "the hook's frame, now dry"}`.
+
 ## Sound across the cut
 - **J-cut** (`lead`: 0.2 to 0.8): we hear the next place before we see it. It pulls. Use it into a new scene, and for a voice.
 - **L-cut** (`tail`): the last place goes on over the next picture. It lingers. Use it over reactions.
