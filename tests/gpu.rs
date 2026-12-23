@@ -31,6 +31,10 @@ fn pixel_at(numbers: &[f32], width: u32, x: u32, y: u32) -> [f32; 4] {
     numbers[at..at + 4].try_into().unwrap()
 }
 
+// Exact on the screen: a third of the smallest step of an 8-bit frame. Chips round the edge of a layer differently
+// (an RTX 4060 leaves 0.000004 of the light beside it).
+const EXACT: f32 = 0.0001;
+
 fn close(actual: [f32; 4], wanted: [f32; 4], within: f32) {
     assert!(actual.iter().zip(wanted).all(|(a, b)| (a - b).abs() <= within), "{actual:?} is not near {wanted:?}");
 }
@@ -128,17 +132,17 @@ fn layers_land_where_they_are_put_and_blend_in_light() {
 
     // On whole pixels the edge is exact.
     let square = canvas(&[Layer::new(&white, Place::rect(10.0, 20.0, 30.0, 16.0))]);
-    close(at(&square, 10, 20), [1.0; 4], 0.0);
-    close(at(&square, 39, 35), [1.0; 4], 0.0);
-    close(at(&square, 9, 20), [0.0, 0.0, 0.0, 1.0], 0.0);
-    close(at(&square, 40, 35), [0.0, 0.0, 0.0, 1.0], 0.0);
+    close(at(&square, 10, 20), [1.0; 4], EXACT);
+    close(at(&square, 39, 35), [1.0; 4], EXACT);
+    close(at(&square, 9, 20), [0.0, 0.0, 0.0, 1.0], EXACT);
+    close(at(&square, 40, 35), [0.0, 0.0, 0.0, 1.0], EXACT);
     // Between pixels it is smooth.
     let halfway = canvas(&[Layer::new(&white, Place::rect(10.5, 20.0, 30.0, 16.0))]);
     close(at(&halfway, 10, 25), [0.5, 0.5, 0.5, 1.0], 0.02);
     // Turned a quarter, and pinned by its corners.
     let turned = canvas(&[Layer::new(&white, Place::around(50.0, 30.0, 40.0, 10.0, 90.0))]);
-    close(at(&turned, 50, 12), [1.0; 4], 0.0);
-    close(at(&turned, 35, 30), [0.0, 0.0, 0.0, 1.0], 0.0);
+    close(at(&turned, 50, 12), [1.0; 4], EXACT);
+    close(at(&turned, 35, 30), [0.0, 0.0, 0.0, 1.0], EXACT);
     let corners = Place::corners([[10.0, 10.0], [90.0, 20.0], [80.0, 50.0], [20.0, 55.0]]);
     for (uv, wanted) in [((0.0, 0.0), [10.0, 10.0]), ((1.0, 0.0), [90.0, 20.0]), ((1.0, 1.0), [80.0, 50.0]), ((0.0, 1.0), [20.0, 55.0])] {
         let [x, y] = corners.at(uv.0, uv.1);
@@ -158,8 +162,8 @@ fn layers_land_where_they_are_put_and_blend_in_light() {
     let left = compose(Picture::filled(100, 60, [0.0; 4]).unwrap(), &[Layer::new(&white, Place::rect(0.0, 0.0, 50.0, 60.0))]).unwrap();
     let mask = Mask { picture: &left, bright: false, inverted: true, canvas: true };
     let masked = canvas(&[Layer { mask: Some(mask), ..Layer::new(&red, whole) }]);
-    close(at(&masked, 20, 30), [0.0, 0.0, 0.0, 1.0], 0.0);
-    close(at(&masked, 80, 30), [1.0, 0.0, 0.0, 1.0], 0.0);
+    close(at(&masked, 20, 30), [0.0, 0.0, 0.0, 1.0], EXACT);
+    close(at(&masked, 80, 30), [1.0, 0.0, 0.0, 1.0], EXACT);
     let places = (0..4).map(|n| Place::rect(n as f32 * 10.0, 0.0, 10.0, 60.0)).collect();
     let blurred = canvas(&[Layer { places, ..Layer::new(&white, whole) }]);
     close(at(&blurred, 5, 30), [0.25, 0.25, 0.25, 1.0], 0.002);
