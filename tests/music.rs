@@ -1341,9 +1341,8 @@ fn exact_notes_pickups_ties_and_rhythm_maps_do_what_they_say() {
 }
 
 #[test]
-fn agents_md_documents_exact_notes_and_the_form() {
-    let agents = fs::read_to_string(lib().join("AGENTS.md")).unwrap();
-    let music = &agents[agents.find("**music**").unwrap()..agents.find("**3d**").unwrap()];
+fn the_music_guide_documents_exact_notes_and_the_form() {
+    let music = fs::read_to_string(lib().join("guide").join("music.md")).unwrap();
     for needed in ["\"notes\"", "\"at\": \"song\"", "\"repeat\"", "\"length\"", "\"bars\"", "\"beatsPerBar\"", "\"ending\"", "N.C.", "never plays"] {
         assert!(music.contains(needed), "the music section does not explain {needed}");
     }

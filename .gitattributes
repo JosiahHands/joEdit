@@ -2,3 +2,6 @@
 # sums built into it, so every checkout (Windows too) must keep them byte for byte: no line-ending conversion.
 lib/libs/** -text
 lib/packs/** text eol=lf
+# The guide is built into the program too, and prints the same on every system.
+lib/guide/** text eol=lf
+lib/AGENTS.md text eol=lf

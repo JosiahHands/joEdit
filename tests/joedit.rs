@@ -450,6 +450,54 @@ fn every_command_of_every_area_is_reachable_through_joedit() {
 }
 
 #[test]
+fn guide_lists_every_topic_and_prints_the_ones_asked_for() {
+    let list = ok(&["guide"]);
+    let mut files: Vec<String> = fs::read_dir(lib().join("guide")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().replace(".md", "")).collect();
+    files.push("film".into()); // AGENTS.md
+    let agents = fs::read_to_string(lib().join("AGENTS.md")).unwrap();
+    for topic in &files {
+        assert!(list.contains(&format!("\n  {topic:<12} ")), "{topic} is not in the list of topics");
+        let text = ok(&["guide", topic]);
+        if topic != "film" {
+            assert!(text.starts_with(&format!("# {topic}: ")), "guide/{topic}.md should open with \"# {topic}: what it is about\"");
+            assert!(agents.contains(&format!("`{topic}`")), "AGENTS.md does not name the topic {topic}");
+        }
+        assert!(text.lines().count() > 20, "{topic} says too little");
+    }
+    assert_eq!(list.lines().filter(|l| l.starts_with("  ")).count(), files.len());
+    // Several at once, and a word that is not a topic.
+    let two = ok(&["guide", "ad", "sound"]);
+    assert!(two.contains("# ad: ") && two.contains("\n# sound: "));
+    let wrong = cli(&["guide", "color"]);
+    assert_eq!(wrong.code, 1);
+    assert!(wrong.stderr.contains("Did you mean \"colour\"?"), "{}", wrong.stderr);
+}
+
+#[test]
+fn every_command_is_explained_in_its_areas_guide_topic() {
+    use joedit::areas::*;
+    let areas = [
+        ("picture", picture::commands()),
+        ("video", video::commands()),
+        ("sound", sound::commands()),
+        ("look", look::commands()),
+        ("listen", listen::commands()),
+        ("graphics", graphics::commands()),
+        ("fx", fx::commands()),
+        ("movie", movie::commands()),
+        ("voice", voice::commands()),
+        ("music", music::commands()),
+        ("3d", three_d::commands()),
+    ];
+    for (area, commands) in areas {
+        let text = ok(&["guide", area]);
+        for name in commands.keys() {
+            assert!(regex::Regex::new(&format!(r"\b{name}\b")).unwrap().is_match(&text), "guide/{area}.md does not explain {area} {name}");
+        }
+    }
+}
+
+#[test]
 fn update_compares_versions() {
     assert!(is_newer_version("2.3.0", "2.2.1"));
     assert!(is_newer_version("v2.10.0", "2.9.3"));

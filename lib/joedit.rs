@@ -1,9 +1,10 @@
 //! joEdit: one entry point for every tool.
 //! Usage: joedit <area> <command> ...   (areas: picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d)
 //!        joedit doctor | setup | check <file> | packs | install <add-on, model, asset or pack> | bench | jobs | update
+//!        joedit guide [topic ...]  (the craft and every command, one topic at a time)
 //!        joedit --version  (joEdit X.Y.Z)
 //!        joedit            (lists every command)
-//! This file also holds the top-level commands: doctor, setup, check, bench, jobs and update.
+//! This file also holds the top-level commands: doctor, setup, check, bench, jobs, update and guide.
 //! It is the program, and also the library's `joedit::cli` module (movie render uses `check`).
 
 use joedit::areas::{fx, graphics, listen, look, movie, music, picture, sound, three_d, video, voice};
@@ -567,6 +568,63 @@ fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> (Result<()>,
     (result, all_back)
 }
 
+// ---------- guide: the craft and every command, one topic at a time ----------
+
+/// The guide's topics, in the order they are listed: (name, text). They are built into the program, so an installed
+/// joEdit always has the guide of its own version. "film" is AGENTS.md, the page agents start from.
+pub const GUIDE: &[(&str, &str)] = &[
+    ("film", include_str!("AGENTS.md")),
+    ("ad", include_str!("guide/ad.md")),
+    ("story", include_str!("guide/story.md")),
+    ("explainer", include_str!("guide/explainer.md")),
+    ("social", include_str!("guide/social.md")),
+    ("music-video", include_str!("guide/music-video.md")),
+    ("product", include_str!("guide/product.md")),
+    ("footage", include_str!("guide/footage.md")),
+    ("camera", include_str!("guide/camera.md")),
+    ("cutting", include_str!("guide/cutting.md")),
+    ("type", include_str!("guide/type.md")),
+    ("colour", include_str!("guide/colour.md")),
+    ("sound", include_str!("guide/sound.md")),
+    ("prompts", include_str!("guide/prompts.md")),
+    ("picture", include_str!("guide/picture.md")),
+    ("video", include_str!("guide/video.md")),
+    ("voice", include_str!("guide/voice.md")),
+    ("music", include_str!("guide/music.md")),
+    ("graphics", include_str!("guide/graphics.md")),
+    ("fx", include_str!("guide/fx.md")),
+    ("3d", include_str!("guide/3d.md")),
+    ("look", include_str!("guide/look.md")),
+    ("listen", include_str!("guide/listen.md")),
+    ("movie", include_str!("guide/movie.md")),
+    ("setup", include_str!("guide/setup.md")),
+];
+
+const GUIDE_USAGE: &str = "guide [topic ...]  → the craft and every command, one topic at a time (alone: the list of topics)";
+
+// Print these topics, or the list of topics. Plain text, not JSON: it is written to be read.
+fn guide(topics: &[String]) -> i32 {
+    let names: Vec<&str> = GUIDE.iter().map(|(name, _)| *name).collect();
+    if let Some(unknown) = topics.iter().find(|topic| !topic.starts_with("--") && !names.contains(&topic.as_str())) {
+        let guess = closest(unknown, &names).map(|g| format!(" Did you mean \"{g}\"?")).unwrap_or_default();
+        eprintln!("There is no guide topic \"{unknown}\".{guess} Topics: {}", names.join(", "));
+        return 1;
+    }
+    let chosen: Vec<&str> = topics.iter().filter_map(|topic| GUIDE.iter().find(|(name, _)| name == topic)).map(|(_, text)| *text).collect();
+    if !chosen.is_empty() {
+        // Reading only the start (`| head`) closes the pipe early: that is fine.
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), chosen.join("\n").as_bytes());
+        return 0;
+    }
+    println!("{CLI} guide <topic ...>\n");
+    for (name, text) in GUIDE {
+        // Each topic opens with "# name: what it is about".
+        let title = text.lines().next().unwrap_or("");
+        println!("  {name:<12} {}", title.split_once(": ").map_or(title, |(_, about)| about));
+    }
+    0
+}
+
 // ---------- the CLI ----------
 
 // Top-level commands: joedit <command>.
@@ -644,6 +702,7 @@ fn help(areas: &[(&str, Commands)], tools: &Commands) {
     for command in tools.values() {
         println!("  {}", command.usage);
     }
+    println!("  {GUIDE_USAGE}");
     println!("  --version  → joEdit {VERSION}");
 }
 
@@ -657,6 +716,9 @@ pub fn run_joedit(argv: &[String]) -> i32 {
         return 0;
     }
     let rest = argv.get(1..).unwrap_or_default();
+    if first == "guide" {
+        return guide(rest);
+    }
     let area = areas.iter().find(|(name, _)| *name == first);
     // The areas that have a command of this name.
     let home = |command: &str| -> Vec<&str> { areas.iter().filter(|(_, commands)| commands.contains_key(command)).map(|(name, _)| *name).collect() };
@@ -682,6 +744,7 @@ pub fn run_joedit(argv: &[String]) -> i32 {
     if !first.is_empty() && first != "help" {
         let mut names: Vec<&str> = areas.iter().map(|(name, _)| *name).collect();
         names.extend(tools.keys().copied());
+        names.push("guide");
         let guess = closest(first, &names).map(|g| format!(" Did you mean \"{g}\"?")).unwrap_or_default();
         eprintln!("Unknown area or command: {first}.{guess}\n");
         code = 1;
