@@ -384,6 +384,8 @@ pub struct Pick {
 pub struct ShotState {
     pub stills: Vec<Take>,
     pub clips: Vec<Take>,
+    /// The last take numbers given out, also to takes still being made: [stills, clips].
+    pub numbers: [u32; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still: Option<Pick>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2521,9 +2523,17 @@ impl Project {
         takes.iter().filter(|t| (t.recipe == recipe || t.recipe == "given") && Path::new(&self.path(&t.file)).is_file()).collect()
     }
 
-    fn next_take(&self, id: &str, clip: bool) -> u32 {
-        let takes = self.state.shots.get(id).map(|s| if clip { &s.clips } else { &s.stills });
-        takes.into_iter().flatten().map(|t| t.take).max().unwrap_or(0) + 1
+    // The number of a new take. It is written down before the slow work starts, so a take picked meanwhile gets its own.
+    fn next_take(&mut self, id: &str, clip: bool) -> Result<u32> {
+        let mut number = 0;
+        self.change(|state| {
+            let shot = state.shots.entry(id.to_string()).or_default();
+            let takes = if clip { &shot.clips } else { &shot.stills };
+            let given = &mut shot.numbers[usize::from(clip)];
+            *given = takes.iter().map(|t| t.take).max().unwrap_or(0).max(*given) + 1;
+            number = *given;
+        })?;
+        Ok(number)
     }
 
     // The still that shows what a place looks like: the real picture of it, or the first approved still there.
@@ -2608,7 +2618,7 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
         }
         let prompt = still_prompt(&film, &shot, &refs.iter().map(|(_, what)| what.clone()).collect::<Vec<_>>());
         for _ in 0..takes.min((STILL_LIMIT - fresh) as u32) {
-            let number = project.next_take(&shot.id, false);
+            let number = project.next_take(&shot.id, false)?;
             let name = format!("stills/{}-{number}.png", shot.id);
             let file = project.path(&name);
             make_folder(&file)?;
@@ -2950,7 +2960,7 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
             }
         };
         for _ in 0..if scene3d.is_some() { 1 } else { takes } {
-            let number = project.next_take(&shot.id, true);
+            let number = project.next_take(&shot.id, true)?;
             let name = format!("clips/{}-{number}.mp4", shot.id);
             let file = project.path(&name);
             make_folder(&file)?;
@@ -3063,7 +3073,7 @@ pub fn pick(folder: &str, id: &str, take: &str, why: &str, engines: &Engines) ->
                 bail!("{take} has no picture.");
             }
             let clip = details.duration > 0.1 && !has_extension(&given, &["png", "jpg", "jpeg", "webp", "avif", "heic", "tif", "tiff", "bmp", "svg", "gif"]);
-            let number = project.next_take(id, clip);
+            let number = project.next_take(id, clip)?;
             let name = format!("{}/{id}-{number}.{}", if clip { "clips" } else { "stills" }, extension(&given));
             make_folder(&project.path(&name))?;
             fs::copy(&given, project.path(&name))?;

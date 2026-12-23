@@ -328,6 +328,29 @@ fn clips_come_from_approved_stills_and_last_longer_than_their_shots() {
 }
 
 #[test]
+fn a_clip_picked_while_another_is_made_keeps_its_own_number() {
+    let engines = Engines {
+        video: |output, options| {
+            move_bar(output, options);
+            // The agent approves a clip of its own before this one is done.
+            let folder = Path::new(output).parent().unwrap().parent().unwrap().to_str().unwrap();
+            let own = at(folder, "own.mp4");
+            move_bar(&own, options);
+            film::pick(folder, "slap", &own, "better", &studio()).map(|_| Answer::new())
+        },
+        ..studio()
+    };
+    let folder = film_folder("film-race", &bakery());
+    film::stills(&folder, &["slap".into()], 1, &engines).unwrap();
+    film::pick(&folder, "slap", "still-1", "it shows what it must", &engines).unwrap();
+    film::shoot(&folder, &["slap".into()], 1, &engines).unwrap();
+    let shot = &state(&folder)["shots"]["slap"];
+    let mut takes: Vec<_> = shot["clips"].as_array().unwrap().iter().map(|take| take["take"].as_u64().unwrap()).collect();
+    takes.sort();
+    assert_eq!((takes, shot["clip"]["take"].as_u64()), (vec![1, 2], Some(2)));
+}
+
+#[test]
 fn only_a_drawn_film_gets_the_drawn_finish() {
     let engines = Engines {
         video: |output, options| {
