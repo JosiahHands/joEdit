@@ -528,13 +528,13 @@ fn generate_makes_a_clip_from_a_description_on_this_gpu() {
     ]);
     assert_eq!(
         [&result["frames"], &result["rendered"]["width"], &result["rendered"]["height"], &result["width"], &result["height"]],
-        [&json!(25), &json!(256), &json!(256), &json!(256), &json!(272)]
+        [&json!(24), &json!(256), &json!(256), &json!(256), &json!(272)]
     );
     assert!(["streamed", "full", "gpu", "offload", "small", "cpu"].contains(&result["memory"].as_str().unwrap_or("")));
     assert_eq!(result["model"], json!("wan-5b")); // without a picture there is one choice
     let made = info(&file("gen.mp4"));
     assert_eq!((made.width, made.height), (256, 272));
-    near(made.duration, 1.04, 0.05);
+    near(made.duration, 1.0, 0.01);
 }
 
 #[test]

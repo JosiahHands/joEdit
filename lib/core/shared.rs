@@ -3067,6 +3067,24 @@ pub fn is_pack_installed(name: &str) -> bool {
     home.join("pyvenv.cfg").exists() && home.join("models-ready").exists()
 }
 
+/// Is this model of a pack on disk whole: every file its recipe pins for this system (packs/<pack>/models.json, see
+/// joedit_pack.py), at its full size.
+pub fn has_pack_model(pack: &str, model: &str) -> bool {
+    let system = if cfg!(target_os = "macos") { "mac" } else { "other" };
+    let pinned = read_json_quietly(PACK_RECIPES.join(pack).join("models.json")).unwrap_or_default();
+    has_pinned_files(&PACK_ENVIRONMENTS.join(pack).join("models").join("hub"), &pinned[system][model])
+}
+
+/// Are all files of these pinned repos ([{ "repo", "revision", "files": { path: size } }]) in this Hugging Face folder.
+pub fn has_pinned_files(hub: &Path, repos: &Value) -> bool {
+    repos.as_array().is_some_and(|repos| !repos.is_empty() && repos.iter().all(|repo| {
+        let text = |name: &str| repo[name].as_str().unwrap_or_default();
+        let folder = hub.join(format!("models--{}", text("repo").replace('/', "--"))).join("snapshots").join(text("revision"));
+        let size = |file: &str| fs::metadata(file.split('/').fold(folder.clone(), |path, part| path.join(part))).ok().map(|m| m.len());
+        repo["files"].as_object().is_some_and(|files| files.iter().all(|(file, bytes)| bytes.is_u64() && size(file) == bytes.as_u64()))
+    }))
+}
+
 // The pack's recipe folder, written from the built-in recipe (write_pack_files). Fails with a helpful error for
 // unknown names.
 fn pack_recipe(name: &str) -> Result<PathBuf> {

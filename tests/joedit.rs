@@ -827,14 +827,20 @@ print("strips", budget((1280, 704), 8192, 64), budget((832, 480), 64, 8192), bud
 
 # The 14B model is installed while the worker runs: the next job has it.
 places = {"wan-5b": "here"}
-def missing(source):
-    raise FileNotFoundError(source)
-run.folder_of = missing
+joedit_pack.model_folders = lambda pack, sources: None
 run.find_14b(places)
 print("before", sorted(places))
-run.folder_of = lambda source: source[0]
+joedit_pack.model_folders = lambda pack, sources: [source["repo"] for source in sources]
 run.find_14b(places)
-print("after", sorted(places), places["distilled"] == run.DISTILLED_14B[0])
+print("after", sorted(places), places["distilled"] == "jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF")
+
+# The pieces share the whole length. Together they have all the frames, at most 3 too many, none over 5 seconds.
+print("lengths", run.divide(58.4, 16)[0], run.divide(58.5, 16)[0], run.divide(5, 16), run.divide(1, 24), run.divide(0.5, 16))
+for tenths in range(5, 601):
+    for fps in (16, 24):
+        wanted, sizes = run.divide(tenths / 10, fps)
+        made = sizes[0] + sum(size - 1 for size in sizes[1:])
+        assert -1e-6 <= wanted - tenths / 10 * fps < 1 and 0 <= made - wanted <= 3 and max(sizes) <= 5 * fps + 1 and min(sizes) >= 5, (tenths, fps, sizes)
 
 class Reader:
     read = []
@@ -870,8 +876,67 @@ except OSError:
     assert!(said.contains("strips 3520x256 256x1568 576x256"), "{said}"); // (never more pixels than 1280x704, 832x480 and 512x288)
     assert!(said.contains("before ['wan-5b']"), "{said}");
     assert!(said.contains("after ['distilled', 'wan-14b', 'wan-5b'] True"), "{said}");
+    assert!(said.contains("lengths 935 936 (80, [81]) (24, [25]) (8, [9])"), "{said}"); // (58.4 s is 934.4 frames)
     assert!(said.contains("prompts 24 ALWAYS 1 41"), "{said}"); // (the prompt every job uses is read once and kept)
     assert!(said.contains("closed"), "{said}");
+}
+
+#[test]
+fn a_pack_model_is_installed_only_when_every_pinned_file_is_there_whole() {
+    // The real lists: every repo at a full revision, every file with its size.
+    for (pack, model) in [("videogen", "wan-5b"), ("videogen", "wan-14b"), ("image", "klein"), ("image", "z-image")] {
+        let models: serde_json::Value = serde_json::from_slice(pack_file(&format!("{pack}/models.json")).unwrap()).unwrap();
+        for system in ["mac", "other"] {
+            for repo in models[system][model].as_array().unwrap() {
+                assert_eq!(repo["revision"].as_str().unwrap().len(), 40, "{repo}");
+                assert!(repo["files"].as_object().unwrap().values().all(|size| size.as_u64() > Some(0)), "{repo}");
+            }
+        }
+    }
+    // Files of a stand-in model, looked at by joEdit and by the packs: both must say the same.
+    let home = Path::new(&file("pinned")).to_path_buf();
+    let _ = fs::remove_dir_all(&home);
+    let repos = serde_json::json!([{ "repo": "maker/model", "revision": "new", "files": { "config.json": 2, "part/weights": 5 } }]);
+    let hub = home.join("videogen").join("models").join("hub");
+    let snapshots = hub.join("models--maker--model").join("snapshots");
+    let script = format!("joedit_pack.PACKS = {}\nprint('whole' if joedit_pack.model_folders('videogen', {repos}) else 'not here')", quoted(&path(&home)));
+    let check = |whole: bool, when: &str| {
+        assert_eq!(joedit::core::shared::has_pinned_files(&hub, &repos), whole, "{when}");
+        if let Some(said) = pack_helpers("videogen", &script) {
+            assert_eq!(said.trim(), if whole { "whole" } else { "not here" }, "{when}");
+        }
+    };
+    check(false, "nothing there");
+    fs::create_dir_all(snapshots.join("old").join("part")).unwrap();
+    fs::write(snapshots.join("old").join("config.json"), "{}").unwrap();
+    fs::write(snapshots.join("old").join("part").join("weights"), "12345").unwrap();
+    fs::write(hub.parent().unwrap().join("klein.ready"), "old").unwrap();
+    check(false, "an older revision, and joEdit's old marker");
+    fs::create_dir_all(snapshots.join("new").join("part")).unwrap();
+    fs::write(snapshots.join("new").join("config.json"), "{}").unwrap();
+    check(false, "a file missing");
+    fs::write(snapshots.join("new").join("part").join("weights"), "").unwrap();
+    check(false, "an empty placeholder");
+
+    // Installing replaces the broken file (Hugging Face's own downloader would keep it) and leaves the good one alone.
+    let install = format!(
+        r#"import types
+joedit_pack.PACKS = {packs}
+def snapshot_download(repo, revision, allow_patterns, cache_dir):
+    folder = os.path.join(cache_dir, "models--" + repo.replace("/", "--"), "snapshots", revision)
+    for name in allow_patterns:
+        if not os.path.exists(os.path.join(folder, name)):
+            print("downloading", name)
+            with open(os.path.join(folder, name), "w") as file:
+                file.write("12345")
+sys.modules["huggingface_hub"] = types.SimpleNamespace(snapshot_download=snapshot_download)
+joedit_pack.download_model("videogen", {repos})
+"#,
+        packs = quoted(&path(&home)),
+    );
+    let Some(said) = pack_helpers("videogen", &install) else { return };
+    assert_eq!(said.trim(), "downloading part/weights");
+    check(true, "installed");
 }
 
 #[test]
@@ -1001,7 +1066,7 @@ fn setup_writes_installed_packs_recipes_from_the_program_and_keeps_your_own() {
     // joEdit 3.0's Windows zip gave the videogen recipe Windows line endings: still joEdit's own.
     installed_pack(&home, "videogen");
     fs::create_dir_all(recipe("videogen")).unwrap();
-    for file in ["pyproject.toml", "run.py", "uv.lock", "wan_mlx.py", "wan_torch.py"] {
+    for file in ["models.json", "pyproject.toml", "run.py", "uv.lock", "wan_mlx.py", "wan_torch.py"] {
         let lf = String::from_utf8(pack_file(&format!("videogen/{file}")).unwrap().to_vec()).unwrap();
         fs::write(recipe(&format!("videogen/{file}")), lf.replace('\n', "\r\n")).unwrap();
     }
