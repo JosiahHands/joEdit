@@ -4826,7 +4826,7 @@ fn folder_size(folder: &Path) -> u64 {
 // `joedit update` replaces an installed joEdit (a release folder) with the newest release from GitHub.
 
 /// Where releases are published.
-pub const RELEASES: &str = "https://github.com/JosiahHands/joEdit/releases";
+pub const RELEASES: &str = "https://github.com/Wardcode-frame/joEdit/releases";
 
 /// This system's release zip. Each holds a joEdit/ folder, except Windows': there it is joEdit.zip with the files at
 /// its top, because Windows' "Extract All" names the folder after the zip (so every system unzips to joEdit/).

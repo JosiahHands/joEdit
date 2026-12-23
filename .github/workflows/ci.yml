@@ -17,7 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        # The Mac is Blacksmith's (its app is installed in the Wardcode-frame organization): GitHub often has none free.
+        os: [blacksmith-6vcpu-macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

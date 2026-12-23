@@ -7,17 +7,17 @@
 macOS (Apple Silicon), Windows or Linux. One command installs joEdit and sets it up. Run the same command again any time to update; your add-ons, AI models and packs are kept.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Wardcode-frame/joEdit/main/install.sh | bash
 ```
 ```powershell
-irm https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Wardcode-frame/joEdit/main/install.ps1 | iex
 ```
 ```bat
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.ps1 | iex"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Wardcode-frame/joEdit/main/install.ps1 | iex"
 ```
 (The last one is for Windows Command Prompt.)
 
-Or download the zip for your system from [Releases](https://github.com/JosiahHands/joEdit/releases/latest), unzip it, run `joEdit/joedit setup` once, and update later with `joEdit/joedit update`.
+Or download the zip for your system from [Releases](https://github.com/Wardcode-frame/joEdit/releases/latest), unzip it, run `joEdit/joedit setup` once, and update later with `joEdit/joedit update`.
 
 Then paste this into your AI CLI, from the folder that holds `joEdit/`:
 ```text

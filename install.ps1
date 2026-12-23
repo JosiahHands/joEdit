@@ -1,6 +1,6 @@
 # Install or update joEdit on Windows.
-#   PowerShell:      irm https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.ps1 | iex
-#   Command Prompt:  powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.ps1 | iex"
+#   PowerShell:      irm https://raw.githubusercontent.com/Wardcode-frame/joEdit/main/install.ps1 | iex
+#   Command Prompt:  powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Wardcode-frame/joEdit/main/install.ps1 | iex"
 # It installs into .\joEdit (or the folder in $env:JOEDIT_DIR), then runs `joedit setup` (the ffmpeg add-on, and
 # installed add-ons and packs brought up to this version). Run it again to update: the program is replaced and
 # your add-ons, models, assets and packs (libs, .models, .assets, .packs) are kept.
@@ -58,7 +58,7 @@ $parts = @("joedit.exe", "packs\joedit_pack.py", "AGENTS.md", "LICENSE")
 $installed = $false
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-  $url = if ($env:JOEDIT_URL) { $env:JOEDIT_URL } else { "https://github.com/JosiahHands/joEdit/releases/latest/download/joEdit.zip" }
+  $url = if ($env:JOEDIT_URL) { $env:JOEDIT_URL } else { "https://github.com/Wardcode-frame/joEdit/releases/latest/download/joEdit.zip" }
   Write-Host "Downloading $url"
   Invoke-WebRequest -Uri $url -OutFile (Join-Path $tmp "joEdit.zip") -UseBasicParsing
   # Check it against the release's list of checksums. 3.1 and older have none (the answer is 404), nor has your own

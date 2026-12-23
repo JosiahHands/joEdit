@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install or update joEdit on macOS or Linux:
-#   curl -fsSL https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Wardcode-frame/joEdit/main/install.sh | bash
 # It installs into ./joEdit (or the folder in $JOEDIT_DIR), then runs `joedit setup` (the ffmpeg add-on, and
 # installed add-ons and packs brought up to this version). Run it again to update: the program is replaced and
 # your add-ons, models, assets and packs (libs, .models, .assets, .packs) are kept.
@@ -90,7 +90,7 @@ fi
 tmp=$(mktemp -d)
 
 # Download the newest release.
-url="${JOEDIT_URL:-https://github.com/JosiahHands/joEdit/releases/latest/download/joEdit-$platform.zip}"
+url="${JOEDIT_URL:-https://github.com/Wardcode-frame/joEdit/releases/latest/download/joEdit-$platform.zip}"
 echo "Downloading $url"
 curl -fL --progress-bar -o "$tmp/joEdit.zip" "$url"
 

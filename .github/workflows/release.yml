@@ -41,7 +41,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: macos-latest, name: macos-arm64, raylib: libraylib.dylib }
+          - { os: blacksmith-6vcpu-macos-latest, name: macos-arm64, raylib: libraylib.dylib }
           - { os: ubuntu-latest, name: linux-x64, raylib: libraylib.so }
           - { os: ubuntu-24.04-arm, name: linux-arm64, raylib: libraylib-arm64.so }
           - { os: windows-latest, name: windows-x64, raylib: raylib.dll }
