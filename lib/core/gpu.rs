@@ -132,19 +132,31 @@ type Size = (u32, u32, u32);
 static FREE: LazyLock<Mutex<HashMap<Size, Vec<Held>>>> = LazyLock::new(Default::default);
 const MOST_FREE: u64 = 768 << 20; // bytes kept for reuse
 
+// How many bytes the pictures in use hold: now, and the most so far.
+static IN_USE: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// The most memory pictures have held on the chip at once so far, in bytes (free ones kept for reuse not counted).
+pub fn most_in_use() -> u64 {
+    IN_USE.lock().unwrap_or_else(PoisonError::into_inner).1
+}
+
+fn bytes_of((width, height, _): &Size) -> u64 {
+    u64::from(*width) * u64::from(*height) * 8
+}
+
 impl Drop for Picture {
     fn drop(&mut self) {
         // The last one out hands the texture back. Work already sent to the chip still finishes first: the queue is in order.
         let Some(held) = Arc::get_mut(&mut self.held) else { return };
         drop(held.small.take());
         let size = (held.texture.width(), held.texture.height(), held.texture.mip_level_count());
-        let bytes = |(width, height, _): &Size| u64::from(*width) * u64::from(*height) * 8;
+        IN_USE.lock().unwrap_or_else(PoisonError::into_inner).0 -= bytes_of(&size);
         let mut free = FREE.lock().unwrap_or_else(PoisonError::into_inner);
-        if free.iter().map(|(size, list)| bytes(size) * list.len() as u64).sum::<u64>() + bytes(&size) > MOST_FREE {
+        if free.iter().map(|(size, list)| bytes_of(size) * list.len() as u64).sum::<u64>() + bytes_of(&size) > MOST_FREE {
             free.retain(|other, _| *other == size); // sizes from earlier work go first
         }
         let list = free.entry(size).or_default();
-        if bytes(&size) * (list.len() as u64 + 1) <= MOST_FREE {
+        if bytes_of(&size) * (list.len() as u64 + 1) <= MOST_FREE {
             list.push(Held { texture: held.texture.clone(), view: held.view.clone(), target: held.target.clone(), small: OnceLock::new() });
         }
     }
@@ -174,6 +186,9 @@ impl Picture {
             let target = texture.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
             Held { texture, view, target, small: OnceLock::new() }
         });
+        let mut in_use = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        in_use.0 += bytes_of(&(width, height, mips));
+        in_use.1 = in_use.1.max(in_use.0);
         Ok(Picture { width, height, held: Arc::new(held) })
     }
 

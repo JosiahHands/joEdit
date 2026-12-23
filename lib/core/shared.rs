@@ -1040,6 +1040,9 @@ pub struct Frame {
 /// width. width + height: exactly this size, filling the frame (the middle is kept, extra edges are cut).
 /// start / duration / count: only part of the video (count = at most this many frames).
 /// graph: an ffmpeg filter graph run first, from [0:v] to [pre] (e.g. a color grade); inputs: more files it uses ([1:v] ...).
+/// on_screen (with start and fps): frame n is the one on screen at start + n / fps, also when it began before `start`
+/// (normally the first frame is the first one that begins there). So a clip read in two goes gives the frames it gives
+/// in one, and a clip shorter than a frame still gives its one picture.
 #[derive(Debug, Clone, Default)]
 pub struct FrameOptions {
     pub fps: Option<f64>,
@@ -1050,6 +1053,7 @@ pub struct FrameOptions {
     pub count: Option<u32>,
     pub graph: Option<String>,
     pub inputs: Vec<String>,
+    pub on_screen: bool,
 }
 
 /// A video's frames as RGBA pixels, one at a time (memory stays small for long videos).
@@ -1067,6 +1071,12 @@ pub struct FrameReader {
     // waiting for the pipe to close.
     limit: Option<u64>,
     finished: bool,
+}
+
+/// ffmpeg's fps filter, with a picture for every frame that has begun when the clip ends. (Left alone it drops the last
+/// frame of a clip that ends in the first half of a frame: all there is of a clip that short.)
+pub fn fps_to_the_end(fps: f64) -> String {
+    format!("fps={fps}:eof_action=pass")
 }
 
 /// Read a video's frames (see `FrameOptions`).
@@ -1096,17 +1106,25 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
         format!("scale={width}:{height}")
     };
     let mut filters = Vec::new();
+    // The frames before `start` come along (from the key frame before it, at times below 0) until fps has used them.
+    let on_screen = options.fps.filter(|_| options.on_screen);
+    if let Some(f) = on_screen {
+        filters.push(format!("{},trim=start=0", fps_to_the_end(f)));
+    }
     // HDR video is tone-mapped to SDR first, like every joEdit output (see bt709).
     let hdr = video.is_hdr() && options.graph.is_none();
     if hdr {
         filters.push(HDR_TO_SDR.to_string());
     }
-    if let Some(f) = options.fps {
+    if let Some(f) = options.fps.filter(|_| on_screen.is_none()) {
         filters.push(format!("fps={f}"));
     }
     filters.push(scale);
     filters.push("format=rgba".to_string());
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
+    if on_screen.is_some() {
+        args.push("-noaccurate_seek".to_string());
+    }
     if let Some(start) = options.start.filter(|s| *s != 0.0) {
         args.extend(strings!["-ss", start]);
     }
@@ -1257,14 +1275,16 @@ pub fn grab_frame(input: &str, time: f64, width: Option<u32>) -> Result<Option<F
     read_frames(input, &options)?.next().transpose()
 }
 
-/// How `write_video` writes. audio: a sound file to mux in. The encoder settings come from the output's
-/// extension (see `video_encoder`).
+/// How `write_video` writes. audio: a sound file to mux in. Every frame is kept, however short the sound is.
+/// audio_end: where the sound stops, in seconds (None: it plays to its end). The encoder settings come from the
+/// output's extension (see `video_encoder`).
 #[derive(Debug, Clone, Default)]
 pub struct VideoOptions {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
     pub audio: Option<String>,
+    pub audio_end: Option<f64>,
     pub transparent: bool,
     pub draft: bool,
 }
@@ -1284,10 +1304,12 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     ];
     let mut rest = Vec::new();
     if let Some(audio) = options.audio.as_ref().filter(|_| takes_audio(output)) {
+        if let Some(end) = options.audio_end {
+            rest.extend(strings!["-t", end]);
+        }
         // Only the first sound track (iPhones add a second, spatial one that other tools can't play).
         rest.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
         rest.extend(audio_encoder(output));
-        rest.push("-shortest".to_string());
     }
     rest.extend(video_encoder(output, options.transparent, options.draft));
     rest.push(output.to_string());

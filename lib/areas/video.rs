@@ -106,6 +106,12 @@ fn edit_rate(source: &VideoInfo) -> String {
     if STANDARD_RATES.iter().any(|r| (fraction(r) - source.fps).abs() < 0.01) { source.rate.clone() } else { standard_rate(source.avg_fps) }
 }
 
+/// The frame rate an edit reads and writes a video at: its own, or a steady one when it changes (see edit_rate).
+pub fn edit_fps(source: &VideoInfo) -> f64 {
+    let rate = if source.vfr { fraction(&edit_rate(source)) } else { source.fps };
+    if rate > 0.0 { rate } else { 30.0 }
+}
+
 // The filters at the end of every picture chain, for this output: an even size and 8-bit 4:2:0 for videos
 // (players refuse odd sizes, 10-bit and 4:4:4 H.264), a colour palette for a GIF, nothing for a picture. A .webm
 // gets its BT.709 tags on the frames (VP9 keeps only the colour space from the output flags; WebM then said
@@ -1237,7 +1243,7 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
             &graphics::CaptionsOverlayOptions {
                 width: details.width,
                 height: details.height,
-                fps: if details.fps > 0.0 { details.fps } else { 30.0 },
+                fps: edit_fps(&details),
                 duration: details.duration,
                 style: options.style,
                 position: options.position.clone(),
@@ -1667,7 +1673,7 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     let tracks = face_tracks(&checks);
     // Players need an even size: an odd one loses its last row or column.
     let (width, height) = (details.width / 2 * 2, details.height / 2 * 2);
-    let rate = if details.fps > 0.0 { fraction(&details.rate) } else { 30.0 };
+    let rate = edit_fps(&details);
     let audio = details.has_audio.then(|| input.to_string());
     // Decoding and encoding run on their own threads, so decoding, blurring and encoding overlap.
     // (read_frames tone-maps HDR footage itself.)

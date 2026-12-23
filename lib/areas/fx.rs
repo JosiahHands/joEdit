@@ -2084,9 +2084,8 @@ pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: im
         (width, height, fps, duration, audio) = (even(f64::from(still.width)), even(f64::from(still.height)), 30.0, length.unwrap_or(5.0), None);
     } else {
         let details = video::info(input)?;
-        let rate = if details.fps > 0.0 { details.fps } else { 30.0 };
         // An odd size loses a row or column, as in every other video edit.
-        (width, height, fps, duration) = ((details.width & !1).max(2), (details.height & !1).max(2), rate, details.duration);
+        (width, height, fps, duration) = ((details.width & !1).max(2), (details.height & !1).max(2), video::edit_fps(&details), details.duration);
         audio = details.has_audio.then(|| input.to_string());
         see_through = probe(input)?.video().is_some_and(Stream::has_alpha);
     }
@@ -2140,7 +2139,7 @@ fn describe_clip(file: &str, still_length: f64) -> Result<Clip> {
         return Ok(Clip { width: still.width, height: still.height, fps: 0.0, length: still_length, has_audio: false });
     }
     let d = video::info(file)?;
-    Ok(Clip { width: d.width, height: d.height, fps: d.fps, length: d.duration, has_audio: d.has_audio })
+    Ok(Clip { width: d.width, height: d.height, fps: video::edit_fps(&d), length: d.duration, has_audio: d.has_audio })
 }
 
 /// Join two clips with a transition: the end of the first blends into the start of the second over `duration`

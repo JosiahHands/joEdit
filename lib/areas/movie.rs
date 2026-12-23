@@ -495,7 +495,7 @@ const LAYER_KEYS: &[&str] = &[
 const KEY_VALUES: &[&str] = &["x", "y", "width", "scale", "rotate", "opacity", "amount"];
 const FX_KEYS: &[&str] = &["effect", "set", "amount", "lut", "keys"];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 10; // bump to throw away old cached parts after changing how films are drawn
+const CACHE_VERSION: u32 = 11; // bump to throw away old cached parts after changing how films are drawn
 
 // Flat moves (Ken Burns) and 2.5D moves that use the picture's depth.
 fn image_motions() -> Vec<String> {
@@ -1726,26 +1726,29 @@ impl Footage {
         let stream = probed.video().with_context(|| format!("{} has no picture.", play.file))?;
         let format = footage_format(stream);
         let mut size = (stream.width, stream.height);
-        let mut filters = Vec::new();
+        // Reading starts at the key frame before `from` (at times below 0): the frame on screen at `from` may have
+        // begun before it, and is all there is when `to` comes before the next one.
+        let mut filters = vec![format!("trim=end={}", num(round_to(play.reads, 4)))];
         let (crop, folder) = play.crop.unzip();
-        if let Some(crop) = crop {
-            size = (ctx.width, ctx.height);
-            filters.extend([crop, format!("scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int", size.0, size.1)]);
-        }
+        filters.extend(crop);
         if play.speed != 1.0 {
             filters.push(format!("setpts=PTS/{}", num(play.speed)));
         }
-        filters.push(format!("fps={}", num(ctx.fps)));
+        filters.push(format!("{},trim=start=0", fps_to_the_end(ctx.fps)));
         if skip > 0 {
             // A clip that is over before then still has a last frame to hold.
             filters.push(format!("tpad=stop=-1:stop_mode=clone,trim=start_frame={skip}"));
+        }
+        if folder.is_some() {
+            size = (ctx.width, ctx.height);
+            filters.push(format!("scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int", size.0, size.1));
         }
         if format.colour.full && format != Format::RGBA {
             filters.push("scale=in_range=pc:out_range=pc".into());
         }
         filters.push(format!("format={}", format.packing.ffmpeg()));
         let mut args = strings!["-hide_banner", "-loglevel", "error"];
-        args.extend(strings!["-ss", num(play.from), "-t", num(round_to(play.reads, 4)), "-i", play.file]);
+        args.extend(strings!["-noaccurate_seek", "-ss", num(play.from), "-i", play.file]);
         args.extend(strings!["-map", format!("0:{}", stream.index), "-vf", filters.join(","), "-frames:v", count - skip, "-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
         let bytes = format.packing.bytes(size.0, size.1);
         let (frames_in, frames) = mpsc::sync_channel(3);
@@ -1983,6 +1986,7 @@ fn layout_at(layout: &Option<TemplateLayout>, ctx: &Ctx) -> TemplateLayout {
 // ---------- Layers ----------
 
 // Where a scene's clip starts, how fast it plays and how it fits the frame, so tracked layers line up with it.
+#[derive(Clone)]
 struct ClipPlace {
     from: f64,
     speed: f64, // the scene's speed: a second of the scene shows `speed` seconds of the clip
@@ -2044,6 +2048,42 @@ struct Spot {
     angle: f64,
 }
 
+// A layer of a scene or of the film: opened when it first shows and let go of when it is over. A still text holds a
+// picture as big as the frame (66 MB at 4K), and a film can have hundreds of them, one after another.
+struct Slot<'a> {
+    layer: &'a Layer,
+    whole: f64, // how long the scene (or film) is
+    clip: Option<ClipPlace>,
+    drawer: Option<Drawer>,
+}
+
+impl<'a> Slot<'a> {
+    fn new(layer: &'a Layer, whole: f64, clip: Option<ClipPlace>) -> Slot<'a> {
+        Slot { layer, whole, clip, drawer: None }
+    }
+
+    // Draw the layer at `time` seconds into the scene (or film), if it is on screen then.
+    fn draw(&mut self, under: Picture, time: f64, ctx: &Ctx) -> Result<Picture> {
+        let (start, length) = layer_span(self.layer, self.whole);
+        let t = time - start;
+        if t < -1e-9 || t >= length - 1e-9 {
+            self.drawer = None;
+            return Ok(under);
+        }
+        let drawer = match &mut self.drawer {
+            Some(open) => open,
+            closed => closed.insert(Drawer::open(self.layer, self.whole, time, self.clip.clone(), ctx)?),
+        };
+        drawer.draw(under, time, ctx)
+    }
+}
+
+// When a layer starts in its scene (or film), and how long it is there.
+fn layer_span(layer: &Layer, whole: f64) -> (f64, f64) {
+    let start = layer.at.unwrap_or(0.0);
+    (start, layer.duration.unwrap_or(whole - start))
+}
+
 // A layer ready to draw: its picture on the graphics chip, video opened or text laid out.
 struct Drawer {
     layer: Layer,
@@ -2098,11 +2138,10 @@ fn words_style(layer: &Layer, ctx: &Ctx) -> TextStyle {
 }
 
 impl Drawer {
-    // Get a layer ready. scene_length: how long the scene (or film) is; first: the moment of it that is drawn first.
-    fn open(layer: &Layer, scene_length: f64, first: f64, clip: Option<ClipPlace>, ctx: &Ctx) -> Result<Drawer> {
+    // Get a layer ready. whole: how long the scene (or film) is; first: the moment of it that is drawn first.
+    fn open(layer: &Layer, whole: f64, first: f64, clip: Option<ClipPlace>, ctx: &Ctx) -> Result<Drawer> {
         let w = f64::from(ctx.width);
-        let start = layer.at.unwrap_or(0.0);
-        let length = layer.duration.unwrap_or(scene_length - start);
+        let (start, length) = layer_span(layer, whole);
         let track = match &layer.track {
             Some(path) => {
                 let mut track: TrackFile = read_json_as(&path_from(&ctx.base, path))?;
@@ -2133,12 +2172,14 @@ impl Drawer {
             let details = clip_info(&file)?;
             let frame_width = (js_round(layer.width.unwrap_or(0.3) * w / 2.0) * 2.0).max(2.0);
             let frame_height = (js_round(frame_width * f64::from(details.height) / f64::from(details.width) / 2.0) * 2.0).max(2.0);
-            // Frames before the first moment that is drawn are left out (half a frame early: file times are rounded).
+            // Frames before the first moment that is drawn are left out. A clip that is over by then holds its last frame.
             let skipped = ((first - start) * ctx.fps + 1e-6).floor().max(0.0);
-            let from = layer.from.unwrap_or(0.0) + if skipped > 0.0 { (skipped - 0.5) / ctx.fps } else { 0.0 };
+            let from = layer.from.unwrap_or(0.0) + skipped / ctx.fps;
+            let end = if details.picture_duration > 0.0 { details.picture_duration } else { details.duration };
             let options = FrameOptions {
                 fps: Some(ctx.fps),
-                start: Some(from.min((details.duration - 1.5 / details.fps.max(1.0)).max(0.0))),
+                start: Some(from.min((end - 1.5 / details.fps.max(1.0)).max(0.0))),
+                on_screen: true,
                 width: Some(frame_width as u32),
                 height: Some(frame_height as u32),
                 ..Default::default()
@@ -2169,7 +2210,8 @@ impl Drawer {
                 // Room around the text for its shadow and outline.
                 let margin = style.size.unwrap_or(72.0) + style.shadow.unwrap_or(0.0) * 3.0 + style.stroke_width.unwrap_or(0.0) * 2.0;
                 let (wide, high) = (measured.width + 2.0 * margin, measured.height + 2.0 * margin);
-                let scale = most(layer, "scale", layer.scale.unwrap_or(1.0)).clamp(0.05, 8192.0 / wide.max(high));
+                // Text too long for a picture on the chip is drawn smaller and stretched.
+                let scale = most(layer, "scale", layer.scale.unwrap_or(1.0)).max(0.05).min(8192.0 / wide.max(high));
                 let mut surface = new_surface((wide * scale).ceil() as u32, (high * scale).ceil() as u32)?;
                 let (sw, sh) = (f64::from(surface.width()), f64::from(surface.height()));
                 let picture = write(&mut surface, sw / 2.0, sh / 2.0, 0.0, scale)?;
@@ -2180,12 +2222,6 @@ impl Drawer {
             }
         }
         Ok(drawer)
-    }
-
-    // The layer is on screen at `time` seconds into the scene (or film).
-    fn shows(&self, time: f64) -> bool {
-        let t = time - self.start;
-        t >= -1e-9 && t < self.length - 1e-9
     }
 
     // Where it is at `time` seconds into the scene (or film).
@@ -2237,9 +2273,6 @@ impl Drawer {
 
     // Draw the layer at `time` seconds into the scene (or film).
     fn draw(&mut self, under: Picture, time: f64, ctx: &Ctx) -> Result<Picture> {
-        if !self.shows(time) {
-            return Ok(under);
-        }
         let t = time - self.start;
         let mut opacity = value_at(&self.layer.keys, "opacity", t, self.layer.opacity.unwrap_or(1.0));
         if let Some(fade_in) = self.layer.fade_in.filter(|f| *f != 0.0) {
@@ -2465,7 +2498,7 @@ struct Stage<'a> {
     shot: Shot,
     look: Option<LookPainter>,
     texts: Vec<Option<Drawing>>, // each opens when it first shows
-    layers: Vec<Drawer>,
+    layers: Vec<Slot<'a>>,
     effects: Option<Effecting>,
 }
 
@@ -2479,7 +2512,7 @@ impl<'a> Stage<'a> {
             shot: open_shot(threads, movie, n, skip, part, plan, ctx)?,
             look: scene_look(scene, ctx)?.map(|look| look.prepare(ctx.unit)).transpose()?,
             texts: scene.text.iter().flatten().map(|_| None).collect(),
-            layers: scene.layers.iter().flatten().map(|layer| Drawer::open(layer, length, skip as f64 / ctx.fps, clip(), ctx)).collect::<Result<_>>()?,
+            layers: scene.layers.iter().flatten().map(|layer| Slot::new(layer, length, clip())).collect(),
             effects: Effecting::open(&scene.fx, length, ctx)?,
         })
     }
@@ -2551,9 +2584,7 @@ fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, outpu
             let mut crossings: HashMap<usize, Crossing> = HashMap::new();
             let mut captions = words.painters(ctx)?;
             let mut said: Vec<(Option<Picture>, Option<f64>)> = captions.iter().map(|_| (None, None)).collect();
-            let from = frames.start as f64 / ctx.fps;
-            let mut layers = movie.layers.iter().flatten().filter(|layer| layer.at.unwrap_or(0.0) < frames.end as f64 / ctx.fps && layer.duration.is_none_or(|d| layer.at.unwrap_or(0.0) + d > from));
-            let mut layers = layers.by_ref().map(|layer| Drawer::open(layer, film_length, from, None, ctx)).collect::<Result<Vec<_>>>()?;
+            let mut layers: Vec<Slot> = movie.layers.iter().flatten().map(|layer| Slot::new(layer, film_length, None)).collect();
             let effects = Effecting::open(&movie.fx, film_length, ctx)?;
             for frame in frames.clone() {
                 let time = frame as f64 / ctx.fps;
@@ -2713,50 +2744,99 @@ fn scene_starts(movie: &Movie, lengths: &[f64]) -> Vec<f64> {
     starts
 }
 
+// A stretch of the film's sound: ffmpeg's arguments to read it (none for silence), the filters that make it ready, and
+// how long it crossfades with the stretch before it.
+struct Stretch {
+    input: Vec<String>,
+    filters: String,
+    cut: Option<f64>,
+}
+
+// How many stretches one ffmpeg joins: its files and filters are on the command line, which holds 32,767 characters on
+// Windows, and it opens all those files at once.
+const JOINED_AT_ONCE: usize = 24;
+
+// Join stretches of sound into one file.
+fn join_stretches(stretches: &[Stretch], output: &[String]) -> Result<()> {
+    let mut args = Vec::new();
+    let mut graph = String::new();
+    let mut inputs = 0;
+    for (n, stretch) in stretches.iter().enumerate() {
+        if !stretch.input.is_empty() {
+            args.extend(stretch.input.iter().cloned());
+            graph += &format!("[{inputs}:a:0]");
+            inputs += 1;
+        }
+        graph += &format!("{}[s{n}];", stretch.filters);
+    }
+    let mut joined = "[s0]".to_string();
+    for (n, stretch) in stretches.iter().enumerate().skip(1) {
+        graph += &match stretch.cut {
+            Some(duration) => format!("{joined}[s{n}]acrossfade=d={}[a{n}];", num(round_to(duration, 6))),
+            None => format!("{joined}[s{n}]concat=n=2:v=0:a=1[a{n}];"),
+        };
+        joined = format!("[a{n}]");
+    }
+    args.extend(strings!["-filter_complex", format!("{graph}{joined}anull[sound]"), "-map", "[sound]"]);
+    args.extend_from_slice(output);
+    ffmpeg(&args)
+}
+
 // The scenes' own sound as one file: video scenes as they sound, silence for the others, crossfading where the picture
 // has a transition. Kept in the cache.
 fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<String> {
-    let mut args: Vec<String> = Vec::new();
-    let mut graph = String::new();
+    let mut stretches: Vec<Stretch> = Vec::new();
     let mut recipe = Vec::new();
-    let mut inputs = 0;
-    for (n, (scene, long)) in movie.scenes.iter().zip(lengths).enumerate() {
+    let mut silence = 0.0; // how long the last stretch is, when it is silent
+    let cuts: Vec<Option<f64>> = movie.scenes.iter().map(|scene| transition_of(scene).map(|cut| cut.duration)).collect();
+    for ((scene, long), cut) in movie.scenes.iter().zip(lengths).zip(&cuts) {
+        let trimmed = |seconds: f64| format!("atrim=end={},asetpts=PTS-STARTPTS", num(round_to(seconds, 6)));
         let clip = scene.video.as_ref().filter(|_| scene.volume != Some(0.0)).map(|clip| path_from(&ctx.base, clip));
-        let heard = match clip {
+        match clip {
             Some(clip) if clip_info(&clip)?.has_audio => {
                 let speed = scene.speed.unwrap_or(1.0);
                 let (from, volume) = (scene.from.unwrap_or(0.0), scene.volume.unwrap_or(1.0));
                 let reads = footage_read(scene, *long);
                 recipe.push(json!([file_stamp("", &clip)?, from, reads, speed, volume]));
-                args.extend(strings!["-ss", num(from), "-t", num(round_to(reads, 4)), "-i", clip]);
-                inputs += 1;
-                format!("[{}:a:0]{}{AUDIO_FORMAT},volume={},apad", inputs - 1, tempo_filter(speed), num(volume))
+                let filters = format!("{}{AUDIO_FORMAT},volume={},apad,{}", tempo_filter(speed), num(volume), trimmed(*long));
+                stretches.push(Stretch { input: strings!["-ss", num(from), "-t", num(round_to(reads, 4)), "-i", clip], filters, cut: *cut });
+                silence = 0.0;
             }
             _ => {
                 recipe.push(Value::Null);
-                "anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp".to_string()
+                // Silent scenes in a row are one silence.
+                if silence > 0.0 {
+                    silence += long - cut.unwrap_or(0.0);
+                } else {
+                    silence = *long;
+                    stretches.push(Stretch { input: Vec::new(), filters: String::new(), cut: *cut });
+                }
+                if let Some(last) = stretches.last_mut() {
+                    last.filters = format!("anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp,{}", trimmed(silence));
+                }
             }
-        };
-        graph += &format!("{heard},atrim=end={},asetpts=PTS-STARTPTS[s{n}];", num(round_to(*long, 6)));
+        }
     }
-    let cuts: Vec<Option<f64>> = movie.scenes.iter().map(|scene| transition_of(scene).map(|cut| cut.duration)).collect();
     let key = fingerprint(json_text(&json!({ "scenes": recipe, "lengths": lengths, "cuts": cuts, "CACHE_VERSION": CACHE_VERSION })));
     let file = ctx.cache_file(&format!("sound-{key}.wav"));
     if Path::new(&file).exists() {
         touch(&file)?;
         return Ok(file);
     }
-    let mut joined = "[s0]".to_string();
-    for (n, cut) in cuts.iter().enumerate().skip(1) {
-        graph += &match cut {
-            Some(duration) => format!("{joined}[s{n}]acrossfade=d={}[a{n}];", num(round_to(*duration, 6))),
-            None => format!("{joined}[s{n}]concat=n=2:v=0:a=1[a{n}];"),
-        };
-        joined = format!("[a{n}]");
+    // A few at a time into longer stretches (in float samples, so nothing is lost), until few enough are left.
+    let mut files = 0;
+    while stretches.len() > JOINED_AT_ONCE {
+        let mut longer = Vec::new();
+        for few in stretches.chunks(JOINED_AT_ONCE) {
+            let file = ctx.temp_file(&format!("stretch-{files}.w64"));
+            files += 1;
+            join_stretches(few, &strings!["-c:a", "pcm_f32le", file])?;
+            longer.push(Stretch { input: strings!["-i", file], filters: "anull".into(), cut: few[0].cut });
+        }
+        stretches = longer;
     }
     let partial = ctx.temp_file("joined.wav");
-    args.extend(strings!["-filter_complex", format!("{graph}{joined}anull[sound]"), "-map", "[sound]", "-c:a", "pcm_s16le", "-t", num(round_to(length, 4)), partial]);
-    ffmpeg(&args)?;
+    join_stretches(&stretches, &strings!["-c:a", "pcm_s16le", "-t", num(round_to(length, 4)), partial])?;
     move_file(&partial, &file)?;
     prune_cache(&ctx.cache, "sound", "wav", 6, &[])?;
     Ok(file)
@@ -2857,6 +2937,17 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
 // Keep the `keep` most recently used cache files named <prefix>-<key>.<extension> (with their companion files),
 // delete older ones: finished pictures and caption overlays are big.
 fn prune_cache(cache: &str, prefix: &str, extension: &str, keep: usize, companions: &[&str]) -> Result<()> {
+    for old in cached_files(cache, prefix, extension)?.iter().skip(keep) {
+        let _ = fs::remove_file(old);
+        for extension in companions {
+            let _ = fs::remove_file(Path::new(old).with_extension(extension));
+        }
+    }
+    Ok(())
+}
+
+// The cache files named <prefix>-<key>.<extension>, the ones used last first.
+fn cached_files(cache: &str, prefix: &str, extension: &str) -> Result<Vec<String>> {
     let (start, end) = (format!("{prefix}-"), format!(".{extension}"));
     let ours = |name: &str| {
         let key = name.strip_prefix(&start).and_then(|rest| rest.strip_suffix(&end)).unwrap_or("");
@@ -2868,13 +2959,7 @@ fn prune_cache(cache: &str, prefix: &str, extension: &str, keep: usize, companio
         .map(|entry| (entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), path_string(entry.path())))
         .collect();
     found.sort_by_key(|file| std::cmp::Reverse(file.0));
-    for (_, old) in found.iter().skip(keep) {
-        let _ = fs::remove_file(old);
-        for extension in companions {
-            let _ = fs::remove_file(Path::new(old).with_extension(extension));
-        }
-    }
-    Ok(())
+    Ok(found.into_iter().map(|(_, file)| file).collect())
 }
 
 // Keep the cache small: the finished pictures used last (a draft and a final, say), the parts of a few versions of the
@@ -3278,8 +3363,9 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
     let cache = path_string(Path::new(&base).join(".joedit-cache"));
     fs::create_dir_all(&cache)?;
 
-    // Films are composed on a graphics chip: say so now when there is none, not halfway.
-    if !sound_only {
+    // Films are composed on a graphics chip: say so now when there is none, not halfway. (Unless this film's picture may
+    // be finished already: then only its sound is made, which needs no chip.)
+    if !sound_only && cached_files(&cache, "picture", codec.extension())?.is_empty() {
         gpu::gpu()?;
     }
     with_temp_dir(|temp| {
@@ -3360,6 +3446,9 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         let picture_file = ctx.cache_file(&format!("picture-{}.{}", fingerprint(json_text(&keys)), codec.extension()));
         let moments_file = path_string(Path::new(&picture_file).with_extension("json"));
         let picture_cached = !sound_only && Path::new(&picture_file).exists();
+        if !sound_only && !picture_cached {
+            gpu::gpu()?;
+        }
 
         // 3. The parts of the picture, a few at the same time; meanwhile the music, the voice-over and the mix.
         let mixed = ctx.temp_file("mix-final.wav");
