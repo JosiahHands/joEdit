@@ -759,14 +759,14 @@ impl Project {
 
     // Who agreed that the people in a talking shot are made to speak (check and shoot both ask). A fault when a real
     // person may be in it and nobody did: someone in the cast has a picture, or the shot's own picture was given.
-    fn consent(&self, shot: &Shot) -> Result<String, Fault> {
+    fn consent(&self, shot: &Shot) -> Result<String, Box<Fault>> {
         if !shot.talks() {
             return Ok(String::new());
         }
         let speaker = shot.spoken().and_then(|line| line.by);
         let people: Vec<(&String, Description)> = speaker.iter().chain(&shot.cast).filter_map(|name| Some((name, self.film.cast.get(name)?.full()))).collect();
         let agreed = |who: &Description| who.consent.clone().filter(|text| !text.trim().is_empty());
-        let missing = |evidence: String, fix: &str| Err(fault("consent-missing", Some(&shot.id), evidence, fix).path("/cast"));
+        let missing = |evidence: String, fix: &str| Err(Box::new(fault("consent-missing", Some(&shot.id), evidence, fix).path("/cast")));
         if let Some((name, _)) = people.iter().find(|(_, who)| who.picture.is_some() && agreed(who).is_none()) {
             return missing(format!("the picture of a real person (\"{name}\") is made to speak"), "add who agreed and when to the cast member: \"consent\": \"Ana Miller agreed by mail, 2 May 2026\"");
         }
@@ -1128,7 +1128,7 @@ impl Project {
         let (width, height) = frame_size(&self.film).unwrap_or((1920, 1080));
         let snap = |t: f64| js_round(t * fps) / fps;
         let shots = &self.film.shots;
-        let facts: Vec<(Option<f64>, Option<(f64, bool)>)> = shots.iter().map(|shot| (self.asked_length(shot), shot.spoken().map(|line| self.line_length(shot, &line)))).collect();
+        let facts: Vec<_> = shots.iter().map(|shot| (self.asked_length(shot), shot.spoken().map(|line| self.line_length(shot, &line)))).collect();
         let estimated = facts.iter().any(|(_, line)| line.is_some_and(|(_, measured)| !measured));
         // The shots one after another, each line running on after its shot for its tail.
         let lay = |tails: &[f64]| -> Vec<Slot> {
@@ -1592,7 +1592,7 @@ fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults
             faults.push(fault("lines-overlap", id, format!("it starts at {} s and the line of \"{other}\" ends at {} s", round(this[0]), round(earlier[1])), "less `lead` here, less `tail` there, or fewer words").path(at("line")).at(this[0]));
         }
         if let Err(missing) = project.consent(shot) {
-            faults.push(missing);
+            faults.push(*missing);
         }
     }
     for (k, cue) in shot.cues.iter().enumerate() {
@@ -3123,7 +3123,7 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
         let consent = match project.consent(shot) {
             Ok(consent) => consent,
             Err(missing) => {
-                faults.push(missing);
+                faults.push(*missing);
                 continue;
             }
         };
