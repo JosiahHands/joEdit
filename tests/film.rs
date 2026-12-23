@@ -284,6 +284,21 @@ fn stills_wait_for_the_place_and_follow_the_plan() {
 }
 
 #[test]
+fn a_still_starts_with_its_camera() {
+    let mut film = bakery();
+    film["shots"][0]["angle"] = json!("overhead");
+    film["shots"][0]["cast"] = json!(["baker"]);
+    film["cast"] = json!({ "baker": "a woman in her fifties, navy apron" });
+    let folder = film_folder("film-camera", &film);
+    film::stills(&folder, &["slap".into()], 1, &studio()).unwrap();
+    let take = &state(&folder)["shots"]["slap"]["stills"][0];
+    let prompt = take["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with("Aerial top-down photograph"), "a picture model follows the start of a prompt best: {prompt}");
+    assert!(prompt.find("navy apron") < prompt.find("35mm film photograph"), "the medium comes last: {prompt}");
+    assert_eq!(take["refs"], json!([]), "a portrait from the front would pull an overhead camera down");
+}
+
+#[test]
 fn clips_come_from_approved_stills_and_last_longer_than_their_shots() {
     let mut film = bakery();
     film["shots"][2]["cut"] = json!("dissolve");

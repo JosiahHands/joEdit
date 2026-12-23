@@ -1693,17 +1693,25 @@ fn sentence(text: &str) -> String {
     }
 }
 
-/// The still's prompt: the opening frame, whole. refs: what each reference picture shows, in order.
+fn is_overhead(shot: &Shot) -> bool {
+    phrase_in(&shot.angle, &["overhead", "top-down", "straight down", "bird's eye"]).is_some()
+}
+
+/// The still's prompt: the opening frame, whole. The camera comes first and the medium last: a picture model follows
+/// the start of a prompt best, and one that begins with the style falls back on eye level.
+/// refs: what each reference picture shows, in order.
 fn still_prompt(film: &Film, shot: &Shot, refs: &[String]) -> String {
     match &shot.prompt {
         Some(PromptSpec::Still(prompt)) | Some(PromptSpec::Both { still: Some(prompt), .. }) => return prompt.clone(),
         _ => {}
     }
     let mut prompt = String::new();
-    prompt += &sentence(&film.look.medium);
     let framing: Vec<&str> = [shot.size.as_str(), shot.angle.as_str()].into_iter().filter(|w| !w.trim().is_empty()).collect();
     if !framing.is_empty() {
         prompt += &sentence(&format!("{} shot", framing.join(", ")).replace("wide shot shot", "wide shot"));
+    }
+    if is_overhead(shot) && phrase_in(&film.look.medium, DRAWN).is_none() {
+        prompt.insert_str(0, "Aerial top-down photograph, looking straight down at the ground, no horizon. "); // "overhead" alone gives a high angle
     }
     prompt += &sentence(&shot.see);
     if let Some(start) = &shot.start {
@@ -1711,11 +1719,14 @@ fn still_prompt(film: &Film, shot: &Shot, refs: &[String]) -> String {
     }
     for name in &shot.cast {
         if let Some(who) = film.cast.get(name) {
-            prompt += &sentence(&format!("The {name} is {}", who.full().is));
+            prompt += &sentence(&format!("The {name}: {}", who.full().is));
         }
     }
     if let Some(place) = shot.place.as_ref().and_then(|place| film.places.get(place)) {
         prompt += &sentence(&format!("The place: {}", place.full().is));
+    }
+    for (n, what) in refs.iter().enumerate() {
+        prompt += &sentence(&format!("Image {} shows {what}: the same one, but seen from this shot's camera", n + 1));
     }
     if !film.look.light.trim().is_empty() {
         prompt += &sentence(&format!("Light: {}", film.look.light));
@@ -1725,9 +1736,7 @@ fn still_prompt(film: &Film, shot: &Shot, refs: &[String]) -> String {
     if colors.len() == 2 {
         prompt += &sentence(&format!("Colors: {} in the shadows, {} in the light", colors[0], colors[1]));
     }
-    for (n, what) in refs.iter().enumerate() {
-        prompt += &sentence(&format!("Image {} shows {what}: keep it the same, seen from this shot's camera", n + 1));
-    }
+    prompt += &sentence(&film.look.medium);
     if !film.look.avoid.trim().is_empty() {
         prompt += &sentence(&format!("Without {}", film.look.avoid));
     }
@@ -2559,6 +2568,10 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
                 }
             }
             for name in &shot.cast {
+                // joEdit's own reference shows them from the front, which pulls an overhead camera down to eye level.
+                if is_overhead(&shot) && film.cast.get(name).is_some_and(|who| who.full().picture.is_none()) {
+                    continue;
+                }
                 if let Some(picture) = project.cast_picture(name, engines)? {
                     refs.push((picture, format!("the {name}")));
                 }
