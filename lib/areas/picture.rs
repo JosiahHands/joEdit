@@ -1875,7 +1875,7 @@ pub fn commands() -> Commands {
         // Looks and effects are shared with video (ffmpeg works on single pictures too).
         (
             "grade",
-            Command::new("grade <input> <output> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid [--strength 0..1]", |a| {
+            Command::new("grade <input> <output> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid|film-print|film-night|film-portrait|film-slide|film-silver|film-faded|look.cube [--strength 0..1]", |a| {
                 let (input, output) = in_out(a)?;
                 grade(&input, &output, &string_flag(a, "look")?, optional_number_flag(a, "strength", 1.0)?)?;
                 answer(())
