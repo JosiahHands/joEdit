@@ -49,7 +49,7 @@ CONFIRM: GPU effects no longer need a display on Linux (wgpu, no window).
   Progress and the time left go to stderr. `jobs stop` frees the memory now.
 - **How fast is this computer?** `bench` runs one fixed job per pack (and for `clone`) twice: cold (loading the models) and warm. Use it before planning heavy work. Measured with joEdit 3.2 on a 24 GB Apple Silicon laptop: a 768x768 picture 28 s, a 30 s
   song 98 s cold and 47 s warm, a cloned sentence 8 s cold and 4 s warm (on the CPU; a `voice clone` command takes about 10 s, loading included).
-  On a Windows laptop with an NVIDIA RTX 4060 (8 GB) and 32 GB of RAM: a 1280x720 picture 9 s, a 1920x1080 one 17 s (27 s from two references), a line in the expressive voice 6 s, a generated sound 20 s, a talking face 17 s for 6 s of speech,
+  On a Windows PC with an NVIDIA RTX 4060 (8 GB) and 32 GB of RAM: a 1280x720 picture 9 s, a 1920x1080 one 17 s (27 s from two references), a line in the expressive voice 6 s, a generated sound 20 s, a talking face 17 s for 6 s of speech,
   a 5 s clip 90 s with the 5B model, and with the 14B model 3.5 minutes for 2.5 s, 6.5 minutes for 5 s (1280x720, drawn at 480p). Models there take 20 GB for pictures and 50 GB for video with `--extra 14b`.
 
 ```
