@@ -80,9 +80,8 @@ def _torch_cuda():
 
 def _apple_gpu_gb():
     """GPU memory held on Apple Silicon by MLX or PyTorch (Metal memory is not counted in the process's RAM), or None."""
-    mlx = sys.modules.get("mlx.core")
-    if mlx is not None:
-        return (mlx.get_active_memory() + mlx.get_cache_memory()) / 1024**3
+    if _mlx():
+        return (_mlx().get_active_memory() + _mlx().get_cache_memory()) / 1024**3
     torch = sys.modules.get("torch")
     if torch is None or not torch.backends.mps.is_available():
         return None
@@ -99,8 +98,6 @@ def _gpu_held_gb():
     torch = _torch_cuda()
     if torch:
         return torch.cuda.memory_reserved() / 1024**3
-    if _mlx():
-        return (_mlx().get_active_memory() + _mlx().get_cache_memory()) / 1024**3
     return _apple_gpu_gb() or 0.0
 
 
