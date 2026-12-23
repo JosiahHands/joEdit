@@ -2384,6 +2384,8 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
         let said = transcribe(input, &words_file, "base", "")?;
         let file = read_json(&words_file)?;
         let words: Vec<(f64, f64)> = file["words"].as_array().into_iter().flatten().filter_map(|w| Some((w["start"].as_f64()?, w["end"].as_f64()?))).collect();
+        // A word that lasts longer than a second was stretched over the noise or silence before it.
+        let words: Vec<(f64, f64)> = words.into_iter().filter(|(start, end)| end - start <= 1.0).collect();
         if words.len() > 1 {
             for piece in heard.iter_mut().filter(|p| clap && p.kind != "speech" && !["singing", "a song with drums and instruments"].contains(&p.label)) {
                 let spoken: f64 = words.iter().map(|(start, end)| (end.min(piece.end) - start.max(piece.start)).max(0.0)).sum();
