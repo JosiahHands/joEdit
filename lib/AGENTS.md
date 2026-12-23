@@ -138,7 +138,7 @@ A 16 second ad, from the one sentence "make an ad for my bakery that opens at 5a
 ```
 | Shot field | Meaning |
 |---|---|
-| `id`, `beat`, `see` | its name in files and commands; its job; what a stranger can say after one look (the review compares against it) |
+| `id`, `beat`, `see` | its name in files and commands (letters, digits and dashes, no two alike); its job; what a stranger can say after one look (the review compares against it) |
 | `video`, `image`, `canvas`, `html`, `scene3d`, `color`, `from` | what the shot is made of, when it isn't generated: your footage, a picture, your drawing module, a page, a Blender script, a plain card, or another shot's last frame (`"from": "door"`; with an `action` it goes on moving) |
 | `from`, `to`, `speed`, `volume` | with `video`: seconds in the footage, its speed, and how loud its own sound is. On a generated shot, `volume` gives it a sound of its own, made from its `action` |
 | `cast`, `place` | names from the top of the file: joEdit pastes their descriptions word for word and attaches their pictures, so list only what this frame shows (for hands alone, try it without the person and put the sleeves and nails in `start`). For a real person, product or place: `{"is": "...", "picture": "ana.jpg"}` |
@@ -150,10 +150,10 @@ A 16 second ad, from the one sentence "make an ad for my bakery that opens at 5a
 | `events` | what must happen, checked in the finished film: `{"id": "off", "at": 1.2, "expect": "darker"}` (or brighter, changes, moves, still, sound; `region` for a part of the frame). A cue can sound `"at": "off+0.1"` |
 | `text` | words on screen: `{"words", "place", "at", "duration", "size", "weight", "color"}`, or a list of them. `place` is `lower third`, `upper third`, `center`, `left`, `top right` ..., or `[x, y]`, the top left corner as parts of the frame, to stack a big line over a small one |
 | `cut` | how we enter: `cut` (default), `on action`, `match`, `dissolve`, `push`, `whip`, `dip`, or any transition, or your own `.glsl`, as `{"type", "duration"}` |
-| `duration`, `hold` | seconds; stillness you mean, before a payoff (so the checks know it is on purpose). A `line` can lengthen a shot |
+| `duration`, `hold` | seconds; stillness, or black, that you mean inside this shot (so the checks know it is on purpose). A `line` can lengthen a shot |
 | `prompt` | used exactly as written, in place of the prompt joEdit builds: `"..."` for the still, or `{"still", "clip"}`. Words after `Sound:` at the end of `clip` become the shot's own sound |
-| `speaks` | the `line` is said on camera, by the first name in `cast` (with a real person's `picture`, say who agreed in `consent` beside it) |
-| `allow` | a fault you mean, and why: `{"same-length": "a metronome"}`. It stops being reported |
+| `speaks` | the `line` is said on camera, by the name in its `by` (else the first in `cast`). When the face comes from a photo you were given, name the speaker in `by` and put `consent` on that cast entry: who agreed, and when. Without `by`, everyone in the shot's `cast` needs it |
+| `allow` | a fault you mean, and why: `{"same-length": "a metronome"}`. It stops being reported. A review measures the plan its render was made from, so an `allow` or `hold` added later counts from the next `render` |
 | `layers`, `fx` | anything a movie scene can do: `joedit guide movie` |
 
 Two shots that need no AI model, footage and a drawing:
