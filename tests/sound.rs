@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use joedit::areas::sound;
-use joedit::core::shared::{FFMPEG, probe};
+use joedit::core::shared::{AI_MODELS, FFMPEG, LICENCE_CONDITIONS, check_licence, probe};
 use std::fs;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -713,4 +713,97 @@ fn generate_makes_an_effect_from_words() {
     near(duration(&file("door.wav")), 2.0, 0.1);
     assert_eq!(result["seed"], 7);
     assert!(result["hit"].as_f64().unwrap() < 2.0);
+}
+
+#[test]
+fn a_licence_with_conditions_is_asked_once_and_remembered() {
+    // With a stand-in: a test never accepts a real licence.
+    let record = DIR.join("licence-record").join("licences.json");
+    let ask = |accepted: bool| check_licence("stand-in", "Only for tests.", accepted, &record);
+    let error = ask(false).unwrap_err().to_string();
+    assert!(error.contains("Only for tests.") && error.contains("install stand-in --accept-licence"), "{error}");
+    assert!(!record.exists());
+    ask(true).unwrap();
+    ask(false).unwrap();
+    assert!(check_licence("another", "Other terms.", false, &record).is_err(), "one acceptance is not for every model");
+}
+
+#[test]
+fn every_model_that_is_not_freely_licensed_has_its_conditions_written() {
+    for (name, model) in AI_MODELS.iter() {
+        let free = ["MIT", "Apache-2.0", "BSD", "CC0", "CC-BY-4.0"].iter().any(|licence| model.license.starts_with(licence));
+        let asks = LICENCE_CONDITIONS.iter().any(|(n, _)| n == name);
+        assert!(free != asks, "{name} ({}): free {free}, asks {asks}", model.license);
+    }
+    assert!(LICENCE_CONDITIONS.iter().all(|(name, _)| AI_MODELS.contains_key(name)));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_short_effect_is_cut_at_its_hit_and_levelled_after_the_cut() {
+    // The stand-in model makes a second of sound with a quiet hit at 0.5 s. Asked for 0.2 s, that hit is the sound.
+    let home = fake_home("short-effect-home");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.05*sin(2*PI*800*t)*gte(t,0.5)*exp(-12*(t-0.5))':s=48000:d=1", &file("late-hit.wav")]);
+    fake_audio_engine(&home, "sfx", &file("late-hit.wav"), 2, 2);
+    let run = |name: &str, duration: &str| {
+        let made = cli_in(&home, &home, &["sound", "generate", name, "--prompt", "a tap", "--duration", duration, "--model", "sfx"], &[]);
+        assert_eq!(made.code, 0, "{}", made.stderr);
+        let made: serde_json::Value = serde_json::from_str(made.stdout.trim()).unwrap();
+        (made["hit"].as_f64().unwrap(), home.join(name).to_string_lossy().into_owned())
+    };
+    let (hit, short) = run("short.wav", "0.2");
+    near(duration(&short), 0.2, 0.01);
+    near(sound::peak_db(&short).unwrap(), -3.0, 0.3);
+    near(hit, 0.02, 0.011);
+    // A sound as long as the model made it is not cut: its hit stays where it was.
+    let (hit, whole) = run("whole.wav", "1");
+    near(hit, 0.5, 0.02);
+    near(sound::peak_db(&whole).unwrap(), -3.0, 0.3);
+}
+
+// ---------- A voice stays clear ----------
+
+// How loud one tone is in a sound between two times, in dB (0: a full-scale tone).
+fn tone_level(path: &str, hz: f64, from: f64, to: f64) -> f64 {
+    let sound = sound::decode(path, from, Some(to)).unwrap();
+    let step = 2.0 * std::f64::consts::PI * hz / f64::from(sound::RATE);
+    let part = |wave: fn(f64) -> f64| sound[0].iter().enumerate().map(|(n, v)| f64::from(*v) * wave(step * n as f64)).sum::<f64>() * 2.0 / sound[0].len() as f64;
+    20.0 * part(f64::sin).hypot(part(f64::cos)).max(1e-9).log10()
+}
+
+#[test]
+fn music_and_ambience_go_down_as_far_as_a_voice_needs() {
+    // The voice is a 1000 Hz tone in bursts like syllables (0.15 s of every 0.25), from 1.5 to 4.5 s of the mix.
+    let folder = DIR.join("clear-voice");
+    fs::create_dir_all(&folder).unwrap();
+    let at = |name: &str| folder.join(name).to_string_lossy().into_owned();
+    let tone = |name: &str, sound: &str| run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc='{sound}':s=48000:d=7"), &at(name)]);
+    tone("voice.wav", "0.2*sin(2*PI*1000*t)*lt(mod(t,0.25),0.15)*lt(t,3)");
+    tone("quiet-voice.wav", "0.02*sin(2*PI*1000*t)*lt(mod(t,0.25),0.15)*lt(t,3)");
+    tone("music.wav", "0.4*sin(2*PI*500*t)");
+    tone("sea.wav", "0.4*sin(2*PI*700*t)");
+    tone("far-sea.wav", "0.01*sin(2*PI*700*t)");
+    let mix = |name: &str, voice: &str, music: &str, ambience: &str, duck: Option<f64>| {
+        let clip = |file: &str, role: &str| sound::Clip { file: at(file), role: Some(role.into()), ..Default::default() };
+        let mut clips = vec![sound::Clip { at: Some(1.5), ..clip(voice, "voice") }];
+        clips.extend((!music.is_empty()).then(|| clip(music, "music")));
+        clips.extend((!ambience.is_empty()).then(|| clip(ambience, "ambience")));
+        sound::mix_clips(&clips, &at(name), &sound::MixOptions { length: Some(6.5), duck }).unwrap();
+        at(name)
+    };
+    // A syllable (2.53 to 2.63 s) over a bed, and how far that bed went down from where it starts (0.2 to 1 s), in dB.
+    let over = |mixed: &str, bed: f64| tone_level(mixed, 1000.0, 2.53, 2.63) - tone_level(mixed, bed, 2.0, 4.0);
+    let dip = |mixed: &str, bed: f64| tone_level(mixed, bed, 0.2, 1.0) - tone_level(mixed, bed, 2.0, 4.0);
+    for voice in ["voice.wav", "quiet-voice.wav"] {
+        let mixed = mix("all.wav", voice, "music.wav", "sea.wav", None);
+        assert!(over(&mixed, 500.0) > 17.0 && over(&mixed, 700.0) > 17.0, "{voice}: music {} dB and sea {} dB under it", over(&mixed, 500.0), over(&mixed, 700.0));
+        assert!(over(&mixed, 500.0) < 26.0, "{voice}: the music went down more than it needs");
+    }
+    // Ambience that is far under the voice already stays as it is; music always goes down a little.
+    let mixed = mix("far.wav", "voice.wav", "", "far-sea.wav", None);
+    near(dip(&mixed, 700.0), 0.0, 0.3);
+    // An amount that was asked for is exact.
+    let mixed = mix("exact.wav", "quiet-voice.wav", "music.wav", "", Some(6.0));
+    near(dip(&mixed, 500.0), 6.0, 0.3);
+    near(tone_level(&mixed, 1000.0, 2.53, 2.63), 20.0 * 0.02f64.log10(), 0.3);
 }

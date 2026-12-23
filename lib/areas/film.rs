@@ -2007,7 +2007,7 @@ impl Project {
                 }
             };
             let file = self.long_enough(&file, to - from)?;
-            tracks.push(json!({ "file": file, "at": round_to(from, 3), "duration": round_to(to - from, 3), "volume": volume, "role": "effect", "fadeIn": if from > 0.0 { 0.4 } else { 0.05 }, "fadeOut": 0.4 }));
+            tracks.push(json!({ "file": file, "at": round_to(from, 3), "duration": round_to(to - from, 3), "volume": volume, "role": "ambience", "fadeIn": if from > 0.0 { 0.4 } else { 0.05 }, "fadeOut": 0.4 }));
         }
         Ok((tracks, faults))
     }

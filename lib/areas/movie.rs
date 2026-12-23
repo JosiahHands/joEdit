@@ -255,7 +255,7 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duck: Option<bool>, // turn down automatically while people speak (for music)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>, // voice (default: music ducks under it) or effect (it does not, and captions skip it)
+    pub role: Option<String>, // voice (default: music ducks under it), ambience (a place's own sound: stays under voices) or effect; captions skip the last two
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pan: Option<f64>, // -1 (left) .. 1 (right)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,6 +334,30 @@ pub struct Voiceover {
     pub volume: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>, // how to say it ("warm, unhurried"): the expressive voice
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>, // auto (default), kokoro, expressive or say
+}
+
+impl Voiceover {
+    fn options(&self) -> voice::SpeakOptions {
+        voice::SpeakOptions { voice: self.voice.clone(), speed: self.speed, style: self.style.clone(), engine: self.engine.clone(), ..Default::default() }
+    }
+
+    // Everything that changes its sound. Style and engine only when they do something, so a voice-over made before
+    // they existed is still found in the cache; the engine is the one that speaks here, so a voice installed later is used.
+    fn recipe(&self) -> Result<Value> {
+        let mut recipe = json!({ "text": self.text, "voice": self.voice, "speed": self.speed });
+        if let Some(style) = &self.style {
+            recipe["style"] = json!(style);
+        }
+        let (engine, ..) = voice::choose_engine(&self.text, &self.options())?;
+        if engine != "kokoro" {
+            recipe["engine"] = json!(engine);
+        }
+        Ok(recipe)
+    }
 }
 
 /// An AI song for the music (song pack).
@@ -1111,8 +1135,8 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
             check.error(format!("{place}: unknown reverb \"{}\". Rooms: {}.", shown(track.get("reverb")), sound::room_names().join(", ")));
         }
         check.sound_settings(&place, track);
-        if track.get("role").is_some_and(|role| !["voice", "effect"].iter().any(|known| role == known)) {
-            check.error(format!("{place}: role is \"voice\" (music ducks under it) or \"effect\" (it does not)."));
+        if track.get("role").is_some_and(|role| !["voice", "ambience", "effect"].iter().any(|known| role == known)) {
+            check.error(format!("{place}: role is \"voice\" (music and ambience go down under it), \"ambience\" (a place's own sound) or \"effect\" (a sound that keeps its level); music is \"duck\": true."));
         }
         check.number(&place, track, "duration", |d| d >= 0.01, "is seconds of the file to play (from \"from\"), 0.01 or more");
         if track.get("duration").is_some() && track.get("to").is_some() {
@@ -1158,8 +1182,15 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
         if !truthy(voiceover.get("text")) {
             check.error("voiceover: add \"text\" (the words to speak).");
         }
-        if truthy(voiceover.get("voice")) && voiceover["voice"].as_str().and_then(voice::voice).is_none() {
-            check.error(format!("voiceover: unknown voice \"{}\". See: {CLI} voice voices", shown(voiceover.get("voice"))));
+        let words = |key: &str| voiceover.get(key).and_then(Value::as_str).map(str::to_string);
+        for key in ["voice", "style", "engine"] {
+            if truthy(voiceover.get(key)) && words(key).is_none() {
+                check.error(format!("voiceover: \"{key}\" is text, not {}.", shown(voiceover.get(key))));
+            }
+        }
+        let options = voice::SpeakOptions { voice: words("voice"), style: words("style"), engine: words("engine"), ..Default::default() };
+        if let Err(error) = voice::choose_engine(&words("text").unwrap_or_default(), &options) {
+            check.error(format!("voiceover: {error}"));
         }
         if truthy(voiceover.get("reverb")) && voiceover["reverb"].as_str().and_then(sound::room).is_none() {
             check.error(format!("voiceover: unknown reverb \"{}\". Rooms: {}.", shown(voiceover.get("reverb")), sound::room_names().join(", ")));
@@ -2183,9 +2214,9 @@ fn input_args(files: &[String]) -> Vec<String> {
     files.iter().flat_map(|file| strings!["-i", file]).collect()
 }
 
-// Audio tracks that are speech (not music, which ducks): captions listen to these and the scenes.
+// Audio tracks that can be speech (not music, ambience or an effect): captions listen to these and the scenes.
 fn speech_tracks(movie: &Movie) -> Vec<Track> {
-    movie.audio.iter().flatten().filter(|track| track.duck != Some(true) && track.role.as_deref() != Some("effect")).cloned().collect()
+    movie.audio.iter().flatten().filter(|track| track.duck != Some(true) && !matches!(track.role.as_deref(), Some("effect" | "ambience"))).cloned().collect()
 }
 
 // Captions are on: true or settings (false is off).
@@ -2213,6 +2244,14 @@ fn picture_key(movie: &Movie, segments: &[String], lengths: &[f64], ctx: &Ctx) -
     }
     // Captions come from a transcript, the voice-over, or what is said in the scenes and speech tracks.
     let captions = if captions_on(movie) {
+        let voiceover = match &movie.voiceover {
+            Some(v) => {
+                let mut recipe = v.recipe()?;
+                recipe["at"] = json!(v.at);
+                recipe
+            }
+            None => Value::Null,
+        };
         let mut speech = Vec::new();
         for track in speech_tracks(movie) {
             let mut value = json!(track);
@@ -2222,7 +2261,7 @@ fn picture_key(movie: &Movie, segments: &[String], lengths: &[f64], ctx: &Ctx) -
         json!({
             "options": movie.captions,
             "transcript": stat(&caption_settings(movie).transcript)?,
-            "voiceover": movie.voiceover.as_ref().map(|v| json!({ "text": v.text, "voice": v.voice, "speed": v.speed, "at": v.at })),
+            "voiceover": voiceover,
             "speech": speech,
         })
     } else {
@@ -2258,7 +2297,7 @@ fn track_end(track: &Track, base: &str) -> Result<f64> {
     Ok(track.at.unwrap_or(0.0) + to - track.from.unwrap_or(0.0))
 }
 
-fn track_clip(track: &Track, file: String, role: &str) -> Clip {
+fn track_clip(track: &Track, file: String, role: Option<&str>) -> Clip {
     Clip {
         file,
         at: track.at,
@@ -2270,7 +2309,7 @@ fn track_clip(track: &Track, file: String, role: &str) -> Clip {
         repeat: track.repeat,
         pan: track.pan,
         reverb: track.reverb.clone(),
-        role: Some(role.into()),
+        role: role.map(str::to_string),
     }
 }
 
@@ -2309,7 +2348,7 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
     if !Path::new(&transcript).exists() {
         let speech = ctx.temp_file("speech.wav");
         let mut clips = vec![Clip { file: scene_sound.to_string(), role: Some("voice".into()), ..Clip::default() }];
-        clips.extend(tracks.iter().map(|track| track_clip(track, path_from(&ctx.base, &track.file), "voice")));
+        clips.extend(tracks.iter().map(|track| track_clip(track, path_from(&ctx.base, &track.file), Some("voice"))));
         sound::mix_clips(&clips, &speech, &MixOptions { length: Some(length), duck: None })?;
         // With speakers, the voices are also told apart.
         let partial = ctx.temp_file("words.json");
@@ -2485,23 +2524,6 @@ fn finish_picture(movie: &Movie, joined: &Joined, output: &str, length: f64, len
     }
 }
 
-// Speech has many short quiet moments between syllables and words; music, wind and traffic flow on. Of every
-// second, the share of 20 ms moments under half the second's average level: speech is about 0.3 to 0.5, music
-// and steady noise 0 to 0.15.
-fn quiet_share(samples: &[f32]) -> Option<f64> {
-    const STEP: usize = 320; // 20 ms at 16 kHz
-    let levels: Vec<f64> = samples.chunks_exact(STEP).map(|c| (c.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / STEP as f64).sqrt()).collect();
-    let shares: Vec<f64> = levels
-        .windows(50)
-        .step_by(25)
-        .filter_map(|second| {
-            let mean = second.iter().sum::<f64>() / 50.0;
-            (mean >= 0.003).then(|| second.iter().filter(|l| **l < 0.5 * mean).count() as f64 / 50.0)
-        })
-        .collect();
-    (!shares.is_empty()).then(|| shares.iter().sum::<f64>() / shares.len() as f64)
-}
-
 // Which scenes have people speaking in their own sound (so music ducks under them): `speech` when the scene says,
 // else measured. Scenes without sound of their own never speak.
 fn speaking_scenes(movie: &Movie, lengths: &[f64], scene_sound: &str) -> Result<Vec<bool>> {
@@ -2519,7 +2541,7 @@ fn speaking_scenes(movie: &Movie, lengths: &[f64], scene_sound: &str) -> Result<
                 }
                 let all = samples.as_deref().unwrap_or_default();
                 let part = |t: f64| ((t * 16000.0) as usize).min(all.len());
-                quiet_share(&all[part(starts[n])..part(starts[n] + lengths[n])]).is_some_and(|share| share >= 0.2)
+                sound::quiet_share(&all[part(starts[n])..part(starts[n] + lengths[n])], 16000).is_some_and(|share| share >= sound::SPEECH_SHARE)
             }
         };
         speaking.push(says);
@@ -2528,9 +2550,9 @@ fn speaking_scenes(movie: &Movie, lengths: &[f64], scene_sound: &str) -> Result<
 }
 
 // The scenes' own sound as mixer clips: stretches where people speak are "voice" (music ducks under them), the rest
-// (B-roll wind, traffic, a band playing) is "effect" and leaves the music alone. Neighbouring parts overlap by 20 ms
-// with crossfades, so the sound flows on without a click.
-fn scene_sound_clips(movie: &Movie, lengths: &[f64], scene_sound: &str, length: f64) -> Result<Vec<Clip>> {
+// (B-roll wind, traffic, a band playing) has the role given as `rest` and leaves the music alone. Neighbouring parts
+// overlap by 20 ms with crossfades, so the sound flows on without a click.
+fn scene_sound_clips(movie: &Movie, lengths: &[f64], scene_sound: &str, length: f64, rest: &str) -> Result<Vec<Clip>> {
     let speaking = speaking_scenes(movie, lengths, scene_sound)?;
     let starts = scene_starts(movie, lengths);
     // Runs of scenes that speak (or not), split in the middle of the transition between them.
@@ -2546,7 +2568,7 @@ fn scene_sound_clips(movie: &Movie, lengths: &[f64], scene_sound: &str, length: 
             None => parts.push((0.0, length, *says)),
         }
     }
-    let role = |says: bool| Some(if says { "voice" } else { "effect" }.to_string());
+    let role = |says: bool| Some(if says { "voice" } else { rest }.to_string());
     if parts.len() == 1 {
         return Ok(vec![Clip { file: scene_sound.to_string(), role: role(parts[0].2), ..Clip::default() }]);
     }
@@ -2572,24 +2594,32 @@ fn scene_sound_clips(movie: &Movie, lengths: &[f64], scene_sound: &str, length: 
         .collect())
 }
 
-// Mix the scene sound with music, voice-over and sound effects (Web Audio), then make it -14 LUFS (unless the
-// movie keeps its mix as given). Music (duck: true) dips a moment before anyone speaks, in the scenes or the
-// voice-over, and comes back after; with nothing to duck, the scenes' speech is not looked for.
+// Mix the scene sound with music, voice-over and sound effects (Web Audio), then make it -14 LUFS. While people speak,
+// in the scenes or on a track, music, ambience and the sound of scenes nobody speaks in stay clearly under them (see
+// sound::mix_clips). A movie that keeps its mix as given gets only what it asks for: music with "duck": true dips by 12 dB.
 fn mix_sound(movie: &Movie, tracks: &[Track], lengths: &[f64], scene_sound: &str, length: f64, output: &str, ctx: &Ctx) -> Result<()> {
-    let mut clips = if tracks.iter().any(|track| track.duck == Some(true)) {
-        scene_sound_clips(movie, lengths, scene_sound, length)?
+    let ducks = |track: &Track| track.duck == Some(true);
+    let ambience = if ctx.as_given { "effect" } else { "ambience" };
+    let role = |track: &Track| match track.role.as_deref() {
+        _ if ducks(track) => Some("music"),
+        Some("ambience") => Some(ambience),
+        role => role.map(|role| if role == "voice" { "voice" } else { "effect" }),
+    };
+    // With nothing to go down under a voice, or no voice to go down for, nobody listens for speech in the scenes.
+    let matters = |track: &Track| ducks(track) || !ctx.as_given && role(track) != Some("effect");
+    let mut clips = if tracks.iter().any(matters) {
+        scene_sound_clips(movie, lengths, scene_sound, length, ambience)?
     } else {
         vec![Clip { file: scene_sound.to_string(), ..Clip::default() }]
     };
     for track in tracks {
-        let role = if track.duck == Some(true) { "music" } else { track.role.as_deref().unwrap_or("voice") };
-        clips.push(track_clip(track, path_from(&ctx.base, &track.file), role));
+        clips.push(track_clip(track, path_from(&ctx.base, &track.file), role(track)));
     }
     for effect in movie.sfx.iter().flatten() {
         clips.push(Clip { file: sfx_file(effect, ctx)?, at: Some(effect.at.max(0.0)), volume: Some(effect.volume.unwrap_or(0.8)), role: Some("effect".into()), ..Clip::default() });
     }
     if ctx.as_given {
-        sound::mix_clips(&clips, output, &MixOptions { length: Some(length), duck: None })?;
+        sound::mix_clips(&clips, output, &MixOptions { length: Some(length), duck: Some(12.0) })?;
         return Ok(());
     }
     let raw = ctx.temp_file("mix.wav");
@@ -2676,19 +2706,26 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
 struct Spoken {
     file: String,
     words: Vec<CaptionWord>,
+    warnings: Vec<String>, // what the voice could not do
 }
 
 // Speak the voice-over (cached like scenes).
 fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
-    let key = fingerprint(json_text(&json!({ "text": spec.text, "voice": spec.voice, "speed": spec.speed })));
+    let key = fingerprint(json_text(&spec.recipe()?));
     let file = ctx.cache_file(&format!("voice-{key}.wav"));
     let words_file = ctx.cache_file(&format!("voice-{key}.json"));
     if !Path::new(&file).exists() || !Path::new(&words_file).exists() {
-        let options = voice::SpeakOptions { voice: spec.voice.clone(), speed: spec.speed, words: Some(words_file.clone()), ..Default::default() };
-        voice::speak(&file, &spec.text, &options)?;
+        let made = voice::speak(&file, &spec.text, &voice::SpeakOptions { words: Some(words_file.clone()), ..spec.options() })?;
+        // Kept with the words, so a render from the cache says it too.
+        if let Some(warnings) = made.get("warnings") {
+            let mut words = read_json(&words_file)?;
+            words["warnings"] = warnings.clone();
+            write_json_file(&words_file, &words)?;
+        }
     }
-    let words = read_json(&words_file)?.get("words").cloned().unwrap_or(json!([]));
-    Ok(Spoken { file, words: serde_json::from_value(words)? })
+    let made = read_json(&words_file)?;
+    let list = |key: &str| made.get(key).cloned().unwrap_or(json!([]));
+    Ok(Spoken { file, words: serde_json::from_value(list("words"))?, warnings: serde_json::from_value(list("warnings"))? })
 }
 
 type SceneResult = Result<(String, bool)>;
@@ -2937,10 +2974,12 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         // 3. The sound (on a helper thread) while the picture is finished here (this thread owns the GPU): the scenes'
         // own sound with the music, voice-over and sound effects.
         let mut tracks = movie.audio.clone().unwrap_or_default();
+        // Between the words, music at 0.8 would be louder than a voice.
+        let voiced = movie.voiceover.is_some() || tracks.iter().any(|track| track.role.as_deref() == Some("voice"));
         if let (Some(backing), Some(m)) = (&backing, &movie.music) {
             tracks.push(Track {
                 file: backing.file.clone(),
-                volume: Some(m.volume.unwrap_or(0.8)),
+                volume: Some(m.volume.unwrap_or(if voiced && !ctx.as_given { 0.4 } else { 0.8 })),
                 duck: Some(m.duck.unwrap_or(!ctx.as_given)),
                 repeat: m.repeat,
                 fade_in: m.fade_in,
@@ -2949,10 +2988,11 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
             });
         }
         if let (Some(spoken), Some(v)) = (&spoken, &movie.voiceover) {
-            tracks.push(Track { file: spoken.file.clone(), at: Some(v.at.unwrap_or(0.0)), volume: Some(v.volume.unwrap_or(1.0)), reverb: v.reverb.clone(), ..Track::default() });
+            tracks.push(Track { file: spoken.file.clone(), at: Some(v.at.unwrap_or(0.0)), volume: Some(v.volume.unwrap_or(1.0)), reverb: v.reverb.clone(), role: Some("voice".into()), ..Track::default() });
         }
         let mixed = ctx.temp_file("mix-final.wav");
         let mut warnings = left_out;
+        warnings.extend(spoken.iter().flat_map(|spoken| spoken.warnings.iter().map(|warning| format!("voiceover: {warning}"))));
         let (mixing, moments) = std::thread::scope(|scope| -> Result<(Result<()>, Result<Option<PictureMoments>>)> {
             let mixer = std::thread::Builder::new().stack_size(16 << 20);
             let mixing = mixer.spawn_scoped(scope, || mix_sound(&movie, &tracks, &lengths, &scene_sound, length, &mixed, &ctx))?;
