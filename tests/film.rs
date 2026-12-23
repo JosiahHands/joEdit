@@ -349,6 +349,45 @@ fn pick_takes_the_agents_own_files_and_asks_why() {
     assert_eq!(answer["withoutAPicture"]["install"], "joedit install image");
 }
 
+#[test]
+fn a_file_of_a_lost_record_is_taken_up_and_never_overwritten() {
+    let folder = film_folder("film-lost-record", &bakery());
+    let engines = studio();
+    draw(&file("mine.png"), 11, 320, 180);
+    film::pick(&folder, "slap", &file("mine.png"), "mine", &engines).unwrap();
+    let kept = fs::read(at(&folder, "stills/slap-1.png")).unwrap();
+    // joEdit's own advice for a broken record: move it away, the takes stay.
+    fs::remove_file(at(&folder, "state.json")).unwrap();
+    let picked = value(film::pick(&folder, "slap", "stills/slap-1.png", "still mine", &engines).unwrap());
+    assert_eq!(picked["picked"], "still-1");
+    assert_eq!(fs::read(at(&folder, "stills/slap-1.png")).unwrap(), kept);
+    // Without a record, new takes are numbered after the files that are there: given ones and made ones.
+    fs::remove_file(at(&folder, "state.json")).unwrap();
+    draw(&file("other.png"), 12, 320, 180);
+    assert_eq!(value(film::pick(&folder, "slap", &file("other.png"), "another", &engines).unwrap())["picked"], "still-2");
+    fs::remove_file(at(&folder, "state.json")).unwrap();
+    let made = value(film::stills(&folder, &["slap".into()], 1, &engines).unwrap());
+    assert_eq!(made["made"][0]["take"], "still-3");
+    assert_eq!(fs::read(at(&folder, "stills/slap-1.png")).unwrap(), kept);
+    // Another shot's file is copied under this shot's name.
+    assert_eq!(value(film::pick(&folder, "fire", "stills/slap-1.png", "the same table", &engines).unwrap())["file"], at(&dunce::canonicalize(&folder).unwrap().to_string_lossy(), "stills/fire-1.png"));
+}
+
+#[test]
+fn cast_members_with_names_alike_have_their_own_pictures() {
+    let mut film = bakery();
+    film["cast"] = json!({ "a b": "a tall man", "a-b": "a short woman", "A b": "a boy", "con": "a dog" });
+    film["shots"][0]["cast"] = json!(["a b", "a-b"]);
+    film["shots"][2]["cast"] = json!(["A b", "con"]);
+    let folder = film_folder("film-names", &film);
+    film::stills(&folder, &["slap".into(), "door".into()], 1, &studio()).unwrap();
+    let mut files: Vec<String> = state(&folder)["references"].as_object().unwrap().values().map(|made| made["file"].as_str().unwrap().to_lowercase()).collect();
+    files.sort();
+    files.dedup();
+    assert_eq!(files.len(), 4, "{files:?}");
+    assert!(!files.contains(&"refs/con.png".into()), "Windows keeps that name for itself");
+}
+
 // ---------- render and review ----------
 
 const LAMP: &str = r##"

@@ -2468,6 +2468,15 @@ fn still_recipe(film: &Film, shot: &Shot) -> String {
     fingerprint(&json!([still_prompt(film, shot, &[]), film.shape, shot.depth, shot.cast.iter().filter_map(|c| film.cast.get(c)?.full().picture).collect::<Vec<_>>()]))
 }
 
+fn takes_folder(clip: bool) -> &'static str {
+    if clip { "clips" } else { "stills" }
+}
+
+// The take a file in stills/ or clips/ is, by its name: "slap-2.png" is take 2 of "slap".
+fn take_number(id: &str, file: &str) -> Option<u32> {
+    file.to_lowercase().strip_prefix(&id.to_lowercase())?.strip_prefix('-')?.split_once('.')?.0.parse().ok()
+}
+
 impl Project {
     fn clip_recipe(&self, shot: &Shot) -> String {
         let still = self.take(&shot.id, false).map(|t| t.file.clone());
@@ -2490,9 +2499,41 @@ impl Project {
         takes.iter().filter(|t| (t.recipe == recipe || t.recipe == "given") && Path::new(&self.path(&t.file)).is_file()).collect()
     }
 
+    // The number of a new take: after every take in the record and every file there (the record can be moved away).
     fn next_take(&self, id: &str, clip: bool) -> u32 {
         let takes = self.state.shots.get(id).map(|s| if clip { &s.clips } else { &s.stills });
-        takes.into_iter().flatten().map(|t| t.take).max().unwrap_or(0) + 1
+        let files = fs::read_dir(self.path(takes_folder(clip))).into_iter().flatten().flatten();
+        let numbers = files.filter_map(|file| take_number(id, &file.file_name().to_string_lossy()));
+        takes.into_iter().flatten().map(|t| t.take).chain(numbers).max().unwrap_or(0).saturating_add(1)
+    }
+
+    // The agent's own file as a take: a copy, never over another file. One that is already in the takes' folder under
+    // the shot's name (its record was moved away) stays where it is.
+    fn add_take(&self, id: &str, given: &str, clip: bool) -> Result<(u32, String)> {
+        let folder = takes_folder(clip);
+        fs::create_dir_all(self.path(folder))?;
+        let real = dunce::canonicalize(given)?;
+        let name = real.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let takes = self.state.shots.get(id).map(|s| if clip { &s.clips } else { &s.stills });
+        let recorded = |number: u32| takes.into_iter().flatten().any(|t| t.take == number);
+        if real.parent() == dunce::canonicalize(self.path(folder)).ok().as_deref()
+            && let Some(number) = take_number(id, &name).filter(|number| !recorded(*number))
+        {
+            return Ok((number, format!("{folder}/{name}")));
+        }
+        loop {
+            let number = self.next_take(id, clip);
+            let name = format!("{folder}/{id}-{number}.{}", extension(given));
+            let mut copy = match fs::File::create_new(self.path(&name)) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue, // another job was faster
+                file => file.with_context(|| format!("Could not write {name}"))?,
+            };
+            if let Err(error) = fs::File::open(given).and_then(|mut from| std::io::copy(&mut from, &mut copy)) {
+                let _ = fs::remove_file(self.path(&name));
+                bail!("Could not copy {given}: {error}");
+            }
+            return Ok((number, name));
+        }
     }
 
     // The still that shows what a place looks like: the real picture of it, or the first approved still there.
@@ -2660,8 +2701,9 @@ impl Project {
         if let Some(made) = self.state.references.get(name).filter(|made| made.recipe == recipe && Path::new(&self.path(&made.file)).is_file()) {
             return Ok(Some(made.file.clone()));
         }
-        let safe: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-        let file = format!("refs/{safe}.png");
+        // The name, and a mark of its exact spelling: "a b" and "a-b", or "Ana" and "ana", are two people.
+        let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).take(32).collect();
+        let file = format!("refs/{safe}-{}.png", &fingerprint(&json!(name))[..6]);
         make_folder(&self.path(&file))?;
         job_progress(&format!("film: a reference picture of the {name}"));
         (engines.picture)(&self.path(&file), &Generate { prompt, width: Some(1024.0), height: Some(1024.0), seed: Some(f64::from(seed_of(&recipe, 1))), ..Default::default() })?;
@@ -3026,10 +3068,7 @@ pub fn pick(folder: &str, id: &str, take: &str, why: &str, engines: &Engines) ->
                 bail!("{take} has no picture.");
             }
             let clip = details.duration > 0.1 && !has_extension(&given, &["png", "jpg", "jpeg", "webp", "avif", "heic", "tif", "tiff", "bmp", "svg", "gif"]);
-            let number = project.next_take(id, clip);
-            let name = format!("{}/{id}-{number}.{}", if clip { "clips" } else { "stills" }, extension(&given));
-            make_folder(&project.path(&name))?;
-            fs::copy(&given, project.path(&name))?;
+            let (number, name) = project.add_take(id, &given, clip)?;
             let given = Take { take: number, file: name, recipe: "given".into(), engine: "yours".into(), duration: if clip { look::picture_length(&given) } else { 0.0 }, made: iso_now(), ..Default::default() };
             project.change(|state| {
                 let shot = state.shots.entry(id.to_string()).or_default();
