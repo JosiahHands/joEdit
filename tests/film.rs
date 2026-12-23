@@ -487,7 +487,7 @@ fn only_a_drawn_film_gets_the_drawn_finish() {
         },
         ..studio()
     };
-    for (name, medium, finish) in [("photographed", "35mm film photograph", "default"), ("drawn", "ink and watercolour illustration", "fast")] {
+    for (name, medium, finish) in [("photographed", "35mm film photograph, flat grey light", "default"), ("drawn", "ink and watercolour illustration", "fast")] {
         let mut film = bakery();
         film["look"]["medium"] = json!(medium);
         let folder = film_folder(&format!("film-{name}"), &film);

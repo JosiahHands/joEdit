@@ -1841,7 +1841,7 @@ fn still_prompt(film: &Film, shot: &Shot, refs: &[String]) -> String {
     if !framing.is_empty() {
         prompt += &sentence(&format!("{} shot", framing.join(", ")).replace("wide shot shot", "wide shot"));
     }
-    if is_overhead(shot) && phrase_in(&film.look.medium, DRAWN).is_none() {
+    if is_overhead(shot) && !is_drawn(film) {
         prompt.insert_str(0, "Aerial top-down photograph, looking straight down at the ground, no horizon. "); // "overhead" alone gives a high angle
     }
     prompt += &sentence(&shot.see);
@@ -2254,6 +2254,12 @@ struct Compiled {
 }
 
 const DRAWN: &[&str] = &["illustration", "drawing", "drawn", "cut-paper", "cut paper", "flat", "vector", "cartoon", "anime", "animation", "print", "linocut", "sketch", "graphic", "pixel art", "painting", "watercolour", "watercolor"];
+const FILMED: &[&str] = &["photo", "35mm", "16mm", "8mm", "65mm", "70mm", "film stock", "footage", "documentary", "camcorder", "live action"];
+
+// A drawn look, not a photographed one: "35mm photograph, flat light" and "a silver print, photographed" are filmed.
+fn is_drawn(film: &Film) -> bool {
+    phrase_in(&film.look.medium, DRAWN).is_some() && phrase_in(&film.look.medium, FILMED).is_none()
+}
 
 // The move a still gets: the shot's own. photo: a still that stands in for a clip, from a film that looks photographed:
 // it gets a 3D move from the picture's depth. Drawings tear apart in one (thin shapes split), so everything else moves
@@ -2444,7 +2450,7 @@ impl Project {
         }
         if let Some((take, unchosen)) = self.shown(&shot.id, false) {
             scene["image"] = json!(take.file);
-            scene["motion"] = json!(still_motion(&shot.camera, true, phrase_in(&film.look.medium, DRAWN).is_none(), gpu));
+            scene["motion"] = json!(still_motion(&shot.camera, true, !is_drawn(film), gpu));
             if unchosen {
                 faults.push(not_chosen(&self.folder, shot, "still", take));
             }
@@ -2690,7 +2696,6 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
 
 const STILL_LIMIT: usize = 4; // two takes, and one more pair
 const CLIP_LIMIT: usize = 2;
-
 
 // Where the film starts in a shot's clip. A little is left out when there is room: first frames are a clip's weakest.
 // Not when it carries on from another shot, or when the lips must fit the line.
@@ -3281,7 +3286,7 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
                     height: Some(f64::from(time.height)),
                     seed: Some(f64::from(seed)),
                     // This upscaler was trained on animation: right for a drawn film, ink lines on a photographed one.
-                    upscale: phrase_in(&film.look.medium, DRAWN).map(|_| "fast".into()),
+                    upscale: is_drawn(&film).then(|| "fast".into()),
                     ..Default::default()
                 };
                 (engines.video)(&file, &options).with_context(failed)?;
