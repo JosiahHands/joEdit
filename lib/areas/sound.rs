@@ -2289,6 +2289,22 @@ pub fn repeat(input: &str, output: &str, times: f64) -> Result<()> {
     ffmpeg(&strings!["-stream_loop", times - 1.0, "-i", input, output])
 }
 
+/// Make a steady sound (waves, wind, a room) last `seconds` by repeating it. Each repeat melts into the next, so no seam is heard.
+pub fn lengthen(input: &str, output: &str, seconds: f64) -> Result<()> {
+    let length = info(input)?.duration;
+    let melt = (length / 4.0).min(2.0);
+    let copies = ((seconds - melt) / (length - melt)).ceil().max(1.0) as usize;
+    let labels: String = (0..copies).map(|n| format!("[copy{n}]")).collect();
+    let mut graph = format!("[0:a]asplit={copies}{labels}");
+    let mut last = "copy0".to_string();
+    for n in 1..copies {
+        graph += &format!(";[{last}][copy{n}]acrossfade=d={melt}:c1=qsin:c2=qsin[joined{n}]");
+        last = format!("joined{n}");
+    }
+    graph += &format!(";[{last}]atrim=0:{seconds},afade=t=out:st={}:d=0.05[out]", (seconds - 0.05).max(0.0)); // (a cut would click)
+    ffmpeg(&strings!["-i", input, "-filter_complex", graph, "-map", "[out]", "-ar", RATE, output])
+}
+
 /// Play sounds one after another.
 pub fn concat(inputs: &[String], output: &str) -> Result<()> {
     if inputs.len() < 2 {
@@ -2417,6 +2433,11 @@ pub fn can_generate() -> Value {
         "install": format!("{CLI} install sfx"),
         "secondsPerItem": found.map(|name| seconds_last_time(&format!("sound {name}"))),
     })
+}
+
+/// The longest sound `generate` makes here in one go, in seconds (`lengthen` makes a longer one of it).
+pub fn longest_generated() -> f64 {
+    SOUND_MODELS.iter().filter(|(name, ..)| is_model_installed(name)).map(|(.., longest)| *longest).fold(SOUND_MODELS[0].2, f64::max)
 }
 
 /// Make a sound effect or an ambience from a description. Its loudest moment is at -3 dB, like `sfx`.

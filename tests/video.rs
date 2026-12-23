@@ -454,6 +454,21 @@ fn interpolate_raises_the_frame_rate() {
 }
 
 #[test]
+fn interpolate_keeps_the_whole_clip_to_its_last_frame() {
+    // As the 14B video model makes them: 81 frames at 16 a second, here grey with a white last one.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=gray:size=160x96:rate=16,drawbox=c=white:t=fill:enable='eq(n,80)'",
+        "-frames:v", "81", "-pix_fmt", "yuv420p", &file("sixteen.mp4"),
+    ]);
+    ok_json(&["video", "interpolate", &file("sixteen.mp4"), &file("twentyfour.mp4"), "--fps", "24", "--method", "motion"]);
+    let made = info(&file("twentyfour.mp4"));
+    near(made.duration, 122.0 / 24.0, 0.001); // 81/16 s is 121.5 frames
+    frame_at(&file("twentyfour.mp4"), 5.0, &file("last-frame.png"));
+    let pixels = rgba(&file("last-frame.png"), None);
+    assert!(pixels[0] > 240, "the last frame is lost: {:?}", &pixels[..4]);
+}
+
+#[test]
 fn interpolate_with_ai_keeps_the_length_and_the_sound() {
     if !has_asset("interpolator") {
         return skip("interpolator asset not installed");
