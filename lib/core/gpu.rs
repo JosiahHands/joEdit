@@ -569,8 +569,15 @@ pub struct Reader {
     numbers: wgpu::Buffer,
     packed: wgpu::Buffer,
     free: Vec<wgpu::Buffer>,
-    coming: VecDeque<(wgpu::Buffer, wgpu::SubmissionIndex, Receiver<Result<(), wgpu::BufferAsyncError>>)>,
+    coming: VecDeque<Coming>,
     spare: Vec<Vec<u8>>,
+}
+
+// A frame on its way: where it lands, the work it waits for, and word that it can be read.
+struct Coming {
+    buffer: wgpu::Buffer,
+    sent: wgpu::SubmissionIndex,
+    told: Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
 impl Reader {
@@ -623,13 +630,13 @@ impl Reader {
         buffer.map_async(wgpu::MapMode::Read, .., move |result| {
             let _ = tell.send(result);
         });
-        self.coming.push_back((buffer, sent, told));
+        self.coming.push_back(Coming { buffer, sent, told });
         Ok(done)
     }
 
     /// The oldest frame still on its way (waits for it). None when there is none.
     pub fn last(&mut self) -> Result<Option<Vec<u8>>> {
-        let Some((buffer, sent, told)) = self.coming.pop_front() else { return Ok(None) };
+        let Some(Coming { buffer, sent, told }) = self.coming.pop_front() else { return Ok(None) };
         let gpu = gpu()?;
         gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(sent), timeout: None }).map_err(|error| anyhow!("The graphics chip did not finish a frame: {error}"))?;
         trouble()?;
@@ -891,6 +898,51 @@ struct Number {
     count: usize,
 }
 
+// GLSL may give a global variable its value from a uniform ("float quick = clamp(speed, 0.2, 1.0);" outside every
+// function), which naga reads but gets wrong. So those values are set at the start of main instead.
+// Answers the code with plain declarations (and without comments, lines kept), and the statements for main.
+fn globals_set(code: &str) -> (String, String) {
+    static COMMENT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)/\*.*?\*/|//[^\n]*").expect("comment pattern"));
+    static GLOBAL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)^(\s*(?:highp\s+|mediump\s+|lowp\s+)?(?:float|int|uint|bool|[iub]?vec[234]|mat[234])\s+)(\w+\s*=.*)$").expect("global pattern"));
+    let code = COMMENT.replace_all(code, |found: &regex::Captures| format!(" {}", "\n".repeat(found[0].matches('\n').count())));
+    let (mut plain, mut first, mut statement, mut depth) = (String::new(), String::new(), String::new(), 0i32);
+    for line in code.split_inclusive('\n') {
+        if line.trim_start().starts_with('#') {
+            plain += &std::mem::take(&mut statement);
+            plain += line;
+            continue;
+        }
+        for c in line.chars() {
+            depth += match c {
+                '{' | '(' | '[' => 1,
+                '}' | ')' | ']' => -1,
+                _ => 0,
+            };
+            if c == ';'
+                && depth == 0
+                && let Some(global) = GLOBAL.captures(&statement)
+            {
+                // "float a = 1.0, b = 2.0": cut at the commas between them, not at those inside brackets.
+                let (mut parts, mut inside) = (vec![String::new()], 0);
+                for c in global[2].chars() {
+                    inside += i32::from(c == '(' || c == '[') - i32::from(c == ')' || c == ']');
+                    if c == ',' && inside == 0 { parts.push(String::new()) } else { parts.last_mut().expect("one part").push(c) }
+                }
+                let names: Vec<&str> = parts.iter().map(|part| part.split('=').next().unwrap_or("").trim()).collect();
+                first += &parts.iter().filter(|part| part.contains('=')).map(|part| format!("{}; ", part.trim().replace('\n', " "))).collect::<String>();
+                plain += &format!("{}{};{}", &global[1], names.join(", "), "\n".repeat(global[2].matches('\n').count()));
+                statement.clear();
+                continue;
+            }
+            statement.push(c);
+            if depth == 0 && (c == ';' || c == '}') {
+                plain += &std::mem::take(&mut statement);
+            }
+        }
+    }
+    (plain + &statement, first)
+}
+
 /// How sprites land on the picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mix {
@@ -934,8 +986,14 @@ vec3 toDisplay(vec3 c) { vec3 v = abs(c); return sign(c) * mix(1.055 * pow(v, ve
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 ";
         let before = head.matches('\n').count() + first_line.max(1) - 1;
-        let tail = if own_main { "" } else { "\nvoid main() { finalColor = shade(gl_FragCoord.xy / resolution); }\n" };
-        let source = format!("{head}{code}{tail}");
+        let (mut code, first) = globals_set(code);
+        if own_main {
+            static MAIN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"void\s+main\s*\([^)]*\)\s*\{").expect("main pattern"));
+            code = MAIN.replace(&code, |found: &regex::Captures| format!("{} {first}", &found[0])).into_owned();
+        } else {
+            code += &format!("\nvoid main() {{ {first} finalColor = shade(gl_FragCoord.xy / resolution); }}\n");
+        }
+        let source = format!("{head}{code}");
         Shader::build(name, &source, pictures, numbers, Kind::Whole, |source| {
             use wgpu::naga::{ShaderStage, front::glsl};
             let module = glsl::Frontend::default().parse(&glsl::Options::from(ShaderStage::Fragment), source).map_err(|errors| {

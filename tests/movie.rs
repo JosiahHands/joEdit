@@ -160,8 +160,8 @@ fn a_tracked_layer_follows_the_clip_at_the_scenes_speed() {
 
 #[test]
 fn scene_fx_with_keyframed_amount_and_a_gpu_transition() {
-    if !has_raylib() {
-        return skip("no GPU raylib can start (raylib missing, or no display)");
+    if !has_gpu() {
+        return skip("no graphics chip");
     }
     let dir = folder("movie-gpu", &[]);
     let movie = write(

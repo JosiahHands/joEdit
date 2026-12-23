@@ -970,7 +970,7 @@ pub fn probe(input: &str) -> Result<Probe> {
 }
 
 // ---------- Frames: raw pixels in and out ----------
-// Skia drawing, GPU effects (raylib) and AI models work on raw RGBA pixels:
+// Skia drawing, GPU effects and AI models work on raw RGBA pixels:
 // 4 bytes per pixel (red, green, blue, alpha), row after row. ffmpeg turns video into those and back.
 
 /// One video frame: RGBA pixels, `width * height * 4` bytes.
@@ -3946,7 +3946,7 @@ pub struct AddOn {
     pub name: &'static str,
     /// What it is for.
     pub does: &'static str,
-    /// What needs it, for the one-line message when it is missing: "GPU effects need the raylib add-on: ...".
+    /// What needs it, for the one-line message when it is missing: "Live previews need the raylib add-on: ...".
     pub needed_by: &'static str,
     pub license: &'static str,
     /// It is in libs/<name> and can be used.
@@ -3984,8 +3984,8 @@ pub static ADD_ONS: &[AddOn] = &[
     },
     AddOn {
         name: "raylib",
-        does: "raylib 6.2: GPU effects, particles, transitions, LUTs, your own GLSL, parallax (fx and movies)",
-        needed_by: "GPU effects",
+        does: "raylib 6.2: the window of the live preview (fx preview), for a person to watch",
+        needed_by: "Live previews",
         license: "zlib",
         found: || LIBS.join("raylib").join(raylib_library(platform(), arch())).exists(),
         current: || add_on_matches("raylib", &LIBS.join("raylib")),
@@ -4009,7 +4009,7 @@ fn find_add_on(name: &str) -> Result<&'static AddOn> {
 }
 
 /// An add-on's folder (libs/<name>), or the one-line error saying how to add it:
-/// "GPU effects need the raylib add-on: joedit install raylib".
+/// "Live previews need the raylib add-on: joedit install raylib".
 pub fn require_add_on(name: &str) -> Result<PathBuf> {
     let add_on = find_add_on(name)?;
     if !(add_on.found)() {
