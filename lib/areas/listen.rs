@@ -476,7 +476,7 @@ pub fn beats(input: &str, beats_per_bar: u32) -> Result<Beats> {
 }
 
 // Keep only the low sound (below `hz`): two simple smoothing passes.
-fn low_pass(data: &[f32], hz: f64, rate: u32) -> Vec<f32> {
+pub fn low_pass(data: &[f32], hz: f64, rate: u32) -> Vec<f32> {
     let a = (-2.0 * std::f64::consts::PI * hz / f64::from(rate)).exp();
     let mut one = 0.0;
     let mut two = 0.0;

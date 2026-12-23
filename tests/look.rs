@@ -486,3 +486,126 @@ fn watch_clears_only_its_own_old_runs_and_never_through_a_link() {
     assert_eq!(linked.code, 1);
     assert!(linked.stderr.contains("link"), "{}", linked.stderr);
 }
+
+// ---------- Review ----------
+
+// A film of 24 frames a second made from ffmpeg sources in a row, with a tone at a normal loudness.
+fn film(name: &str, parts: &[&str], more: &str) -> String {
+    let sources: String = parts.iter().enumerate().map(|(n, part)| format!("{part},scale=640:360,setsar=1,format=yuv420p[p{n}];")).collect();
+    let joined: String = (0..parts.len()).map(|n| format!("[p{n}]")).collect();
+    let graph = format!("{sources}{joined}concat=n={}:v=1:a=0{more}[v];sine=f=300:r=48000,volume=6dB,atrim=0:60[a]", parts.len());
+    run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", &graph, "-map", "[v]", "-map", "[a]", "-shortest", "-c:v", "libx264", "-crf", "16", "-c:a", "aac", &file(name)]);
+    file(name)
+}
+
+fn codes(result: &serde_json::Value) -> Vec<String> {
+    result["faults"].as_array().unwrap().iter().map(|f| format!("{} {}", f["level"].as_str().unwrap(), f["code"].as_str().unwrap())).collect()
+}
+
+const MOVING: &str = "mandelbrot=s=640x360:r=24:start_scale=0.4:end_scale=0.05:end_pts=100,trim=0:3";
+const OTHER: &str = "testsrc2=s=640x360:r=24:d=3";
+
+#[test]
+fn scenes_finds_the_cuts_between_dark_cards() {
+    setup();
+    let mut cards = Vec::new();
+    for (n, words) in ["ONE THING", "ANOTHER WORD", "THE END"].iter().enumerate() {
+        let card = file(&format!("dark-{n}.png"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x0b0b12:s=1280x720", "-frames:v", "1", &card]);
+        write_text(&card, &card, words, 200.0 + 150.0 * n as f64, 300.0, 90.0);
+        cards.push(card);
+    }
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-loop", "1", "-t", "2", "-i", &cards[0], "-loop", "1", "-t", "1.6", "-i", &cards[1], "-loop", "1", "-t", "2", "-i", &cards[2],
+        "-filter_complex", "[0][1][2]concat=n=3:v=1:a=0,format=yuv420p", &file("dark-cards.mp4"),
+    ]);
+    let result = ok_json(&["look", "scenes", &file("dark-cards.mp4")]);
+    assert_eq!(result["cuts"], serde_json::json!([2, 3.6]), "{result}");
+}
+
+#[test]
+fn review_stays_quiet_on_a_sound_film_and_writes_its_pictures() {
+    setup();
+    let shots = file("clean-shots.json");
+    fs::write(&shots, r#"[{ "id": "zoom", "start": 0, "end": 3, "see": "" }, { "id": "test", "start": 3, "end": 6 }]"#).unwrap();
+    let folder = file("clean-review");
+    let result = ok_json(&["look", "review", &film("clean.mp4", &[MOVING, OTHER], ""), "--shots", &shots, "--output", &folder]);
+    // The tone never ends: that is its one fault.
+    assert!(codes(&result).iter().all(|c| c.ends_with("sound-cut-off") || c.starts_with("P2")), "{result}");
+    for name in ["shots", "cuts", "phone", "timeline"] {
+        assert!(Path::new(result["pictures"][name].as_str().unwrap()).exists(), "{name}: {result}");
+    }
+    assert!(!result["unseen"].as_array().unwrap().is_empty() && result.get("passed").is_none(), "{result}");
+}
+
+#[test]
+fn review_measures_planted_faults_and_a_hold_excuses_a_still() {
+    setup();
+    // 3 s moving, 1.5 s black, 3 s of another picture with one stray frame in it, then 5 s of nothing changing.
+    let parts = [MOVING, "color=black:r=24:d=1.5", OTHER, "testsrc=r=24:d=0.05,loop=119:1,trim=0:5,setpts=N/24/TB"];
+    let film = film("faults.mp4", &parts, ",drawbox=c=black:t=fill:enable='eq(n,140)'");
+    let shots = file("fault-shots.json");
+    let plan = |hold: &str| format!(r#"[{{ "id": "a", "start": 0, "end": 4.5 }}, {{ "id": "b", "start": 4.5, "end": 7.5 }}, {{ "id": "c", "start": 7.5, "end": 12.5{hold} }}]"#);
+    fs::write(&shots, plan("")).unwrap();
+    let result = ok_json(&["look", "review", &film, "--shots", &shots, "--output", &file("fault-review")]);
+    let found = codes(&result);
+    for code in ["P0 black", "P1 flash-frame", "P1 frozen"] {
+        assert!(found.iter().any(|c| c == code), "{code}: {result}");
+    }
+    let still = result["faults"].as_array().unwrap().iter().find(|f| f["code"] == "frozen").unwrap();
+    assert_eq!(still["shot"], "c", "{still}");
+    assert!(still["evidence"].as_str().unwrap().contains("5 s"), "{still}");
+    fs::write(&shots, plan(r#", "hold": 5"#)).unwrap();
+    let held = ok_json(&["look", "review", &film, "--shots", &shots, "--output", &file("fault-review")]);
+    assert!(!codes(&held).iter().any(|c| c.ends_with("frozen")), "{held}");
+    // A plan that names a field it does not have says so.
+    fs::write(&shots, r#"[{ "id": "a", "start": 0, "end": 2, "sees": "x" }]"#).unwrap();
+    assert!(cli(&["look", "review", &film, "--shots", &shots]).stderr.contains("sees"));
+}
+
+#[test]
+fn review_measures_words_on_screen() {
+    if !has_model("read") {
+        return skip("read model not installed");
+    }
+    setup();
+    let card = file("words-card.png");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x334455:s=1280x720", "-frames:v", "1", &card]);
+    write_text(&card, &card, "Open every day of the week", 100.0, 200.0, 70.0);
+    write_text(&card, &card, "from seven until nine", 100.0, 500.0, 14.0);
+    let words = film("words.mp4", &[MOVING, &format!("movie='{}',loop=24:1,trim=0:1,setpts=N/24/TB,fps=24", card.replace('\\', "/").replace(':', "\\:")), OTHER], "");
+    let shots = file("word-shots.json");
+    fs::write(&shots, r#"[{ "id": "a", "start": 0, "end": 3 }, { "id": "words", "start": 3, "end": 4, "text": "Open every day of the week\nfrom seven until nine" }, { "id": "none", "start": 4, "end": 7, "text": "Come and see us" }]"#).unwrap();
+    let result = ok_json(&["look", "review", &words, "--shots", &shots, "--output", &file("word-review")]);
+    let has = |code: &str, words: &str| result["faults"].as_array().unwrap().iter().any(|f| f["code"] == code && f["evidence"].as_str().unwrap().contains(words));
+    assert!(has("text-too-fast", "Open every day"), "{result}");
+    assert!(has("text-small", "from seven"), "{result}");
+    assert!(!has("text-small", "Open every day"), "{result}");
+    assert!(has("text-missing", "Come and see us"), "{result}");
+}
+
+#[test]
+fn take_finds_a_cut_and_a_picture_that_stops() {
+    setup();
+    let good = ok_json(&["look", "take", &film("take-good.mp4", &[OTHER], ""), "--output", &file("take-good")]);
+    assert!(codes(&good).is_empty(), "{good}");
+    assert!(Path::new(good["strip"].as_str().unwrap()).exists());
+    let cut = ok_json(&["look", "take", &film("take-cut.mp4", &[MOVING, OTHER], ""), "--output", &file("take-cut")]);
+    assert_eq!(codes(&cut), ["P0 unasked-cut"], "{cut}");
+    let stops = ok_json(&["look", "take", &film("take-stops.mp4", &[OTHER, "testsrc2=s=640x360:r=24:d=3,trim=start_frame=71,loop=48:1,setpts=N/24/TB"], ""), "--output", &file("take-stops")]);
+    assert_eq!(codes(&stops), ["P1 frozen"], "{stops}");
+    let to = stops["use"]["to"].as_f64().unwrap();
+    assert!((2.8..3.2).contains(&to), "{stops}");
+}
+
+#[test]
+fn models_answer_the_same_on_the_gpu_and_the_cpu() {
+    if !has_model("read") {
+        return skip("read model not installed");
+    }
+    let sign = file("same-sign.png");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x334455:s=1280x720", "-frames:v", "1", &sign]);
+    write_text(&sign, &sign, "GRAND OPENING", 100.0, 150.0, 90.0);
+    let cpu = std::process::Command::new(env!("CARGO_BIN_EXE_joedit")).args(["look", "read", &sign]).env("JOEDIT_HOME", lib()).env("JOEDIT_AI_CPU", "1").output().unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&cpu.stdout).unwrap(), ok_json(&["look", "read", &sign]));
+}
