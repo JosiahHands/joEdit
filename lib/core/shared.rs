@@ -3860,6 +3860,9 @@ pub fn audio_engine(model: &str, family: &str, task: &str, backend: &str) -> Res
     let file = require_audio_model(model)?;
     let best = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "metal" } else { "best" };
     let mut command = Process::new(LIBS.join("audio").join(exe_name("audiocpp_cli")));
+    // NVIDIA cards on Vulkan: their newest matrix path (cooperative matrix 2) turns every MOSS sound into hiss, with no
+    // error (RTX 4060, driver 610.88, audio.cpp 0.9.9). Without it the sound is the processor's, and nothing is slower.
+    command.env("GGML_VK_DISABLE_COOPMAT2", "1");
     command.args(["--family", family, "--task", task, "--backend", if backend.is_empty() { best } else { backend }, "--model"]).arg(file).stdin(Stdio::null());
     // Its default is 4 threads. With one per core they wait on each other when the computer is busy (measured on an
     // M5 Pro: finding a face took 0.6 s with 4 and 129 s with 15); where the processor may do all the work, half the cores.
