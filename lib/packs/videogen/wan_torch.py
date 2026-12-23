@@ -118,6 +118,10 @@ class Engine:
             return network.to(self.device)
 
         def run(latents, words, noise, tick):
+            if self.memory in ("small", "offload") and "vae" in self.loaded:
+                # The VAE beside the network is a little too much for these GPUs, and Windows does not say so: it moves the
+                # rest into ordinary memory, and every step takes 15 times as long. Loading it again takes 2 s.
+                self._drop("vae")
             # Fetched here, not outside: whoever holds this function must not keep one 14B model alive while the next loads.
             network = self._get("network", (model, part, self.memory), load)
             blocks = len(network.blocks)
@@ -144,33 +148,37 @@ class Engine:
 
         return run
 
-    def _vae(self, model):
+    def _vae(self, model, width, height):
         from diffusers import AutoencoderKLWan
 
         def load():
             half = self.memory == "small"
-            vae = AutoencoderKLWan.from_pretrained(self.places[model], subfolder="vae", torch_dtype=torch.bfloat16 if half else torch.float32).to(self.device)
-            if self.memory != "full":
-                vae.enable_tiling()
-            return vae
+            return AutoencoderKLWan.from_pretrained(self.places[model], subfolder="vae", torch_dtype=torch.bfloat16 if half else torch.float32).to(self.device)
 
         vae = self._get("vae", (model, self.memory), load)
+        if self.memory != "full":
+            # Two or three tiles along the long side, each as deep as the picture. The usual 256-pixel tiles overlap so much
+            # that they draw everything more than twice.
+            wide = width >= height
+            vae.enable_tiling(height if wide else 448, 448 if wide else width, height if wide else 384, 384 if wide else width)
         side = lambda values: torch.tensor(values, device=vae.device, dtype=torch.float32).view(1, -1, 1, 1, 1)
         return vae, side(vae.config.latents_mean), side(vae.config.latents_std)
 
     def encode(self, model, pictures):
         """Pictures (1 frame, then fours; -1..1) as latents."""
-        vae, mean, spread = self._vae(model)
-        clip = torch.from_numpy(numpy.concatenate(list(pictures))).permute(3, 0, 1, 2)[None].to(vae.device, vae.dtype)
+        clip = numpy.concatenate(list(pictures))
+        vae, mean, spread = self._vae(model, clip.shape[2], clip.shape[1])
+        clip = torch.from_numpy(clip).permute(3, 0, 1, 2)[None].to(vae.device, vae.dtype)
         with torch.no_grad():
             latents = (vae.encode(clip).latent_dist.mode().float() - mean) / spread
         return latents[0].permute(1, 2, 3, 0).cpu().numpy()
 
     def decode(self, model, latents):
         """The finished latents as pictures, one at a time: arrays of (height, width, 3) bytes."""
-        if self.ram < 48 and self.memory != "full":
+        if (self.ram < 48 and self.memory != "full") or (self.memory == "small" and model == "wan-5b"):
             self._drop("network")
-        vae, mean, spread = self._vae(model)
+        block = 16 if model == "wan-5b" else 8  # pixels a latent covers
+        vae, mean, spread = self._vae(model, latents.shape[2] * block, latents.shape[1] * block)
         latents = torch.from_numpy(latents.astype(numpy.float32)).permute(3, 0, 1, 2)[None].to(vae.device)
         with torch.no_grad():
             clip = vae.decode((latents * spread + mean).to(vae.dtype), return_dict=False)[0][0]  # 3 x frames x height x width, -1..1
