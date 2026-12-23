@@ -348,8 +348,8 @@ fn run_blender(script: &str, folder: &Path, options: &RenderOptions, plan: &Plan
         output
     })
     .map_err(|error| anyhow!("Blender could not start: {error}"))?;
-    // What the scene script printed (its print() calls), so the agent can debug with it.
-    let printed = std::fs::read_to_string(&printed_file).map(|text| text.trim().to_string()).unwrap_or_default();
+    // What the scene script printed (its print() calls), so the agent can debug with it. Python on Windows ends lines with \r\n.
+    let printed = std::fs::read_to_string(&printed_file).map(|text| text.replace("\r\n", "\n").trim().to_string()).unwrap_or_default();
     if !blender.status.success() {
         // Show the scene script's own error when there is one, otherwise the end of Blender's log.
         let log = format!("{}\n{}", String::from_utf8_lossy(&blender.stdout), String::from_utf8_lossy(&blender.stderr));
