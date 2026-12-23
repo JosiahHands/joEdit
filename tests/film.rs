@@ -216,6 +216,79 @@ fn a_real_person_speaks_on_camera_only_with_consent() {
     assert!(!codes(&check(&folder)).contains(&"consent-missing".into()));
 }
 
+// A studio whose talk engine writes down whose word it was given, beside the clip.
+fn talking_studio() -> Engines {
+    Engines {
+        can_talk: || ready("talk"),
+        talk: |photo, sound, output, consent| {
+            fs::write(format!("{output}.consent"), consent)?;
+            run_ffmpeg(&["-loglevel", "error", "-y", "-loop", "1", "-framerate", "24", "-i", photo, "-i", sound, "-shortest", "-pix_fmt", "yuv420p", output]);
+            Ok(Answer::new())
+        },
+        ..studio()
+    }
+}
+
+#[test]
+fn shoot_never_invents_consent() {
+    let mut film = bakery();
+    draw(&file("ana2.png"), 7, 320, 180);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=300:duration=1", &file("film-says.wav")]);
+    film["cast"] = json!({ "ana": { "is": "the owner", "picture": file("ana2.png") } });
+    film["shots"][2]["cast"] = json!(["ana"]);
+    film["shots"][2]["line"] = json!({ "says": "Come in.", "file": file("film-says.wav") });
+    film["shots"][2]["speaks"] = json!(true);
+    let folder = film_folder("film-no-consent", &film);
+    let engines = talking_studio();
+    let door = ["door".to_string()];
+    film::stills(&folder, &door, 1, &engines).unwrap();
+    film::pick(&folder, "door", "still-1", "it is her", &engines).unwrap();
+    let refused = |folder: &str| {
+        let answer = value(film::shoot(folder, &door, 1, &engines).unwrap());
+        assert_eq!(answer["made"], json!([]));
+        assert!(codes(&answer).contains(&"consent-missing".into()), "{answer}");
+    };
+    refused(&folder);
+    // Leaving her picture out of the plan does not make the still that shows her an invented face.
+    film["cast"]["ana"] = json!("the owner");
+    write(&folder, &film);
+    refused(&folder);
+    // Nor is a photo that was given as the still.
+    film::pick(&folder, "door", &file("ana2.png"), "a photo", &engines).unwrap();
+    refused(&folder);
+    // What the agent wrote is passed on, word for word.
+    film["cast"]["ana"] = json!({ "is": "the owner", "picture": file("ana2.png"), "consent": "Ana agreed by mail" });
+    write(&folder, &film);
+    let made = value(film::shoot(&folder, &door, 1, &engines).unwrap());
+    let clip = made["made"][0]["file"].as_str().unwrap_or_else(|| panic!("{made}"));
+    assert_eq!(fs::read_to_string(format!("{clip}.consent")).unwrap(), "Ana agreed by mail");
+    // The clip lasts as long as its shot (2 s) though the line is shorter, so it is not made again.
+    near(made["made"][0]["duration"].as_f64().unwrap(), 2.0, 0.1);
+    assert_eq!(value(film::shoot(&folder, &[], 1, &engines).unwrap())["made"], json!([]));
+}
+
+#[test]
+fn a_talking_shot_is_shot_when_only_the_talk_engine_is_here() {
+    let mut film = bakery();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=300:duration=1", &file("film-says2.wav")]);
+    film["shots"][2]["line"] = json!({ "says": "Come in.", "file": file("film-says2.wav") });
+    film["shots"][2]["speaks"] = json!(true);
+    let folder = film_folder("film-talk", &film);
+    let engines = Engines { can_video: nothing, ..talking_studio() };
+    for shot in ["slap", "fire", "door"] {
+        film::stills(&folder, &[], 1, &engines).unwrap();
+        film::pick(&folder, shot, "still-1", "good", &engines).unwrap();
+    }
+    ok_json(&["film", "render", &folder, "--draft"]);
+    let reviewed = value(film::review(&folder, &engines).unwrap());
+    assert!(next(&reviewed).contains("film shoot"), "{}", next(&reviewed));
+    let shot = value(film::shoot(&folder, &[], 1, &engines).unwrap());
+    assert_eq!(shot["made"].as_array().unwrap().len(), 1);
+    assert!(next(&shot).contains("pick") && next(&shot).contains("door clip-1"), "{}", next(&shot));
+    let picked = value(film::pick(&folder, "door", "clip-1", "good", &engines).unwrap());
+    assert!(!next(&picked).contains("film shoot"), "the others have no engine: {}", next(&picked));
+}
+
 #[test]
 fn a_line_makes_its_shot_longer_and_runs_over_the_cuts() {
     let mut film = bakery();
@@ -232,6 +305,26 @@ fn a_line_makes_its_shot_longer_and_runs_over_the_cuts() {
     let answer = check(&folder);
     assert!(!codes(&answer).contains(&"line-lengthens".into()));
     near(answer["length"].as_f64().unwrap(), 4.8, 0.05);
+}
+
+#[test]
+fn a_line_that_nothing_follows_makes_the_last_shot_longer() {
+    let mut film = bakery();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=300:duration=3", &file("film-tail.wav")]);
+    film["shots"][2]["line"] = json!({ "says": "Warm at five.", "file": file("film-tail.wav") });
+    film["shots"][2]["tail"] = json!(2);
+    let folder = film_folder("film-tail", &film);
+    // The last shot asks for 2 s and its line is 3 s: there is no next shot for the line to run on over.
+    let answer = check(&folder);
+    assert!(codes(&answer).contains(&"line-lengthens".into()));
+    near(answer["length"].as_f64().unwrap(), 1.2 + 1.6 + 3.15, 0.06);
+    // From the shot before it, the line runs on over the 2 s that follow, and no further.
+    film["shots"][1]["line"] = json!({ "says": "Warm at five.", "file": file("film-tail.wav") });
+    film["shots"][1]["duration"] = json!(0.5);
+    film["shots"][1]["tail"] = json!(9);
+    film["shots"][2]["line"] = Value::Null;
+    write(&folder, &film);
+    near(check(&folder)["length"].as_f64().unwrap(), 1.2 + 3.0, 0.06);
 }
 
 // ---------- stills, shoot and pick ----------
@@ -310,6 +403,8 @@ fn clips_come_from_approved_stills_and_last_longer_than_their_shots() {
     assert_eq!(status["shots"][1]["picture"], "still-2 approved, clip-1 out of date");
     let again = value(film::shoot(&folder, &[], 1, &engines).unwrap());
     assert_eq!(again["made"][0]["shot"], "fire");
+    // The new clip is the one to look at, though the old one is still approved.
+    assert_eq!(value(film::status(&folder, &engines).unwrap())["shots"][1]["picture"], "still-2 approved, clip-2 to choose");
 }
 
 #[test]
@@ -325,6 +420,50 @@ fn a_shot_can_carry_on_from_the_clip_before_it() {
     film::pick(&folder, "slap", "clip-1", "good", &engines).unwrap();
     let second = value(film::shoot(&folder, &["fire".into()], 1, &engines).unwrap());
     assert_eq!(second["made"][0]["shot"], "fire");
+    film::pick(&folder, "fire", "clip-1", "good", &engines).unwrap();
+    let fire = || value(film::status(&folder, &engines).unwrap())["shots"][1]["picture"].as_str().unwrap().to_string();
+    assert_eq!(fire(), "carries on from slap, clip-1 approved");
+    // It starts from one frame of that clip: another clip, or another length, is another frame.
+    film["shots"][0]["duration"] = json!(1.4);
+    write(&folder, &film);
+    assert_eq!(fire(), "carries on from slap, clip-1 out of date");
+    film["shots"][0]["duration"] = json!(1.2);
+    write(&folder, &film);
+    assert_eq!(fire(), "carries on from slap, clip-1 approved");
+    film::shoot(&folder, &["slap".into()], 1, &engines).unwrap();
+    film::pick(&folder, "slap", "clip-2", "better", &engines).unwrap();
+    assert_eq!(fire(), "carries on from slap, clip-1 out of date");
+}
+
+#[test]
+fn a_clip_is_out_of_date_when_a_file_it_was_made_from_changes() {
+    let folder = film_folder("film-files", &bakery());
+    let engines = studio();
+    let slap = ["slap".to_string()];
+    let mut film = bakery();
+    draw(&at(&folder, "end.png"), 1, 320, 180);
+    draw(&at(&folder, "kitchen.png"), 2, 320, 180);
+    film["shots"][0]["end"] = json!("end.png");
+    film["places"]["kitchen"] = json!({ "is": "a kitchen", "picture": "kitchen.png" });
+    write(&folder, &film);
+    film::stills(&folder, &slap, 1, &engines).unwrap();
+    film::pick(&folder, "slap", "still-1", "good", &engines).unwrap();
+    film::shoot(&folder, &slap, 1, &engines).unwrap();
+    film::pick(&folder, "slap", "clip-1", "good", &engines).unwrap();
+    let is = |picture: &str| assert_eq!(value(film::status(&folder, &engines).unwrap())["shots"][0]["picture"], picture);
+    is("still-1 approved, clip-1 approved");
+    let still = at(&folder, "stills/slap-1.png");
+    let kept = fs::read(&still).unwrap();
+    // Written again with the same picture: nothing changed.
+    fs::write(&still, &kept).unwrap();
+    is("still-1 approved, clip-1 approved");
+    draw(&still, 0x77_30_10_00, 320, 180);
+    is("still-1 approved, clip-1 out of date");
+    fs::write(&still, &kept).unwrap();
+    draw(&at(&folder, "end.png"), 0x20_60_10_00, 320, 180);
+    is("still-1 approved, clip-1 out of date");
+    draw(&at(&folder, "kitchen.png"), 0x10_30_80_00, 320, 180);
+    is("still-1 out of date, clip-1 out of date");
 }
 
 #[test]
@@ -347,6 +486,45 @@ fn pick_takes_the_agents_own_files_and_asks_why() {
     let answer = value(film::stills(&folder, &[], 2, &engines).unwrap());
     assert_eq!(answer["withoutAPicture"]["shots"], json!(["fire", "door"]));
     assert_eq!(answer["withoutAPicture"]["install"], "joedit install image");
+}
+
+#[test]
+fn a_file_of_a_lost_record_is_taken_up_and_never_overwritten() {
+    let folder = film_folder("film-lost-record", &bakery());
+    let engines = studio();
+    draw(&file("mine.png"), 0x11_80_40_00, 320, 180);
+    film::pick(&folder, "slap", &file("mine.png"), "mine", &engines).unwrap();
+    let kept = fs::read(at(&folder, "stills/slap-1.png")).unwrap();
+    // joEdit's own advice for a broken record: move it away, the takes stay.
+    fs::remove_file(at(&folder, "state.json")).unwrap();
+    let picked = value(film::pick(&folder, "slap", "stills/slap-1.png", "still mine", &engines).unwrap());
+    assert_eq!(picked["picked"], "still-1");
+    assert_eq!(fs::read(at(&folder, "stills/slap-1.png")).unwrap(), kept);
+    // Without a record, new takes are numbered after the files that are there: given ones and made ones.
+    fs::remove_file(at(&folder, "state.json")).unwrap();
+    draw(&file("other.png"), 0x90_10_40_00, 320, 180);
+    assert_eq!(value(film::pick(&folder, "slap", &file("other.png"), "another", &engines).unwrap())["picked"], "still-2");
+    fs::remove_file(at(&folder, "state.json")).unwrap();
+    let made = value(film::stills(&folder, &["slap".into()], 1, &engines).unwrap());
+    assert_eq!(made["made"][0]["take"], "still-3");
+    assert_eq!(fs::read(at(&folder, "stills/slap-1.png")).unwrap(), kept);
+    // Another shot's file is copied under this shot's name.
+    assert_eq!(value(film::pick(&folder, "fire", "stills/slap-1.png", "the same table", &engines).unwrap())["file"], at(&dunce::canonicalize(&folder).unwrap().to_string_lossy(), "stills/fire-1.png"));
+}
+
+#[test]
+fn cast_members_with_names_alike_have_their_own_pictures() {
+    let mut film = bakery();
+    film["cast"] = json!({ "a b": "a tall man", "a-b": "a short woman", "A b": "a boy", "con": "a dog" });
+    film["shots"][0]["cast"] = json!(["a b", "a-b"]);
+    film["shots"][2]["cast"] = json!(["A b", "con"]);
+    let folder = film_folder("film-names", &film);
+    film::stills(&folder, &["slap".into(), "door".into()], 1, &studio()).unwrap();
+    let mut files: Vec<String> = state(&folder)["references"].as_object().unwrap().values().map(|made| made["file"].as_str().unwrap().to_lowercase()).collect();
+    files.sort();
+    files.dedup();
+    assert_eq!(files.len(), 4, "{files:?}");
+    assert!(!files.contains(&"refs/con.png".into()), "Windows keeps that name for itself");
 }
 
 // ---------- render and review ----------
@@ -390,7 +568,7 @@ fn a_film_without_any_model_is_rendered_and_reviewed() {
     assert_eq!(made["made"]["width"], 320);
     let film_file = at(&folder, "film.mp4");
     // The movie file it wrote is one the movie area takes.
-    assert_eq!(ok_json(&["movie", "validate", &at(&folder, "movie.json")])["ok"], true);
+    assert_eq!(ok_json(&["movie", "validate", &at(&folder, ".joedit-movie.json")])["ok"], true);
     // The text is in the last shot, on the palette's ground.
     frame_at(&film_file, 5.5, &file("film-end.png"));
     assert!(mean(&file("film-end.png"), Some("50x12+135+84")) > mean(&file("film-end.png"), Some("50x12+135+10")) + 0.1);
@@ -419,6 +597,135 @@ fn a_film_without_any_model_is_rendered_and_reviewed() {
     }
 }
 
+// Two plain shots, rendered at once: what is on them does not matter.
+fn two_colors() -> Value {
+    json!({ "idea": "x", "shape": "320x180", "shots": [
+        { "id": "one", "see": "Red", "color": "#FF0000", "duration": 0.8 },
+        { "id": "two", "see": "Blue", "color": "#0000FF", "duration": 0.8 }
+    ] })
+}
+
+#[test]
+fn render_leaves_the_agents_own_files_alone() {
+    let mut film = two_colors();
+    film["captions"] = json!(true);
+    film["shots"][0] = json!({ "id": "one", "see": "Bars", "video": "film.mp4", "duration": 0.8 });
+    let folder = film_folder("film-own-files", &film);
+    fs::create_dir_all(at(&folder, "sound")).unwrap();
+    for name in ["movie.json", ".last-frame.json", "sound/words.json"] {
+        fs::write(at(&folder, name), "mine").unwrap();
+    }
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=1", "-pix_fmt", "yuv420p", &at(&folder, "film.mp4")]);
+    let footage = fs::read(at(&folder, "film.mp4")).unwrap();
+    assert!(cli(&["film", "render", &folder]).stderr.contains("another name"), "the film would replace its own footage");
+    ok_json(&["film", "render", &folder, &at(&folder, "out.mp4")]);
+    assert_eq!(fs::read(at(&folder, "film.mp4")).unwrap(), footage);
+    for name in ["movie.json", ".last-frame.json", "sound/words.json"] {
+        assert_eq!(fs::read_to_string(at(&folder, name)).unwrap(), "mine", "{name}");
+    }
+}
+
+#[test]
+fn a_review_keeps_the_film_and_its_plan_as_they_were() {
+    let folder = film_folder("film-rounds", &two_colors());
+    // The film is rendered into the folder of the round that will review it.
+    let output = at(&folder, "review/round-1/film.mp4");
+    ok_json(&["film", "render", &folder, &output]);
+    let film = fs::read(&output).unwrap();
+    // The plan changes before the review: the round keeps the one that was rendered.
+    let mut changed = two_colors();
+    changed["idea"] = json!("another");
+    write(&folder, &changed);
+    let review = ok_json(&["film", "review", &folder]);
+    assert!(codes(&review).contains(&"film-out-of-date".into()));
+    assert_eq!(fs::read(&output).unwrap(), film, "the film itself is still there");
+    let round = |name: &str| at(&folder, &format!("review/round-1/{name}"));
+    let kept: Value = serde_json::from_str(&fs::read_to_string(round("film.json")).unwrap()).unwrap();
+    assert_eq!(kept["idea"], "x");
+    // The kept film is a file of its own: a change to the film is not a change to it.
+    let mut open = fs::OpenOptions::new().append(true).open(&output).unwrap();
+    std::io::Write::write_all(&mut open, b"more").unwrap();
+    drop(open);
+    assert_eq!(fs::read(round("film-kept.mp4")).unwrap(), film);
+}
+
+#[test]
+fn a_replaced_file_is_not_current_or_reviewed() {
+    let mut film = two_colors();
+    film["shots"][0] = json!({ "id": "one", "see": "A picture", "move": "locked", "duration": 0.8 });
+    let folder = film_folder("film-replaced", &film);
+    draw(&file("first.png"), 0x20_90_40_00, 320, 180);
+    film::pick(&folder, "one", &file("first.png"), "mine", &bare()).unwrap();
+    let render = || value(film::status(&folder, &bare()).unwrap())["render"].clone();
+    let look = |render: &Value| (render["current"] == true, render["reviewed"] == true);
+    ok_json(&["film", "render", &folder]);
+    ok_json(&["film", "review", &folder]);
+    assert_eq!(look(&render()), (true, true));
+    // Another picture under the approved still's name.
+    let still = fs::read(at(&folder, "stills/one-1.png")).unwrap();
+    draw(&at(&folder, "stills/one-1.png"), 0x90_10_70_00, 320, 180);
+    assert_eq!(look(&render()), (false, true));
+    fs::write(at(&folder, "stills/one-1.png"), still).unwrap();
+    assert_eq!(look(&render()), (true, true));
+    // Another film under the rendered one's name.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=1.6", "-pix_fmt", "yuv420p", &at(&folder, "film.mp4")]);
+    assert_eq!(look(&render()), (false, false));
+    let review = ok_json(&["film", "review", &folder]);
+    assert!(codes(&review).contains(&"film-out-of-date".into()));
+    assert_eq!(review["round"], 2, "it is not the film of round 1");
+    assert_eq!(look(&render()), (false, false));
+}
+
+#[test]
+fn a_render_that_ends_during_a_review_is_not_reviewed() {
+    let folder = film_folder("film-race", &two_colors());
+    ok_json(&["film", "render", &folder]);
+    let engines = Engines {
+        review_cut: |video, _, place| {
+            // Beside the review, the film is rendered again.
+            let folder = Path::new(place).parent().unwrap().parent().unwrap().to_string_lossy().into_owned();
+            ok_json(&["film", "render", &folder]);
+            assert!(Path::new(video).is_file());
+            Ok(json!({ "pictures": {}, "faults": [], "unseen": [] }))
+        },
+        ..studio()
+    };
+    let refused = film::review(&folder, &engines).unwrap_err().to_string();
+    assert!(refused.contains("rendered again") && refused.contains("film review"), "{refused}");
+    let status = value(film::status(&folder, &studio()).unwrap());
+    assert_eq!((status["render"]["current"].as_bool(), status["render"]["reviewed"].as_bool()), (Some(true), Some(false)));
+    assert!(status.get("reviews").is_none() && !Path::new(&at(&folder, "review/round-1/findings.json")).exists());
+    assert!(next(&status).contains("film review"));
+}
+
+#[test]
+fn a_takes_p0_is_in_the_films_review_unless_it_was_cut_away() {
+    let mut film = bakery();
+    film["shots"][0]["duration"] = json!(1.2);
+    let folder = film_folder("film-take-p0", &film);
+    // The take has a cut nobody asked for, 0.7 s in.
+    let engines = Engines {
+        review_clip: |_, _| Ok(json!({ "faults": [{ "code": "unasked-cut", "level": "P0", "at": [0.7, 0.7], "evidence": "the picture becomes another one at 0.7 s", "fix": "make another take" }], "unseen": [] })),
+        ..studio()
+    };
+    let slap = ["slap".to_string()];
+    film::stills(&folder, &slap, 1, &engines).unwrap();
+    film::pick(&folder, "slap", "still-1", "good", &engines).unwrap();
+    film::shoot(&folder, &slap, 1, &engines).unwrap();
+    film::pick(&folder, "slap", "clip-1", "good", &engines).unwrap();
+    let cuts = || -> Vec<Value> {
+        ok_json(&["film", "render", &folder]);
+        ok_json(&["film", "review", &folder])["faults"].as_array().unwrap().iter().filter(|f| f["code"] == "unasked-cut").cloned().collect()
+    };
+    let found = cuts();
+    assert_eq!((found.len(), found[0]["shot"].as_str(), found[0]["level"].as_str()), (1, Some("slap"), Some("P0")), "{found:?}");
+    near(found[0]["at"].as_f64().unwrap(), 0.5, 0.06); // the film leaves out the clip's first 0.2 s
+    // Short enough to end before it: it is not in the film.
+    film["shots"][0]["duration"] = json!(0.4);
+    write(&folder, &film);
+    assert_eq!(cuts(), Vec::<Value>::new());
+}
+
 #[test]
 fn a_shot_with_no_picture_is_a_card_that_review_reports() {
     let mut film = bakery();
@@ -437,6 +744,53 @@ fn a_shot_with_no_picture_is_a_card_that_review_reports() {
     film["shots"][0]["durration"] = json!(1);
     write(&folder, &film);
     assert!(cli(&["film", "render", &folder]).stderr.contains("duration"));
+}
+
+#[test]
+fn footage_is_not_shown_past_its_to_under_a_transition() {
+    let red_then_lime = "color=red:s=320x180:r=24:d=1[a];color=lime:s=320x180:r=24:d=2[b];[a][b]concat=n=2,format=yuv420p";
+    let film = json!({ "idea": "x", "shape": "320x180", "shots": [
+        { "id": "one", "see": "Red", "video": "two.mp4", "from": 0, "to": 0.9 },
+        { "id": "two", "see": "Blue", "color": "#0000FF", "duration": 2, "cut": "dissolve" }
+    ] });
+    let folder = film_folder("film-to", &film);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", red_then_lime, &at(&folder, "two.mp4")]);
+    assert!(!codes(&check(&folder)).contains(&"footage-short".into()));
+    ok_json(&["film", "render", &folder]);
+    // The dissolve goes from 0.9 to 1.26 s: the footage's green starts at 1 s and must not be in it.
+    for time in [1.0, 1.08, 1.16] {
+        frame_at(&at(&folder, "film.mp4"), time, &file("film-to.png"));
+        let color = rgba(&file("film-to.png"), Some("1x1+160+90"));
+        assert!(color[1] < 40, "at {time} s: {color:?}");
+    }
+    // More than `from` to `to` is asked for: the plan is told.
+    let mut longer = film.clone();
+    longer["shots"][0]["duration"] = json!(1.5);
+    write(&folder, &longer);
+    assert!(codes(&check(&folder)).contains(&"footage-short".into()));
+}
+
+#[test]
+fn a_generated_shot_gets_its_own_sound_from_words() {
+    let mut film = bakery();
+    film["shots"] = json!([
+        { "id": "slap", "beat": "hook", "place": "kitchen", "see": "Hands slam dough", "action": "the dough lands", "volume": 0.5, "duration": 1.2 },
+        { "id": "door", "beat": "payoff", "place": "street", "see": "A door opens", "prompt": { "clip": "The door swings in. Sound: a shop bell rings" }, "duration": 1.6 },
+        { "id": "quiet", "beat": "ask", "place": "street", "see": "A sign", "action": "it swings", "duration": 1.2 }
+    ]);
+    let folder = film_folder("film-own-sound", &film);
+    // Nothing here makes sounds: the two that ask for one are named, with their words, and the third is not.
+    let missing = |folder: &str| -> Vec<String> {
+        let made = value(film::render(folder, "", true, &Engines { can_picture: nothing, can_sound: nothing, ..studio() }).unwrap());
+        made["faults"].as_array().unwrap().iter().filter(|f| f["code"] == "sound-missing").map(|f| f["evidence"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(missing(&folder), ["nothing here can make \"the dough lands\"", "nothing here can make \"a shop bell rings\""]);
+    // The clip itself is asked for silent, without the words about sound.
+    let engines = studio();
+    film::stills(&folder, &["door".into()], 1, &engines).unwrap();
+    film::pick(&folder, "door", "still-1", "good", &engines).unwrap();
+    film::shoot(&folder, &["door".into()], 1, &engines).unwrap();
+    assert_eq!(state(&folder)["shots"]["door"]["clips"][0]["prompt"], "The door swings in.");
 }
 
 #[test]

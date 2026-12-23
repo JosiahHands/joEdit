@@ -966,6 +966,19 @@ fn a_movie_render_job_reports_its_progress() {
 }
 
 #[test]
+fn footage_is_never_shown_past_its_to() {
+    let dir = folder("movie-to", &[]);
+    // Red for a second, then lime. The scene ends in the red, and is longer than from..to.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x64:r=24:d=1", "-f", "lavfi", "-i", "color=lime:s=64x64:r=24:d=1", "-filter_complex", "concat=n=2", "-pix_fmt", "yuv420p", &at(&dir, "two.mp4")]);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 24, "scenes": [{ "video": "two.mp4", "from": 0.2, "to": 0.9, "duration": 1.5 }] }));
+    ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+    near(video::info(&at(&dir, "out.mp4")).unwrap().duration, 1.5, 0.05);
+    frame_at(&at(&dir, "out.mp4"), 1.4, &at(&dir, "last.png"));
+    let [r, g, ..] = rgba(&at(&dir, "last.png"), Some("1x1+32+32"))[..] else { panic!("no pixel") };
+    assert!(r > 200 && g < 60, "the last frame before `to` is held, not {r},{g}");
+}
+
+#[test]
 fn a_gpu_transition_keeps_the_cuts_after_it_on_their_frames() {
     if !has_gpu() {
         return skip("no GPU");

@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use joedit::core::shared::{
-    ASSETS, VERSION, add_on_matches, arch, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
+    ASSETS, VERSION, add_on_matches, arch, audiocpp_build, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
     sha256_of, unpack_archive, unpack_asset_zip,
 };
 use std::fs;
@@ -1066,13 +1066,22 @@ fn before_setup_a_release_folder_says_to_run_it_and_missing_add_ons_name_their_i
 #[test]
 fn a_source_checkout_has_every_add_on_and_never_downloads_one() {
     // lib/libs holds them (vendored, and the FFmpeg build.rs fetched): installed and the pinned ones.
+    // audio.cpp has no build for Linux arm64: there the add-on says so, and nothing offers to install it.
     let packs = ok_json(&["packs"]);
+    let here = |name: &str| name != "audio" || audiocpp_build(std::env::consts::OS, std::env::consts::ARCH).is_some();
     for add_on in packs["addOns"].as_array().unwrap() {
+        let name = add_on["name"].as_str().unwrap();
+        assert_eq!(add_on["supported"], here(name), "{add_on}");
+        if !here(name) {
+            assert!(cli(&["install", name]).stderr.contains("for this system"));
+            continue;
+        }
         assert_eq!((add_on["installed"].as_bool(), add_on["current"].as_bool()), (Some(true), Some(true)), "{add_on}");
     }
     assert!(ok(&["install", "three"]).contains("already installed"));
     let report = ok_json(&["setup"]);
-    assert!(report["addOns"].as_array().unwrap().iter().all(|a| a["state"] == "ready"), "{report}");
+    let state = |name: &str| if here(name) { "ready" } else { "not made for this system" };
+    assert!(report["addOns"].as_array().unwrap().iter().all(|a| a["state"] == state(a["name"].as_str().unwrap())), "{report}");
 }
 
 #[test]
