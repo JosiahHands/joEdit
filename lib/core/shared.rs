@@ -3413,6 +3413,8 @@ pub struct AiModel {
     pub revision: &'static str,
     /// Another model that is installed with this one (clone: the watermark it puts on every voice).
     pub with: Option<&'static str>,
+    /// The add-on that runs it: "onnxruntime", or "audio" (audio.cpp: sounds, the expressive voice, talking photos).
+    pub engine: &'static str,
 }
 
 // The files of a Whisper model (the encoder hears, the decoder writes the words).
@@ -3424,7 +3426,7 @@ fn whisper_files(encoder: &str) -> Vec<String> {
 
 /// Every AI model joEdit can add, by name.
 pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(|| {
-    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license, revision: "main", with: None };
+    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license, revision: "main", with: None, engine: "onnxruntime" };
     IndexMap::from([
         ("whisper", model("onnx-community/whisper-base_timestamped", whisper_files("encoder_model"), "listen transcribe, captions: speech to text with the time of every word (~100 languages). 210 MB", "MIT")),
         ("whisper-tiny", model("onnx-community/whisper-tiny_timestamped", whisper_files("encoder_model"), "transcribe --model tiny: fastest, rougher. 120 MB", "MIT")),
@@ -3529,8 +3531,74 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
                 )
             },
         ),
+        // The models the audio engine runs (audio.cpp's own GGUF files of each model, 8-bit where that keeps the quality).
+        (
+            "sfx",
+            AiModel {
+                revision: "11e3c47bb075d56ca5ecce2a71efd10a912188a9",
+                engine: "audio",
+                ..model("audio-cpp/audio.cpp-gguf", strings!["MOSS-SoundEffect-v2-GGUF/moss-soundeffect-v2-q8_0.gguf"], "sound generate: any sound effect or ambience from a description (MOSS-SoundEffect v2). 4 GB", "Apache-2.0")
+            },
+        ),
+        (
+            "stable-audio",
+            AiModel {
+                revision: "11e3c47bb075d56ca5ecce2a71efd10a912188a9",
+                engine: "audio",
+                ..model(
+                    "audio-cpp/audio.cpp-gguf",
+                    strings!["Stable-Audio-3-Small-SFX-GGUF/stable-audio-3-small-sfx-q8_0.gguf"],
+                    "sound generate: the same in seconds, in stereo, up to 2 minutes (Stable Audio 3 small-sfx). Its licence has conditions: see --accept-licence. 1.7 GB",
+                    "Stability AI Community License and Gemma Terms of Use",
+                )
+            },
+        ),
+        (
+            "expressive",
+            AiModel {
+                revision: "2eb8d37c7f10672e69c8aa33091baa04c461b66c",
+                engine: "audio",
+                ..model("audio-cpp/Ming-3.0-TTS-0.5B-GGUF", strings!["ming-3.0-tts-0.5b-q8_0.gguf", "LICENSE"], "voice speak --style: a voice that takes direction, laughs and sighs, in 7 languages (Ming 3.0 TTS). 1.7 GB", "MIT")
+            },
+        ),
+        (
+            "talk",
+            AiModel {
+                revision: "fbf257f22b6d3ea3715eb1ba75a66b9ec255341e",
+                engine: "audio",
+                ..model("audio-cpp/TalkingHead-GGUF", strings!["talkinghead-realtime-f16.gguf", "LICENSE", "NOTICE"], "video talk: a photo of a face speaks a voice recording, with consent (Ampixa TalkingHead). 195 MB", "Apache-2.0")
+            },
+        ),
     ])
 });
+
+/// What must be accepted before a model with licence conditions is installed: (name, the conditions in short).
+/// `joedit install <name>` prints them and stops until --accept-licence is given; the acceptance is kept in
+/// .models/licences.json.
+const LICENCE_CONDITIONS: &[(&str, &str)] = &[(
+    "stable-audio",
+    "Stable Audio 3 is under the Stability AI Community License (https://stability.ai/license). In short: \
+     commercial use is free while you and your affiliates earn under US$1M a year (above that you need an enterprise licence); \
+     commercial users must register with Stability AI; products must show \"Powered by Stability AI\"; its sounds may not train other \
+     foundation models. Its text encoder is under Google's Gemma Terms of Use (https://ai.google.dev/gemma/terms). \
+     The sfx model (Apache-2.0) does the same job without conditions, slower.",
+)];
+
+// Stop until the conditions of a model were accepted (now, or in an earlier install).
+fn check_licence(name: &str, accepted: bool) -> Result<()> {
+    let Some((_, conditions)) = LICENCE_CONDITIONS.iter().find(|(n, _)| *n == name) else { return Ok(()) };
+    let file = MODELS.join("licences.json");
+    let mut record = if file.exists() { read_json(&path_string(&file))? } else { json!({}) };
+    if !record[name].is_null() {
+        return Ok(());
+    }
+    if !accepted {
+        bail!("{conditions}\nTo accept these conditions and install it: {CLI} install {name} --accept-licence");
+    }
+    record[name] = json!({ "accepted": iso_now(), "conditions": conditions });
+    fs::create_dir_all(&*MODELS)?;
+    write_json_file(file, &record)
+}
 
 /// The folder a model lives in.
 pub fn model_folder(name: &str) -> Result<PathBuf> {
@@ -3596,13 +3664,16 @@ fn download_once(url: &str, part: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Add a model to .models/ (the only step that goes online), and the onnxruntime add-on it runs on.
+/// Add a model to .models/ (the only step that goes online), and the add-on it runs on (onnxruntime or audio).
 pub fn install_model(name: &str) -> Result<Answer> {
     let folder = model_folder(name)?;
-    if !(find_add_on("onnxruntime")?.current)() && !is_source_checkout() {
-        install_add_on("onnxruntime")?;
-    }
     let model = &AI_MODELS[name];
+    if model.engine == "audio" {
+        audio_engine_here()?;
+    }
+    if !(find_add_on(model.engine)?.current)() && !is_source_checkout() {
+        install_add_on(model.engine)?;
+    }
     if let Some(with) = model.with {
         install_model(with)?;
     }
@@ -3677,6 +3748,79 @@ pub fn install_onnxruntime(folder: &Path) -> Result<()> {
 /// ONNX Runtime's library in the onnxruntime add-on (libonnxruntime.dylib, onnxruntime.dll ...).
 pub fn onnxruntime_file() -> PathBuf {
     LIBS.join("onnxruntime").join(format!("{}onnxruntime{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX))
+}
+
+// ---------- The audio engine (audio.cpp) ----------
+// A program beside joEdit (the audio add-on) that runs the sound effect, expressive voice and talking photo models on
+// the GPU: Metal on a Mac, Vulkan elsewhere, or the processor when there is no GPU.
+
+/// Fails where there is no audio engine, saying what works there instead.
+pub fn audio_engine_here() -> Result<()> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    if audiocpp_build(os, arch).is_none() {
+        bail!(
+            "The audio engine (generated sounds, the expressive voice, talking photos) has no build for {os} {arch}. Here, use: {CLI} sound sfx or sound design for effects, {CLI} voice speak --engine kokoro for speech."
+        );
+    }
+    Ok(())
+}
+
+/// A model's file and its engine are here (or an error that says how to add them). Answers the model file.
+pub fn require_audio_model(name: &str) -> Result<PathBuf> {
+    audio_engine_here()?;
+    let folder = require_model(name)?;
+    require_add_on("audio")?;
+    Ok(folder.join(&AI_MODELS[name].files[0]))
+}
+
+/// The audio engine, ready to be given its job: `audio_engine(name, family, task, backend)`.
+/// backend: "" for the best this computer has, "cpu" for the processor.
+pub fn audio_engine(model: &str, family: &str, task: &str, backend: &str) -> Result<Process> {
+    let file = require_audio_model(model)?;
+    let best = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "metal" } else { "best" };
+    let mut command = Process::new(LIBS.join("audio").join(exe_name("audiocpp_cli")));
+    command.args(["--family", family, "--task", task, "--backend", if backend.is_empty() { best } else { backend }, "--model"]).arg(file).stdin(Stdio::null());
+    // Its default is 4 threads. With one per core they wait on each other when the computer is busy (measured on an
+    // M5 Pro: finding a face took 0.6 s with 4 and 129 s with 15); where the processor may do all the work, half the cores.
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = if cfg!(target_os = "macos") { 4 } else { (cores / 2).clamp(1, 16) };
+    command.args(["--threads", &threads.to_string()]);
+    Ok(command)
+}
+
+/// Run a job on the audio engine and wait for it. One job at a time. On the GPU; when that fails (an old driver, too
+/// little memory), once more on the processor, and the answer is a note saying so.
+pub fn run_audio_engine(model: &str, family: &str, task: &str, args: &[String]) -> Result<Option<String>> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let output = output_safely(audio_engine(model, family, task, "")?.args(args))?;
+    if output.status.success() {
+        return Ok(None);
+    }
+    let error = audio_engine_error(&String::from_utf8_lossy(&output.stderr));
+    if !output_safely(audio_engine(model, family, task, "cpu")?.args(args))?.status.success() {
+        bail!("The audio engine failed: {error}");
+    }
+    Ok(Some(format!("Made on the processor, which is slow, because the GPU failed: {error}")))
+}
+
+/// The line of the audio engine's messages that says what went wrong.
+pub fn audio_engine_error(messages: &str) -> String {
+    let lines = || messages.lines().map(str::trim).filter(|line| !line.is_empty());
+    lines().find_map(|line| line.strip_prefix("audiocpp_cli failed: ")).or_else(|| lines().last()).unwrap_or("it stopped without a message").to_string()
+}
+
+/// Keep how many seconds a generator took on this computer (.models/seconds.json), for `can_generate`.
+pub fn remember_seconds(what: &str, seconds: f64) {
+    let file = MODELS.join("seconds.json");
+    let mut all = read_json(&path_string(&file)).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    all[what] = json!(round_to(seconds, 1));
+    let _ = write_json_file(file, &all);
+}
+
+/// How many seconds a generator took the last time on this computer (null: never run).
+pub fn seconds_last_time(what: &str) -> Value {
+    read_json(&path_string(MODELS.join("seconds.json"))).map(|all| all[what].clone()).unwrap_or(Value::Null)
 }
 
 // ---------- Assets ----------
@@ -3905,7 +4049,9 @@ pub fn unzip(zip: &Path, folder: &Path) -> Result<()> {
 }
 
 /// Install an add-on, an AI model, an asset or a pack by name.
-pub fn install(name: &str, extra: &str) -> Result<Answer> {
+/// accept_licence: the user accepts the conditions of a model that has some (see LICENCE_CONDITIONS).
+pub fn install(name: &str, extra: &str, accept_licence: bool) -> Result<Answer> {
+    check_licence(name, accept_licence)?;
     if ADD_ONS.iter().any(|a| a.name == name) {
         return install_add_on(name);
     }
@@ -3979,8 +4125,21 @@ pub static ADD_ONS: &[AddOn] = &[
         found: || onnxruntime_file().exists(),
         current: || onnxruntime_ready(&LIBS.join("onnxruntime"), std::env::consts::OS, std::env::consts::ARCH),
         // setup installs it whenever .models/ holds a model (an update from joEdit 3.0, where it was built in).
-        wanted: || AI_MODELS.keys().any(|name| is_model_installed(name)),
+        wanted: || AI_MODELS.iter().any(|(name, model)| model.engine == "onnxruntime" && is_model_installed(name)),
         install: install_onnxruntime,
+    },
+    AddOn {
+        name: "audio",
+        does: "audio.cpp 0.9.9: runs the sound effect, expressive voice and talking photo models on the GPU; added with any of them",
+        needed_by: "Generated sounds, the expressive voice and talking photos",
+        license: "Apache-2.0",
+        found: || LIBS.join("audio").join(exe_name("audiocpp_cli")).exists(),
+        current: || audiocpp_ready(&LIBS.join("audio"), std::env::consts::OS, std::env::consts::ARCH),
+        wanted: || AI_MODELS.iter().any(|(name, model)| model.engine == "audio" && is_model_installed(name)),
+        install: |folder| {
+            eprintln!("Adding the audio add-on (audio.cpp {AUDIOCPP_RELEASE})");
+            fetch_audiocpp(folder, std::env::consts::OS, std::env::consts::ARCH).map_err(|e| anyhow!(e))
+        },
     },
     AddOn {
         name: "raylib",

@@ -722,18 +722,25 @@ pub fn voices() -> Result<Answer> {
     answer(json!({ "kokoro": kokoro, "say": say }))
 }
 
+// Stop with the message unless --consent says who agreed.
+fn require_consent(consent: &str, message: &str) -> Result<()> {
+    if consent.trim().chars().count() < 10 {
+        bail!("{message}");
+    }
+    Ok(())
+}
+
 /// Speak text in the voice of a sample (the clone model: Chatterbox). consent: who agreed, and when (required).
 /// emotion and pace: 0..1 (default 0.5). Answers { duration, device, seconds, loadSeconds?, consentFile, ... }
 /// (bench reads seconds and loadSeconds).
 /// The consent is saved next to the output and in its metadata, and the speech carries the Perth watermark.
 pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64, pace: f64) -> Result<Answer> {
-    use sha2::{Digest, Sha256};
+    use std::io::Write;
     require_file(sample)?;
-    if consent.trim().chars().count() < 10 {
-        bail!(
-            "Cloning a voice needs --consent \"...\" : who the voice belongs to and that they agreed, e.g. --consent \"Sam Lee agreed on 2026-11-18 to use their voice for the product video\"."
-        );
-    }
+    require_consent(
+        consent,
+        "Cloning a voice needs --consent \"...\" : who the voice belongs to and that they agreed, e.g. --consent \"Sam Lee agreed on 2026-11-18 to use their voice for the product video\".",
+    )?;
     if text.trim().is_empty() {
         bail!("Give the words to say with --text (or --file script.txt).");
     }
@@ -765,21 +772,8 @@ pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64
         let comment = format!("comment=AI voice clone (Chatterbox, watermarked). Consent: {consent}");
         ffmpeg(&strings!["-i", marked, "-ar", "24000", "-metadata", comment, output])
     })?;
-    let name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    // The command line hands this command a temporary output name (".joedit-k3x9q2-clone.wav") that becomes the
-    // real name when it worked: the record names the real file.
-    let output_name = name(&final_output(output));
-    let record = [
-        "joEdit voice clone record".to_string(),
-        format!("date: {}", iso_now()),
-        format!("consent: {consent}"),
-        format!("voice sample: {} (sha256 {})", name(sample), hex::encode(Sha256::digest(std::fs::read(sample)?))),
-        format!("output: {output_name} (watermarked by Chatterbox/Perth)"),
-        format!("text: {text}"),
-    ]
-    .join("\n");
-    let consent_file = format!("{output}.consent.txt");
-    std::fs::write(&consent_file, record + "\n")?;
+    let consent_file = write_consent(output, "voice clone", consent, &[("voice sample", sample)], "watermarked by Chatterbox/Perth")?;
+    std::fs::OpenOptions::new().append(true).open(&consent_file)?.write_all(format!("text: {text}\n").as_bytes())?;
     let mut result = Answer::new();
     result.insert("duration".into(), json!(round(probe(output)?.duration())));
     result.insert("device".into(), json!("cpu"));
@@ -796,6 +790,150 @@ pub fn clone(output: &str, sample: &str, text: &str, consent: &str, emotion: f64
         result.insert("warnings".into(), json!([format!("The speech stopped at {} s, the most one clone says: clone a long script in parts.", MOST_SPEECH_TOKENS / 25)]));
     }
     Ok(result)
+}
+
+// ---------- A photo that talks (the talk model on the audio engine) ----------
+// Ampixa TalkingHead: it hears the speech, moves the face (mouth, eyes, head) and puts it back into the photo, at 25
+// frames a second. joEdit asks for the consent of the person pictured, like voice clone does.
+
+/// How the person looks while talking. emotion: one of TALK_EMOTIONS (default: from the voice). motion: how much the
+/// head moves, 1 = natural, 0 = still. seed: the same seed gives the same movement again.
+#[derive(Debug, Clone, Default)]
+pub struct TalkOptions {
+    pub emotion: Option<String>,
+    pub motion: Option<f64>,
+    pub seed: Option<f64>,
+}
+
+pub const TALK_EMOTIONS: &[&str] = &["neutral", "happy", "sad", "angry", "surprise", "fear", "disgust", "contempt"];
+const TALK_FPS: f64 = 25.0;
+
+/// Can `talk` run here: { installed, engine, install, secondsPerItem (per second of speech, from the last run here) }.
+pub fn can_talk() -> Value {
+    let installed = require_audio_model("talk").is_ok();
+    json!({ "installed": installed, "engine": "talk", "install": format!("{CLI} install talk"), "secondsPerItem": seconds_last_time("talk per second of speech") })
+}
+
+/// Make the face in a photo speak a voice recording. consent: who is pictured and that they agreed (required).
+/// The picture keeps its framing (at most 1920 pixels on its long side); the sound is the recording itself.
+/// Answers { duration, width, height, seed, seconds, consentFile }.
+pub fn talk(photo: &str, speech: &str, output: &str, consent: &str, options: &TalkOptions) -> Result<Answer> {
+    require_file(photo)?;
+    require_file(speech)?;
+    require_consent(
+        consent,
+        "Making a person talk needs --consent \"...\" : who is pictured and that they agreed (or that no real person is pictured), e.g. --consent \"Sam Lee agreed on 2026-11-18 to speak in the product video\".",
+    )?;
+    if !takes_audio(output) {
+        bail!("The output is a video with sound: name it .mp4, .mov or .webm.");
+    }
+    if let Some(emotion) = options.emotion.as_deref().filter(|e| !TALK_EMOTIONS.contains(e)) {
+        bail!("Unknown emotion \"{emotion}\". Emotions: {}", TALK_EMOTIONS.join(", "));
+    }
+    let motion = options.motion.unwrap_or(1.0);
+    if !(0.0..=2.0).contains(&motion) {
+        bail!("--motion is 0 (the head stays still) to 2 (a lot), 1 = natural.");
+    }
+    let info = probe(speech)?;
+    if info.audio().is_none() {
+        bail!("\"{speech}\" has no sound to speak.");
+    }
+    let duration = info.duration();
+    require_audio_model("talk")?;
+    let seed = options.seed.map_or_else(|| (random_u64() % 1_000_000) as f64, f64::floor);
+    let started = std::time::Instant::now();
+    let (width, height) = with_temp_dir(|folder| {
+        // The photo upright, with even sides of at most 1920 pixels (the engine's own limit), and the speech as the
+        // engine hears it (16,000 per second, mono).
+        let picture = open_picture(photo)?;
+        let scale = (1920.0 / f64::from(picture.width().max(picture.height()))).min(1.0);
+        let side = |length: u32| even(f64::from(length) * scale);
+        let (width, height) = (side(picture.width()), side(picture.height()));
+        let still = file_in(folder, "photo.png");
+        let picture = image::imageops::resize(&picture, width, height, image::imageops::FilterType::Lanczos3);
+        image::DynamicImage::ImageRgba8(picture).to_rgb8().save(&still)?;
+        let heard = file_in(folder, "speech.wav");
+        ffmpeg(&strings!["-i", speech, "-vn", "-ac", "1", "-ar", "16000", heard])?;
+
+        let mut args = strings![
+            "--mode", "streaming", "--audio", heard, "--request-option", format!("reference_image_file={still}"),
+            "--request-option", format!("head_motion={motion}"), "--request-option", format!("seed={seed}")
+        ];
+        if let Some(emotion) = &options.emotion {
+            args.extend(strings!["--request-option", format!("emotion={emotion}")]);
+        }
+        let silent = file_in(folder, "talk.mp4");
+        // On the GPU; when that fails for another reason than the photo, once more on the processor.
+        talk_frames(&args, folder, &silent, speech, width, height, duration, "")
+            .or_else(|error| if error.to_string().contains("face") { Err(error) } else { talk_frames(&args, folder, &silent, speech, width, height, duration, "cpu") })?;
+        ffmpeg(&strings!["-i", silent, "-map", "0", "-c", "copy", "-metadata", format!("comment=AI talking photo (TalkingHead). Consent: {consent}"), output])
+            .map(|()| (width, height))
+    })?;
+    let seconds = started.elapsed().as_secs_f64();
+    remember_seconds("talk per second of speech", seconds / duration.max(0.1));
+    let consent_file = write_consent(output, "talking photo", consent, &[("photo", photo), ("voice", speech)], "made by TalkingHead")?;
+    answer(json!({ "duration": round(probe(output)?.duration()), "width": width, "height": height, "seed": seed, "seconds": round_to(seconds, 1), "consentFile": consent_file }))
+}
+
+// Run the engine and encode its frames as they come: it writes each one as a raw picture file (7 MB at 1920 pixels),
+// which is deleted once encoded, so a long speech fills neither the memory nor the disk.
+#[allow(clippy::too_many_arguments)]
+fn talk_frames(args: &[String], folder: &std::path::Path, output: &str, speech: &str, width: u32, height: u32, duration: f64, backend: &str) -> Result<()> {
+    let frames = folder.join(format!("frames{backend}"));
+    std::fs::create_dir_all(&frames)?;
+    let (messages, stderr) = Messages::new()?;
+    let mut command = audio_engine("talk", "talkinghead", "gen", backend)?;
+    let mut engine = command.args(args).arg("--out-dir").arg(&frames).stdout(std::process::Stdio::null()).stderr(stderr).spawn()?;
+    let total = js_round(duration * TALK_FPS);
+    let encoded = (|| -> Result<usize> {
+        let mut video = write_video(output, &VideoOptions { width, height, fps: TALK_FPS, audio: Some(speech.to_string()), ..Default::default() })?;
+        let file = |n: usize| frames.join(format!("talkinghead_video_{n:06}.rgb"));
+        let mut n = 0;
+        loop {
+            let ended = engine.try_wait()?;
+            // A frame is complete once the next one is there (or the engine has ended).
+            while file(n).exists() && (ended.is_some() || file(n + 1).exists()) {
+                let rgb = std::fs::read(file(n))?;
+                if rgb.len() != width as usize * height as usize * 3 {
+                    bail!("The audio engine made a frame of another size than the photo.");
+                }
+                video.write(&rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect::<Vec<u8>>())?;
+                std::fs::remove_file(file(n))?;
+                n += 1;
+                job_progress(&format!("talking photo: frame {n} of {total}"));
+            }
+            match ended {
+                Some(status) if status.success() && n > 0 => return video.finish().map(|()| n),
+                Some(_) => bail!("{}", audio_engine_error(&messages.read())),
+                None => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+    })();
+    if let Err(error) = encoded {
+        let _ = engine.kill();
+        let _ = engine.wait();
+        let _ = std::fs::remove_dir_all(&frames);
+        if error.to_string().contains("no usable face") {
+            bail!("No face was found in the photo. Use one person looking at the camera, the face large and not covered, the mouth closed.");
+        }
+        bail!("The talking photo failed: {error:#}");
+    }
+    Ok(())
+}
+
+// Keep who agreed next to a made file (<output>.consent.txt): what it was made from, with each file's fingerprint.
+fn write_consent(output: &str, what: &str, consent: &str, sources: &[(&str, &str)], made: &str) -> Result<String> {
+    let name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut record = strings![format!("joEdit {what} record"), format!("date: {}", iso_now()), format!("consent: {consent}")];
+    for (label, file) in sources {
+        record.push(format!("{label}: {} (sha256 {})", name(file), sha256_of(std::path::Path::new(file))?));
+    }
+    // The command line hands a command a temporary output name (".joedit-k3x9q2-clone.wav") that becomes the real
+    // name when it worked: the record names the real file.
+    record.push(format!("output: {} ({made})", name(&final_output(output))));
+    let file = format!("{output}.consent.txt");
+    std::fs::write(&file, record.join("\n") + "\n")?;
+    Ok(file)
 }
 
 // ---------- Voice cloning: Chatterbox in ONNX Runtime ----------

@@ -1,5 +1,5 @@
-// Pinned downloads, used by both build.rs (a source checkout: lib/libs/ffmpeg, lib/libs/onnxruntime) and shared.rs
-// (the ffmpeg and onnxruntime add-ons, `joedit setup` / `joedit install`), so both always get the same, checked build.
+// Pinned downloads, used by both build.rs (a source checkout: lib/libs/ffmpeg, onnxruntime, audio) and shared.rs
+// (the ffmpeg, onnxruntime and audio add-ons, `joedit setup` / `joedit install`), so both always get the same, checked build.
 // Both include!() this file (it is not a module), so it names everything by its full path.
 
 // ---------- FFmpeg ----------
@@ -139,5 +139,69 @@ pub fn fetch_onnxruntime(folder: &std::path::Path, os: &str, arch: &str) -> Resu
     std::fs::write(&part, &library).map_err(|e| e.to_string())?;
     std::fs::rename(&part, folder.join(name)).map_err(|e| e.to_string())?;
     let note = format!("onnxruntime {ONNXRUNTIME_VERSION} {entry}\n{url}\nbytes {start}+{length}, sha256 {sha256}\nMIT License, Microsoft: https://onnxruntime.ai\n");
+    std::fs::write(folder.join("VERSION"), note).map_err(|e| e.to_string())
+}
+
+// ---------- audio.cpp (the audio add-on) ----------
+// The engine of the generative sound models: sound effects, the expressive voice and talking photos. One C++ program
+// (ggml inside, no Python) on Metal, Vulkan or the processor: https://github.com/0xShug0/audio.cpp (Apache-2.0).
+/// The audio.cpp release.
+pub const AUDIOCPP_RELEASE: &str = "0.9.9";
+
+/// audio.cpp's build for a system, with its SHA-256 (from the GitHub release). The Windows and Linux ones carry the
+/// Vulkan GPU driver code and processor code for every x64 chip, and load what the computer has.
+/// There is no Linux arm64 build.
+pub fn audiocpp_build(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
+    Some(match (os, arch) {
+        ("macos", "aarch64") => ("macos-arm64-metal.tar.gz", "bf02f66333e74a22cf30423e9780e4a00f6de9c61ca3236073895c3ef4098e25"),
+        ("macos", "x86_64") => ("macos-x64-cpu.tar.gz", "41bcd24b96cfc76e8e7fbe3622cbae846008826d15da76f737f89adffda185fc"),
+        ("linux", "x86_64") => ("ubuntu-x64-vulkan-portable.tar.gz", "6c01ed5f6a6a6add1d15978ed91f4e229f0f10bbaa7f4a7eb1dd98f7ad8a4564"),
+        ("windows", "x86_64") => ("windows-x64-vulkan-portable.zip", "99e8a05111441e504b9c3df7a4f8c4a3d79abc3fd2c4ea14e50d09e11718295f"),
+        _ => return None,
+    })
+}
+
+/// True if a folder holds the pinned audio.cpp of a system: its program and the build's VERSION stamp.
+pub fn audiocpp_ready(folder: &std::path::Path, os: &str, arch: &str) -> bool {
+    let program = if os == "windows" { "audiocpp_cli.exe" } else { "audiocpp_cli" };
+    audiocpp_build(os, arch).is_some_and(|(asset, _)| folder.join(program).exists() && first_line_is(&folder.join("VERSION"), &format!("audio.cpp {AUDIOCPP_RELEASE} {asset}")))
+}
+
+/// Put audio.cpp (its command-line program, the libraries beside it, its licence and a VERSION note) in a folder,
+/// unless the pinned one is already there.
+pub fn fetch_audiocpp(folder: &std::path::Path, os: &str, arch: &str) -> Result<(), String> {
+    use std::io::Read;
+    let Some((asset, sha256)) = audiocpp_build(os, arch) else {
+        return Err(format!("There is no audio engine (audio.cpp) build for {os} {arch}."));
+    };
+    if audiocpp_ready(folder, os, arch) {
+        return Ok(());
+    }
+    let url = format!("https://github.com/0xShug0/audio.cpp/releases/download/v{AUDIOCPP_RELEASE}/audio-v{AUDIOCPP_RELEASE}-bin-{asset}");
+    let failed = |error: String| format!("Getting the audio engine from {url} failed: {error}");
+    let mut packed = Vec::new();
+    ureq::get(&url).call().map_err(|e| failed(e.to_string()))?.into_body().into_reader().read_to_end(&mut packed).map_err(|e| failed(e.to_string()))?;
+    let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&packed));
+    if got != sha256 {
+        return Err(failed(format!("wrong checksum (expected {sha256}, got {got})")));
+    }
+    // Unpack beside the folder's files, then keep the program and its libraries (not the server and converter
+    // programs, nor the folders of tools and model descriptions, which the program has built in).
+    let unpack = folder.join("unpack");
+    let packed = std::io::Cursor::new(packed);
+    if asset.ends_with(".zip") {
+        zip::ZipArchive::new(packed).and_then(|mut zip| zip.extract(&unpack)).map_err(|e| failed(e.to_string()))?;
+    } else {
+        tar::Archive::new(flate2::read::GzDecoder::new(packed)).unpack(&unpack).map_err(|e| failed(e.to_string()))?;
+    }
+    for entry in std::fs::read_dir(&unpack).map_err(|e| failed(e.to_string()))?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().is_dir() || name.starts_with("audiocpp_server") || name.starts_with("audiocpp_gguf") {
+            continue;
+        }
+        std::fs::rename(entry.path(), folder.join(&name)).map_err(|e| failed(e.to_string()))?;
+    }
+    let _ = std::fs::remove_dir_all(&unpack);
+    let note = format!("audio.cpp {AUDIOCPP_RELEASE} {asset}\n{url}\nsha256 {sha256}\nApache-2.0: https://github.com/0xShug0/audio.cpp\n");
     std::fs::write(folder.join("VERSION"), note).map_err(|e| e.to_string())
 }
