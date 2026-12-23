@@ -1,7 +1,7 @@
 //! Picture editing: resize, crop, rotate, flip, colors, blur, text, fit, compose (layers of pictures, text and
-//! shapes), batch, animate (Ken Burns), AI generate (image pack), upscale (upscaler asset), cutout and depth
-//! (ONNX models) and parallax (a GPU shader via fx). Pictures are `image::RgbaImage`s (see shared.rs);
-//! drawing (text, design layers, rotation, blur) is Skia.
+//! shapes), batch, animate (Ken Burns), AI generate and edit (image pack, with reference pictures and depth maps),
+//! upscale (image pack's SeedVR2, or the upscaler asset), cutout and depth (ONNX models) and parallax (a GPU shader
+//! via fx). Pictures are `image::RgbaImage`s (see shared.rs); drawing (text, design layers, rotation, blur) is Skia.
 //! CLI:     joedit picture <command> <input> <output> [--flags]
 //! Library: picture::resize, picture::fit, picture::compose ...
 
@@ -1133,40 +1133,154 @@ pub fn animate(input: &str, output: &str, options: &AnimateOptions) -> Result<Fr
 
 // ---------- AI: make, enlarge, cut out, measure depth ----------
 
-/// Options for `generate`. Defaults: 1024x1024, 9 steps.
+/// What to draw (generate) or change (edit). Defaults: 1024x1024, the model's own number of steps, a random seed.
 #[derive(Debug, Clone, Default)]
-pub struct GenerateOptions {
+pub struct Generate {
+    pub prompt: String,
+    /// Up to MOST_REFS pictures of what must stay the same (a person, a product, a place, a style). The prompt
+    /// calls them "image 1", "image 2" ... in this order.
+    pub refs: Vec<String>,
+    /// A depth map (near = white) whose composition the picture follows: from `picture depth`, a 3D render or drawn.
+    pub depth: Option<String>,
     pub width: Option<f64>,
     pub height: Option<f64>,
     pub steps: Option<f64>,
     pub seed: Option<f64>,
+    /// "auto" (klein), "klein" or "z-image" (text only; `install image --extra z-image`).
+    pub model: Option<String>,
 }
 
-/// Make a picture from a description (image pack: Z-Image Turbo). Same seed + prompt = same picture.
+/// The most reference pictures one drawing can use.
+pub const MOST_REFS: usize = 3;
+/// The picture models of the image pack.
+pub const PICTURE_MODELS: &[&str] = &["auto", "z-image", "klein"];
+
+// A model of the image pack that is on disk (packs/image/run.py writes <name>.ready when it has downloaded one).
+fn has_picture_model(name: &str) -> bool {
+    PACK_ENVIRONMENTS.join("image").join("models").join(format!("{name}.ready")).exists()
+}
+
+// How long the last picture took on this computer, for can_generate.
+fn last_seconds_file() -> std::path::PathBuf {
+    PACK_ENVIRONMENTS.join("image").join("last-seconds")
+}
+
+/// Whether pictures can be made here: { installed, engine, install, secondsPerItem (how long the last one took on this
+/// computer, null before the first), references, depth, models }.
+pub fn can_generate() -> Value {
+    let seconds = std::fs::read_to_string(last_seconds_file()).ok().and_then(|text| text.trim().parse::<f64>().ok());
+    let models: Vec<&str> = ["klein", "z-image"].into_iter().filter(|name| has_picture_model(name)).collect();
+    json!({
+        "installed": is_pack_installed("image") && has_picture_model("klein"),
+        "engine": "FLUX.2 klein 4B",
+        "install": format!("{CLI} install image"),
+        "secondsPerItem": seconds,
+        "references": MOST_REFS,
+        "depth": true,
+        "models": models,
+    })
+}
+
+/// Make a picture from a description, with the image pack. References keep a person, product or place the same from
+/// picture to picture, and a depth map sets the composition. The same seed, prompt and references give the same picture.
 /// Answers the pack's result (bench reads seconds, loadSeconds, ramGb, vramGb).
-pub fn generate(output: &str, prompt: &str, options: &GenerateOptions) -> Result<Answer> {
-    if prompt.trim().is_empty() {
+pub fn generate(output: &str, options: &Generate) -> Result<Answer> {
+    if options.prompt.trim().is_empty() {
         bail!("Describe the picture with --prompt, e.g. --prompt \"a lighthouse at dawn, film photo\".");
     }
-    let (width, height) = (options.width.unwrap_or(1024.0), options.height.unwrap_or(1024.0));
+    let size = (options.width.unwrap_or(1024.0), options.height.unwrap_or(1024.0));
+    draw(None, output, options, size)
+}
+
+/// Change a picture by describing the change ("make it night, keep everything else the same"). The result has the
+/// input's size and framing. The prompt calls the input "image 1" and the references "image 2" ...
+/// mask: a black and white picture of the same shape; only its white parts change, the rest stays the input's own pixels.
+pub fn edit(input: &str, output: &str, options: &Generate, mask: Option<&str>) -> Result<Answer> {
+    if options.prompt.trim().is_empty() {
+        bail!("Say what to change with --prompt, e.g. --prompt \"Make it night. Keep everything else the same.\"");
+    }
+    let picture = open_picture(&require_file(input)?)?;
+    let mask = mask.map(|mask| open_picture(&require_file(mask)?)).transpose()?;
+    let size = (f64::from(picture.width()), f64::from(picture.height()));
+    if mask.is_none() {
+        return draw(Some(&picture), output, options, size);
+    }
+    with_temp_dir(|folder| {
+        let edited = file_in(folder, "edited.png");
+        let result = draw(Some(&picture), &edited, options, size)?;
+        save_picture(&keep_outside(&picture, &open_picture(&edited)?, &mask.expect("a mask")), output, 0)?;
+        Ok(result)
+    })
+}
+
+// The edited picture where the mask is white and the original where it is black, with a soft edge between them.
+fn keep_outside(original: &RgbaImage, edited: &RgbaImage, mask: &RgbaImage) -> RgbaImage {
+    let (width, height) = original.dimensions();
+    let mask = image::DynamicImage::ImageRgba8(scale_picture(mask, width, height)).to_luma8();
+    let mask = imageops::blur(&mask, (width.min(height) as f32 / 400.0).max(0.5));
+    RgbaImage::from_fn(width, height, |x, y| {
+        let (old, new, amount) = (original.get_pixel(x, y).0, edited.get_pixel(x, y).0, u32::from(mask.get_pixel(x, y).0[0]));
+        image::Rgba(std::array::from_fn(|c| ((u32::from(new[c]) * amount + u32::from(old[c]) * (255 - amount) + 127) / 255) as u8))
+    })
+}
+
+// Run the image pack for generate (no input) or edit, and save exactly width x height pixels.
+fn draw(input: Option<&RgbaImage>, output: &str, options: &Generate, (width, height): (f64, f64)) -> Result<Answer> {
     for (name, value) in [("width", width), ("height", height)] {
-        if !(64.0..=4096.0).contains(&value) {
+        if input.is_none() && !(64.0..=4096.0).contains(&value) {
             bail!("--{name} must be between 64 and 4096 pixels, got {}.", json_text(&value));
         }
     }
-    let steps = options.steps.unwrap_or(9.0);
-    if !(1.0..=100.0).contains(&steps) {
+    if let Some(steps) = options.steps
+        && !(1.0..=100.0).contains(&steps)
+    {
         bail!("--steps must be between 1 and 100, got {}.", json_text(&steps));
+    }
+    if options.refs.len() > MOST_REFS {
+        bail!("Give at most {MOST_REFS} reference pictures, got {}.", options.refs.len());
+    }
+    let model = options.model.as_deref().unwrap_or("auto");
+    if !PICTURE_MODELS.contains(&model) {
+        bail!("--model must be one of {}, got \"{model}\".", PICTURE_MODELS.join(", "));
+    }
+    if model == "z-image" && (input.is_some() || !options.refs.is_empty() || options.depth.is_some()) {
+        bail!("z-image only draws from words: references, --depth and edit need klein (leave --model out).");
     }
     let (width, height) = (width.round(), height.round());
     with_temp_dir(|folder| {
         let made = file_in(folder, "made.png");
-        let mut args = strings![made, "--prompt", prompt, "--width", width, "--height", height, "--steps", steps];
-        if let Some(seed) = options.seed {
-            args.extend(strings!["--seed", seed]);
+        let mut args = strings![made, "--prompt", options.prompt, "--width", width, "--height", height];
+        // The pack gets every picture as an upright PNG, whatever format it was (HEIC, SVG, a rotated phone photo).
+        let copy = |picture: &RgbaImage, name: &str| -> Result<String> {
+            let path = file_in(folder, name);
+            save_picture(picture, &path, 0)?;
+            Ok(path)
+        };
+        if let Some(picture) = input {
+            args.extend(strings!["--edit", copy(picture, "input.png")?]);
+        }
+        for (n, path) in options.refs.iter().enumerate() {
+            args.extend(strings!["--ref", copy(&open_picture(&require_file(path)?)?, &format!("ref-{n}.png"))?]);
+        }
+        if let Some(path) = &options.depth {
+            // In the picture's own shape: a map of another shape is trimmed like a photo would be, not squashed.
+            let shape = FitOptions { aspect: Some(format!("{width}:{height}")), focus: Some("center".into()), ..Default::default() };
+            args.extend(strings!["--depth", copy(&fit_picture(&open_picture(&require_file(path)?)?, &shape)?.0, "depth.png")?]);
+        }
+        for (name, value) in [("--steps", options.steps), ("--seed", options.seed)] {
+            if let Some(value) = value {
+                args.extend(strings![name, value.round()]);
+            }
+        }
+        if model == "z-image" {
+            args.extend(strings!["--model", model]);
         }
         let mut result = answer(run_pack("image", &args)?)?;
-        // The model draws in blocks of 16 pixels (at least 256): a bit bigger, then cropped to the exact size asked for.
+        if let Some(seconds) = result.get("seconds") {
+            let _ = std::fs::write(last_seconds_file(), seconds.to_string());
+        }
+        // The model draws in blocks of 16 pixels (at least 256 on a side, at most about 2 megapixels in all): resized and
+        // trimmed here to the exact size asked for.
         let picture = open_picture(&made)?;
         let rendered = format!("{}x{}", picture.width(), picture.height());
         let exact = if picture.dimensions() == (width as u32, height as u32) {
@@ -1182,18 +1296,51 @@ pub fn generate(output: &str, prompt: &str, options: &GenerateOptions) -> Result
     })
 }
 
-/// Make a picture bigger with AI-restored detail (upscaler asset, Real-ESRGAN). scale: 2, 3 or 4.
-/// style: "photo" for real-world pictures, "art" for drawings, anime and graphics. Answers { width, height, model }.
-pub fn upscale(input: &str, output: &str, scale: f64, style: &str) -> Result<Answer> {
+/// The engines `upscale` can use.
+pub const UPSCALE_ENGINES: &[&str] = &["auto", "seedvr2", "esrgan"];
+
+/// Make a picture bigger with AI-restored detail. scale: 2, 3 or 4. style: "photo" for real-world pictures, "art" for
+/// drawings, anime and graphics. engine: "seedvr2" (the image pack's restorer, Apple Silicon, the most faithful),
+/// "esrgan" (the upscaler asset, any system) or "auto" (seedvr2 for photos where it is installed, else esrgan).
+/// Answers { width, height, model }.
+pub fn upscale(input: &str, output: &str, scale: f64, style: &str, engine: &str) -> Result<Answer> {
     require_file(input)?;
-    let folder = ASSETS.join("upscaler");
-    let program = folder.join(exe_name("realesrgan-ncnn-vulkan"));
-    if !program.exists() {
-        bail!("Upscaling needs the upscaler. Run: {CLI} install upscaler");
-    }
     if ![2.0, 3.0, 4.0].contains(&scale) {
         bail!("--scale must be 2, 3 or 4.");
     }
+    if !UPSCALE_ENGINES.contains(&engine) {
+        bail!("--engine must be one of {}, got \"{engine}\".", UPSCALE_ENGINES.join(", "));
+    }
+    let esrgan = ASSETS.join("upscaler").join(exe_name("realesrgan-ncnn-vulkan")).exists();
+    if engine == "seedvr2" || (engine == "auto" && has_picture_model("upscale") && (style != "art" || !esrgan)) {
+        return upscale_seedvr2(input, output, scale);
+    }
+    if !esrgan {
+        let best = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { format!(" (or, slower and more faithful: {CLI} install image --extra upscale)") } else { String::new() };
+        bail!("Upscaling needs the upscaler. Run: {CLI} install upscaler{best}");
+    }
+    upscale_esrgan(input, output, scale, style)
+}
+
+// SeedVR2, in the image pack's worker.
+fn upscale_seedvr2(input: &str, output: &str, scale: f64) -> Result<Answer> {
+    let picture = open_picture(input)?;
+    let (width, height) = (f64::from(picture.width()) * scale, f64::from(picture.height()) * scale);
+    with_temp_dir(|temp| {
+        let (source, big) = (file_in(temp, "in.png"), file_in(temp, "big.png"));
+        save_picture(&picture, &source, 0)?;
+        let mut result = answer(run_pack("image", &strings![big, "--upscale", source, "--width", width, "--height", height])?)?;
+        resize(&big, output, width, height)?;
+        result.insert("width".into(), json!(width));
+        result.insert("height".into(), json!(height));
+        Ok(result)
+    })
+}
+
+// Real-ESRGAN, a program of its own.
+fn upscale_esrgan(input: &str, output: &str, scale: f64, style: &str) -> Result<Answer> {
+    let folder = ASSETS.join("upscaler");
+    let program = folder.join(exe_name("realesrgan-ncnn-vulkan"));
     let model = if style == "art" { "realesrgan-x4plus-anime" } else { "realesrgan-x4plus" };
     // The upright picture as a PNG for the upscaler.
     let picture = open_picture(input)?;
@@ -1501,6 +1648,20 @@ pub fn convert(input: &str, output: &str, quality: u32) -> Result<()> {
 
 // ---------- Commands ----------
 
+// The flags generate and edit share.
+fn generate_flags(a: &Args) -> Result<Generate> {
+    Ok(Generate {
+        prompt: a.flag("prompt").unwrap_or("").to_string(),
+        refs: ["ref", "ref2", "ref3"].iter().filter_map(|name| a.flag_string(name)).collect(),
+        depth: a.flag_string("depth"),
+        width: a.number("width")?,
+        height: a.number("height")?,
+        steps: a.number("steps")?,
+        seed: a.number("seed")?,
+        model: a.flag_string("model"),
+    })
+}
+
 pub fn commands() -> Commands {
     Commands::from([
         ("info", Command::new("info <input>", |a| answer(info(&require_file(a.arg(0))?)?))),
@@ -1629,27 +1790,40 @@ pub fn commands() -> Commands {
         (
             "generate",
             Command::new(
-                r#"generate <output.png> --prompt "what to show, style, light" [--width 1024] [--height 1024] [--seed N] [--steps 9]  (needs: install image)"#,
+                format!(
+                    r#"generate <output.png> --prompt "what to show, style, light" [--ref a.png] [--ref2 b.png] [--ref3 c.png] [--depth map.png] [--width 1024] [--height 1024] [--steps 4] [--seed N] [--model {}]  (--ref: a person, product or place to keep the same, "image 1" in the prompt; needs: install image)"#,
+                    PICTURE_MODELS.join("|")
+                ),
                 |a| {
                     if a.arg(0).is_empty() {
                         bail!("Missing output path.");
                     }
-                    let options = GenerateOptions {
-                        width: Some(optional_number_flag(a, "width", 1024.0)?),
-                        height: Some(optional_number_flag(a, "height", 1024.0)?),
-                        steps: Some(optional_number_flag(a, "steps", 9.0)?),
-                        seed: a.number("seed")?,
-                    };
-                    generate(a.arg(0), a.flag("prompt").unwrap_or(""), &options)
+                    generate(a.arg(0), &generate_flags(a)?)
+                },
+            ),
+        ),
+        (
+            "edit",
+            Command::new(
+                r#"edit <input> <output.png> --prompt "what to change" [--ref a.png] [--ref2 b.png] [--ref3 c.png] [--mask white-changes.png] [--steps 4] [--seed N]  (keeps the size and framing; the input is "image 1" in the prompt, --ref "image 2"; needs: install image)"#,
+                |a| {
+                    let (input, output) = in_out(a)?;
+                    edit(&input, &output, &generate_flags(a)?, a.flag("mask"))
                 },
             ),
         ),
         (
             "upscale",
-            Command::new("upscale <input> <output> [--scale 2|3|4] [--style photo|art]  (needs: install upscaler)", |a| {
-                let (input, output) = in_out(a)?;
-                upscale(&input, &output, optional_number_flag(a, "scale", 4.0)?, a.flag("style").unwrap_or("photo"))
-            }),
+            Command::new(
+                format!(
+                    "upscale <input> <output> [--scale 2|3|4] [--style photo|art] [--engine {}]  (needs: install upscaler, or on Apple Silicon the better install image --extra upscale)",
+                    UPSCALE_ENGINES.join("|")
+                ),
+                |a| {
+                    let (input, output) = in_out(a)?;
+                    upscale(&input, &output, optional_number_flag(a, "scale", 4.0)?, a.flag("style").unwrap_or("photo"), a.flag("engine").unwrap_or("auto"))
+                },
+            ),
         ),
         (
             "cutout",

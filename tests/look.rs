@@ -365,7 +365,7 @@ fn faces_finds_faces_and_blur_faces_hides_them_in_a_moving_video() {
     }
     // A made-up photo of two people (made on this computer), then a 2 s pan across it.
     ok(&[
-        "picture", "generate", &file("people.jpg"), "--prompt", "candid photo of two friends laughing at a cafe table, faces visible",
+        "picture", "generate", &file("people.jpg"), "--prompt", "candid photo of two friends laughing at a cafe table, faces visible, a plain brick wall behind them, nobody else in the room",
         "--width", "768", "--height", "512", "--seed", "7",
     ]);
     let found = ok_json(&["look", "faces", &file("people.jpg")]);
@@ -377,7 +377,11 @@ fn faces_finds_faces_and_blur_faces_hides_them_in_a_moving_video() {
     let result = ok_json(&["video", "blur-faces", &file("people.mp4"), &file("blurred.mp4")]);
     assert_eq!(result["mostFaces"], 2);
     assert!(video::info(&file("blurred.mp4")).unwrap().has_audio);
-    // The face is now smooth: its detail (difference from a blurred copy) drops a lot; the table below does not change.
+    // The face is now smooth: its detail (difference from a blurred copy) drops a lot. Where the first face is in the
+    // video after 1 s: 1.25 times bigger, with the pan 80 px along and 40 px down.
+    let face = &found["things"][0];
+    let at = |key: &str| face[key].as_f64().unwrap() * 1.25;
+    let region = format!("60:80:{:.0}:{:.0}", at("x") + at("width") / 2.0 - 30.0 - 80.0, at("y") + at("height") / 2.0 - 40.0 - 40.0);
     let detail = |path: &str, region: &str| {
         let output = std::process::Command::new(joedit::core::shared::FFMPEG.as_str())
             .args(["-hide_banner", "-ss", "1", "-i", path, "-frames:v", "1", "-vf", &format!("crop={region},edgedetect,signalstats,metadata=print"), "-f", "null", "-"])
@@ -386,7 +390,7 @@ fn faces_finds_faces_and_blur_faces_hides_them_in_a_moving_video() {
         let log = String::from_utf8_lossy(&output.stderr).into_owned();
         regex::Regex::new(r"YAVG=([\d.]+)").unwrap().captures(&log).map(|c| c[1].parse::<f64>().unwrap()).unwrap_or(0.0)
     };
-    assert!(detail(&file("blurred.mp4"), "60:80:150:90") < detail(&file("people.mp4"), "60:80:150:90") * 0.5, "face not blurred");
+    assert!(detail(&file("blurred.mp4"), &region) < detail(&file("people.mp4"), &region) * 0.5, "face not blurred");
 }
 
 #[test]
