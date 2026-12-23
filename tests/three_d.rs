@@ -123,8 +123,9 @@ fn render_checks_its_settings_and_scripts_use_font_names() {
     if !has_blender() {
         return skip("Blender not found");
     }
-    fs::write(file("words3d.py"), "text3d(\"HI\", font=\"Bebas Neue\")\n").unwrap();
-    ok(&["3d", "render", &file("words3d.py"), &file("words3d.png"), "--width", "160", "--height", "90", "--draft"]);
+    // (3.2's order of arguments, and a frame rate that is not whole.)
+    fs::write(file("words3d.py"), "text3d(\"HI\", 1, 0.15, 0.02, \"Bebas Neue\", material(\"#FF0000\"))\n").unwrap();
+    ok(&["3d", "render", &file("words3d.py"), &file("words3d.png"), "--width", "160", "--height", "90", "--draft", "--fps", "29.97"]);
     fs::write(file("badfont.py"), "text3d(\"HI\", font=\"Nope Sans\")\n").unwrap();
     let bad = cli(&["3d", "render", &file("badfont.py"), &file("x.png"), "--width", "160", "--height", "90", "--draft"]);
     assert!(bad.code == 1 && bad.stderr.contains("Unknown font \"Nope Sans\""), "{}", bad.stderr);
@@ -346,6 +347,29 @@ fn the_asset_catalogue_is_pinned_and_searchable() {
     assert_eq!(ok_json(&["3d", "assets", "xylophone"])["found"], 0);
     let unknown = cli(&["install", "3d:not_a_thing"]);
     assert!(unknown.code == 1 && unknown.stderr.contains("not_a_thing"), "{}", unknown.stderr);
+}
+
+#[test]
+fn dropped_things_tip_over_and_stay_down() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    // Its origin is at its foot, like the catalogue's things: it must not stand up again like a roly-poly.
+    let script = r#"
+floor = ground()
+post = shape("cylinder", size=(0.1, 0.1, 0.3), location=(0, 0, 0.15))
+post.data.transform(Matrix.Translation((0, 0, 0.15 / post.scale.z)))
+post.rotation_euler = (math.radians(70), 0, math.radians(30))
+place(post, lift=0.02)
+print(round(bounds(post)[0].z, 3))
+settle([post], on=floor)
+low, high = bounds(post)
+print(abs(low.z) < 0.005, abs(high.z - 0.1) < 0.005)
+shoot([post])
+"#;
+    fs::write(file("drop.py"), script).unwrap();
+    let result = ok_json(&["3d", "render", &file("drop.py"), &file("drop.png"), "--width", "160", "--height", "90", "--draft"]);
+    assert_eq!(result["printed"], serde_json::json!(["0.02", "True True"]));
 }
 
 #[test]

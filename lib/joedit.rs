@@ -493,7 +493,13 @@ fn download_and_swap(latest: &str, zip_name: &str, work: &Path, exe: &Path) -> (
     let prepared = (|| -> Result<_> {
         let zip = work.join("joEdit.zip");
         eprintln!("Downloading joEdit {latest} ({zip_name})");
-        download(&format!("{RELEASES}/latest/download/{zip_name}"), &zip)?;
+        let release = format!("{RELEASES}/download/v{latest}"); // that release, also if a newer one appears meanwhile
+        download(&format!("{release}/{zip_name}"), &zip)?;
+        let sums = work.join("SHA256SUMS");
+        download(&format!("{release}/SHA256SUMS"), &sums)?;
+        if !fs::read_to_string(&sums)?.contains(&format!("{}  {zip_name}", sha256_of(&zip)?)) {
+            bail!("The download of {zip_name} is not the released file (its checksum differs): nothing was changed. Try again.");
+        }
         unzip(&zip, &work.join("new"))?;
         // The zip holds a joEdit/ folder, or (Windows) the files themselves.
         let new = if work.join("new").join("joEdit").is_dir() { work.join("new").join("joEdit") } else { work.join("new") };

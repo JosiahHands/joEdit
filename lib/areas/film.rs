@@ -1621,8 +1621,11 @@ fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults
     if let Some(asked) = slot.asked {
         faults.push(fault("line-lengthens", id, format!("the line needs {} s, `duration` is {asked}{}", round(slot.length()), if time.estimated { " (some lines are not spoken yet: estimated)" } else { "" }), "keep it, cut words, or let the line run over the cuts with `lead` and `tail`").path(at("line")).at(slot.start));
     }
+    if let Some((kind, _, _)) = shot.enters_with().filter(|(kind, _, _)| kind.ends_with(".glsl")) {
+        missing_file(project, id, Some(&kind), &at("cut/type"), faults);
+    }
     match &shot.cut {
-        Some(CutSpec::Name(name)) if !CUTS.iter().any(|(cut, _, _)| cut == name) => faults.push(value("cut", format!("cut \"{name}\""), &format!("use {}, or {{\"type\": an engine transition, \"duration\": 0.5}}", CUTS.iter().map(|c| c.0).collect::<Vec<_>>().join(", ")))),
+        Some(CutSpec::Name(name)) if !CUTS.iter().any(|(cut, _, _)| cut == name) => faults.push(value("cut", format!("cut \"{name}\""), &format!("use {}, or {{\"type\": an engine transition or your own .glsl file, \"duration\": 0.5}}", CUTS.iter().map(|c| c.0).collect::<Vec<_>>().join(", ")))),
         Some(_) if n == 0 && slot.enter.is_none() && shot.enters_with().is_some() => faults.push(value("cut", "the first shot has nothing to come from".into(), "leave out its `cut`")),
         _ => {}
     }

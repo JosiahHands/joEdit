@@ -94,6 +94,15 @@ url="${JOEDIT_URL:-https://github.com/JosiahHands/joEdit/releases/latest/downloa
 echo "Downloading $url"
 curl -fL --progress-bar -o "$tmp/joEdit.zip" "$url"
 
+# Check it against the release's list of checksums (3.1 and older, and your own $JOEDIT_URL, have none).
+if [ -z "${JOEDIT_URL:-}" ] && curl -fsSL -o "$tmp/SHA256SUMS" "${url%/*}/SHA256SUMS" 2> /dev/null; then
+  if command -v sha256sum > /dev/null; then sum=$(sha256sum "$tmp/joEdit.zip"); else sum=$(shasum -a 256 "$tmp/joEdit.zip"); fi
+  if ! grep -q "^${sum%% *}  joEdit-$platform.zip\$" "$tmp/SHA256SUMS"; then
+    echo "The download is not the released file (its checksum differs): nothing was changed. Try again." >&2
+    exit 1
+  fi
+fi
+
 # Unpack it (unzip, or bsdtar, or Python when unzip is missing).
 mkdir -p "$stage"
 if command -v unzip > /dev/null; then

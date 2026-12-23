@@ -218,7 +218,7 @@ def _letters(text, font, weight):
     return found["lines"]
 
 
-def text3d(text, size=1.0, depth=0.15, bevel=0.02, font="Montserrat", weight=700, material=None, location=(0, 0, 0), rotation=(90, 0, 0)):
+def text3d(text, size=1.0, depth=0.15, bevel=0.02, font="Montserrat", material=None, location=(0, 0, 0), rotation=(90, 0, 0), weight=700):
     """Solid 3D letters in any script, centered on `location`, standing up and facing the camera (-Y) by default.
     font: joEdit's "Montserrat", "Bebas Neue", "Inter", "Playfair Display", "JetBrains Mono", a font installed on this
     computer, or a .ttf/.otf path. weight: 100 (hairline) .. 900 (black), for fonts that have weights. "\\n" starts a line."""
@@ -457,6 +457,12 @@ def _corners(thing):
 def bounds(thing):
     """The box around a thing, as it is now: (lowest corner, highest corner) in meters."""
     corners = _corners(thing)
+    # The box of a thing that is turned is bigger than the thing: measure its real corners.
+    turned = [part for part in parts(thing) if any(0.001 < abs(v) < 0.999 for row in part.matrix_world.to_3x3().normalized() for v in row)]
+    if turned:
+        straight = [part for part in parts(thing) if part not in turned]
+        points = _points(turned)
+        corners = [Vector(points.min(axis=0)), Vector(points.max(axis=0))] + (_corners(straight) if straight else [])
     return Vector([min(c[i] for c in corners) for i in range(3)]), Vector([max(c[i] for c in corners) for i in range(3)])
 
 
@@ -1362,8 +1368,8 @@ def _seat(person_, on, at, turn, lift):
     seat = max(tops(goal, (0.12, 0.2, reach - 0.12)))  # where their thighs rest
     thighs = (legs > -0.1) & (legs < reach - 0.08) & (points[:, 2] > knee.z - 0.12)
     bottom, feet = float(points[thighs][:, 2].min()), float(low)
-    # The cushion gives a little; on a low seat the feet stay on the floor rather than in it.
-    rise = max(seat - 0.03 - bottom, min(under.z - feet, seat + 0.05 - bottom))
+    # The cushion gives a little, more when their feet would hang; on a low seat the feet stay on the floor, not in it.
+    rise = max(seat - 0.06 - bottom, min(under.z - feet, seat + 0.05 - bottom))
     person_.location += Vector((goal.x - hips.x, goal.y - hips.y, rise + lift))
     person_["floats"], person_["seat"] = True, chair.name
     bpy.context.view_layer.update()
@@ -1495,7 +1501,7 @@ def _simulate(things, on, frames, bounce, friction):
     everything else is asleep meanwhile: a bowl of scanned fruit takes a second or two."""
     scene = bpy.context.scene
     things = [_root(thing) for thing in things]
-    hulls = [_hull(thing) for thing in things]
+    hulls, middles = zip(*[_hull(thing) for thing in things])
     floor = parts(on)
     asleep = [o for o in scene.objects if o not in hulls and o not in floor and o not in {_root(p) for p in floor} and not o.hide_viewport]
     for obj in asleep:
@@ -1504,7 +1510,7 @@ def _simulate(things, on, frames, bounce, friction):
     world = scene.rigidbody_world
     world.substeps_per_frame, world.solver_iterations = 20, 20
     world.point_cache.frame_start, world.point_cache.frame_end = 1, frames
-    for obj in hulls + floor:
+    for obj in [*hulls, *floor]:
         falls = obj in hulls
         with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj], selected_editable_objects=[obj]):
             bpy.ops.rigidbody.object_add(type="ACTIVE" if falls else "PASSIVE")
@@ -1519,9 +1525,9 @@ def _simulate(things, on, frames, bounce, friction):
     for frame in range(1, frames + 1):
         scene.frame_set(frame)
         graph = bpy.context.evaluated_depsgraph_get()
-        for hull, path, scale in zip(hulls, paths, shapes):
+        for hull, middle, path, scale in zip(hulls, middles, paths, shapes):
             where, turn, _ = hull.evaluated_get(graph).matrix_world.decompose()
-            path.append(Matrix.LocRotScale(where, turn, scale))
+            path.append(Matrix.LocRotScale(where - turn @ middle, turn, scale))
     bpy.ops.rigidbody.world_remove()
     for hull in hulls:
         bpy.data.objects.remove(hull, do_unlink=True)
@@ -1533,7 +1539,8 @@ def _simulate(things, on, frames, bounce, friction):
 
 
 def _hull(thing):
-    """A simple solid with the outside shape of a thing (its outermost point in 240 directions), where the thing is."""
+    """A simple solid with the outside shape of a thing (its outermost point in 240 directions), where the thing is; and
+    its center of mass, from the thing's origin."""
     points = _points(parts(thing))
     where, turn, _ = thing.matrix_world.decompose()
     local = (points - np.array(where)) @ np.array(turn.to_matrix())
@@ -1545,10 +1552,19 @@ def _hull(thing):
     solid = bmesh.new()
     solid.from_mesh(hull.data)
     bmesh.ops.convex_hull(solid, input=solid.verts)
+    # Blender balances a thing around its origin, which is often at its foot: a lemon would stand up again like a toy
+    # that can't be tipped over. So the hull's origin is its center of mass.
+    middle, volume = Vector(), 0.0
+    for face in bmesh.ops.triangulate(solid, faces=solid.faces)["faces"]:
+        a, b, c = (corner.co for corner in face.verts)
+        piece = a.dot(b.cross(c))
+        middle, volume = middle + (a + b + c) / 4 * piece, volume + piece
+    middle = middle / volume if abs(volume) > 1e-15 else Vector(local.mean(axis=0))
+    bmesh.ops.translate(solid, verts=solid.verts, vec=-middle)
     solid.to_mesh(hull.data)
     solid.free()
-    hull.location, hull.rotation_mode, hull.rotation_quaternion = where, "QUATERNION", turn
-    return hull
+    hull.location, hull.rotation_mode, hull.rotation_quaternion = where + turn @ middle, "QUATERNION", turn
+    return hull, middle
 
 
 def _points(solids):
@@ -2376,7 +2392,9 @@ def setup(settings):
     render = scene.render
     render.resolution_x, render.resolution_y = WIDTH, HEIGHT
     render.resolution_percentage = 100
-    render.fps = FPS
+    # Blender counts in whole frames a second and a divisor: 29.97 is 30 / 1.001.
+    render.fps = max(1, round(FPS))
+    render.fps_base = render.fps / FPS
     scene.frame_start, scene.frame_end = 1, FRAMES
     render.engine = _engine_name(settings["engine"])
     render.film_transparent = settings["transparent"]

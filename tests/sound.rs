@@ -283,6 +283,17 @@ fn timeline_places_loops_and_pans_clips_from_json() {
 }
 
 #[test]
+fn a_looped_voice_keeps_the_ambience_down_each_time_it_speaks() {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=1000:duration=0.5", &file("loop-voice.wav")]);
+    let clips = serde_json::json!([{ "file": "duck-music.wav", "role": "ambience" }, { "file": "loop-voice.wav", "role": "voice", "loop": true }]);
+    let _ = &*DUCK_FILES;
+    fs::write(file("loop-clips.json"), clips.to_string()).unwrap();
+    let result = ok_json(&["sound", "timeline", &file("loop-clips.json"), &file("loop-voice-mix.wav"), "--length", "4"]);
+    assert_eq!(result["speech"].as_array().unwrap().len(), 1, "{result}");
+    near(result["speech"][0][1].as_f64().unwrap(), 4.0, 0.1);
+}
+
+#[test]
 fn fx_adds_a_room_echo_that_rings_out() {
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=600:duration=0.5", &file("blip.wav")]);
     ok(&["sound", "fx", &file("blip.wav"), &file("blip-hall.wav"), "--reverb", "hall", "--mix", "0.5"]);
@@ -704,6 +715,22 @@ fn a_model_with_conditions_asks_for_its_licence_first() {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_model_whose_licence_nobody_accepted_is_never_used() {
+    // Its files are here (copied, or left by an older install), but no record says that somebody accepted.
+    let home = fake_home("licence-files-home");
+    fake_audio_engine(&home, "stable-audio", &file("tone.wav"), 2, 2);
+    let generate = || cli_in(&home, &home, &["sound", "generate", "rain.wav", "--prompt", "rain"], &[]);
+    for record in [None, Some("{\"stable-audio\": false}")] {
+        if let Some(record) = record {
+            fs::write(home.join(".models").join("licences.json"), record).unwrap();
+        }
+        let made = generate();
+        assert!(made.code == 1 && made.stderr.contains("install sfx"), "{record:?}: {}{}", made.stdout, made.stderr);
+    }
+}
+
+#[test]
 fn generate_makes_an_effect_from_words() {
     // The sfx model takes half a minute, so only the quick one runs in tests.
     if !has_model("stable-audio") {
@@ -759,6 +786,26 @@ fn a_short_effect_is_cut_at_its_hit_and_levelled_after_the_cut() {
     let (hit, whole) = run("whole.wav", "1");
     near(hit, 0.5, 0.02);
     near(sound::peak_db(&whole).unwrap(), -3.0, 0.3);
+    // Nothing was cut off its beginning, so it does not fade in.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=800:sample_rate=48000:duration=1", &file("late-hit.wav")]);
+    let (_, steady) = run("steady.wav", "1");
+    near(level(&steady, 0.0, 0.05, "anull"), level(&steady, 0.4, 0.05, "anull"), 1.0);
+}
+
+#[test]
+#[cfg(unix)]
+fn stopping_joedit_stops_the_engine_it_started() {
+    let home = fake_home("stop-engine-home");
+    fake_audio_engine(&home, "sfx", &file("tone.wav"), 2, 2);
+    fs::write(home.join("libs").join("audio").join("audiocpp_cli"), format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", home.join("engine.pid").display())).unwrap();
+    let mut joedit = std::process::Command::new(env!("CARGO_BIN_EXE_joedit")).args(["sound", "generate", "x.wav", "--prompt", "a tap"]).env("JOEDIT_HOME", &home).current_dir(&home).spawn().unwrap();
+    let engine = || fs::read_to_string(home.join("engine.pid")).unwrap_or_default().trim().to_string();
+    assert!(wait_until(10.0, || !engine().is_empty()), "the engine never started");
+    // Answers whether there was such a program to send the signal to.
+    let signal = |name: &str, pid: &str| std::process::Command::new("kill").args([name, pid]).stderr(std::process::Stdio::null()).status().unwrap().success();
+    assert!(signal("-TERM", &joedit.id().to_string()));
+    joedit.wait().unwrap();
+    assert!(wait_until(3.0, || !signal("-0", &engine())), "the engine runs on without joEdit");
 }
 
 // ---------- A voice stays clear ----------

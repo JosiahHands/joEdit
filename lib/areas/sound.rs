@@ -1732,6 +1732,7 @@ pub struct Mixed {
 struct Voice<'a> {
     data: &'a Channels,
     at: f64,
+    repeat: bool, // it plays again and again, to the end
 }
 
 // When people speak, from each voice's loudness every 50 ms: [start, end] in seconds.
@@ -1762,11 +1763,11 @@ fn speech_times(voices: &[Voice], length: f64) -> Vec<[f64; 2]> {
         let (loud, room) = (at(0.95), at(0.1));
         // 20 dB under the loud parts, at least 6 dB over the room tone, never under -60 dBFS.
         let threshold = (loud * 0.1).max(room * 2.0).min(loud * 0.5).max(0.001);
-        for (n, level) in levels.iter().enumerate() {
-            let bin = ((voice.at + n as f64 * STEP) / STEP).round();
-            if *level >= threshold && bin >= 0.0 && (bin as usize) < bins {
-                speaking[bin as usize] = true;
-            }
+        let first = (voice.at / STEP).round() as i64;
+        for (bin, speaking) in speaking.iter_mut().enumerate().skip(first.max(0) as usize) {
+            let n = (bin as i64 - first) as usize;
+            let level = levels.get(if voice.repeat { n % levels.len() } else { n });
+            *speaking |= level.is_some_and(|level| *level >= threshold);
         }
     }
     let mut times: Vec<[f64; 2]> = Vec::new();
@@ -1912,7 +1913,7 @@ pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<M
         .iter()
         .enumerate()
         .filter(|(_, clip)| clip.role.as_deref().unwrap_or("voice") == "voice" && clip.volume != Some(0.0))
-        .map(|(n, clip)| Voice { data: &decoded[n], at: clip.at.unwrap_or(0.0) })
+        .map(|(n, clip)| Voice { data: &decoded[n], at: clip.at.unwrap_or(0.0), repeat: clip.repeat.unwrap_or(false) })
         .collect();
     let speech = speech_times(&voices, length);
     let is = |clip: &Clip, role: &str| clip.role.as_deref() == Some(role);
@@ -1933,7 +1934,7 @@ pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<M
             clips[n].volume = Some(clips[n].volume.unwrap_or(1.0) * voice_gain(&decoded[n])?);
         }
     }
-    let spoken: Vec<Voice> = (0..clips.len()).filter(|n| speaks[*n] && clips[*n].volume != Some(0.0)).map(|n| Voice { data: &decoded[n], at: clips[n].at.unwrap_or(0.0) }).collect();
+    let spoken: Vec<Voice> = (0..clips.len()).filter(|n| speaks[*n] && clips[*n].volume != Some(0.0)).map(|n| Voice { data: &decoded[n], at: clips[n].at.unwrap_or(0.0), repeat: clips[n].repeat.unwrap_or(false) }).collect();
     let spoken = speech_times(&spoken, length);
     let bands: Vec<Vec<f64>> = clips.iter().enumerate().map(|(n, clip)| if !spoken.is_empty() && !is(clip, "effect") { speech_band(&decoded[n]) } else { Vec::new() }).collect();
     // The power of some clips together at a moment, where speech is.
@@ -2479,7 +2480,7 @@ pub fn generate(output: &str, options: &GenerateSound) -> Result<Answer> {
         // A cut in the middle of a sound would click: the last moment fades out.
         let fade = (duration * 0.1).min(0.05);
         let cut = file_in(folder, "cut.wav");
-        ffmpeg(&strings!["-ss", start, "-t", duration, "-i", raw, "-af", format!("afade=t=in:d={},afade=t=out:st={}:d={fade}", if start > 0.0 { 0.005 } else { 0.0 }, duration - fade), "-ar", RATE, cut])?;
+        ffmpeg(&strings!["-ss", start, "-t", duration, "-i", raw, "-af", format!("{}afade=t=out:st={}:d={fade}", if start > 0.0 { "afade=t=in:d=0.005," } else { "" }, duration - fade), "-ar", RATE, cut])?;
         // Levelled by what is kept, not by what was cut off.
         let gain = -3.0 - peak_db(&cut)?;
         if gain > 60.0 {
