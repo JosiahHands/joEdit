@@ -144,6 +144,22 @@ fn new_lays_out_a_rhythm_for_every_kind_and_leaves_the_rest_to_the_agent() {
 }
 
 #[test]
+fn the_film_in_the_guide_passes_its_own_check() {
+    let page = fs::read_to_string(lib().join("AGENTS.md")).unwrap();
+    let example = page.split("```json").nth(1).unwrap().split("```").next().unwrap();
+    let film: Value = serde_json::from_str(example).expect("the example is JSON");
+    let folder = film_folder("guide-example", &film);
+    let result = film::check(&folder, &studio()).unwrap();
+    assert_eq!(result["faults"], json!([]), "the example in AGENTS.md has faults");
+    // It lasts as long as it says, and works without any engine too: then only what must be installed is missing.
+    assert!((result["length"].as_f64().unwrap() - film["length"].as_f64().unwrap()).abs() < 0.5);
+    let missing = film::check(&folder, &bare()).unwrap();
+    for fault in missing["faults"].as_array().unwrap() {
+        assert!(["engine-missing", "stills-only"].contains(&fault["code"].as_str().unwrap()), "{fault}");
+    }
+}
+
+#[test]
 fn check_names_each_fault_with_its_shot_and_a_fix() {
     let folder = film_folder("film-check", &bakery());
     let good = check(&folder);

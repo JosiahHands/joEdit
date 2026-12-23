@@ -25,6 +25,7 @@ make the big line at least twice the small one.
   for the whole film.
 - **Plan the space when you plan the shot:** "empty dark wall upper left" in the still's prompt. Words over a face, hands or a busy texture lose both.
 - Margins: at least 6% of the frame. Phones: x 120 to 888, y 288 to 1248 of 1080x1920.
+- Big over small: two entries in `text`, each with its `place` as `[x, y]`, the top left corner of the words. A short line at 0.16 and a second at 0.05 under it, sharing one left edge.
 - Two short lines, broken where you'd breathe, read quicker than one long line. No single word left alone on the last line.
 - Track big capitals out a little (2 to 6%) and set big lowercase tight, line height 1.0 to 1.1.
 

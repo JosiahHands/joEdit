@@ -5,12 +5,14 @@
 compose <score.json> <out.wav|.mp3|.mid> [--stems folder]   play a score: real instruments, synths, a mix and a master (install instruments)
 check <score.json>                          → what to fix in the writing, with bar numbers (no sound needed, instant): run it before every compose
 instruments                                 → instruments, synths, roles, drum sounds, kits, drum styles, rhythms, voicings, chords, keys, amps, genres, masters
-starters / starter <genre> <score.json>     a written arrangement to start from: pop, lofi, edm, jazz, rock, cinematic, hiphop, folk, orchestral, ambient, rnb, trap, house, synthwave, funk, ballad, corporate, dnb
+starters                                    → every starter, with its genre
+starter <genre> <score.json>                a written arrangement to start from: pop, lofi, edm, jazz, rock, cinematic, hiphop, folk, orchestral, ambient, rnb, trap, house, synthwave, funk, ballad, corporate, dnb
 review <song> [--reference track.mp3] [--genre lofi] [--stems folder]   → what a producer would fix in the mix and in the music, and how sure it is
-song <out.wav> --prompt "style, mood, instruments, voice" [--lyrics lyrics.txt] [--duration 30] [--bpm N] [--key "A minor"] [--time 4] [--seed N] [--model turbo|sft|base|xl] [--takes 1]
-sing <instrumental> <out.wav> --lyrics lyrics.txt --prompt "the voice" [--vocals voice.wav] [--language en] [--takes 1]   vocals over your own music
-repaint <song> <out.wav> --start S --end S --prompt "..." [--lyrics lyrics.txt]   remake one part of a song, keep the rest
-produce <track> <out.wav> --prompt "the production" [--strength 0.5]   play your composed track again as a produced recording (song pack)
+song <out.wav> --prompt "style, mood, instruments, voice" [--lyrics lyrics.txt] [--duration 30] [--bpm N] [--key "A minor"] [--time 4] [--seed N] [--steps N] [--model turbo|sft|base|xl] [--guidance 7] [--takes 1]
+sing <instrumental> <out.wav> --lyrics lyrics.txt --prompt "the voice" [--vocals voice.wav] [--language en] [--key "A minor"] [--bpm N] [--seed N] [--steps 32] [--guidance 7] [--takes 1]   vocals over your own music
+repaint <song> <out.wav> --start S --end S --prompt "..." [--lyrics lyrics.txt] [--language en] [ai]   remake one part of a song, keep the rest
+produce <track> <out.wav> --prompt "the production" [--strength 0.5] [--lyrics lyrics.txt] [--bpm N] [--key "A minor"] [ai]   play your composed track again as a produced recording (song pack)
+ai = [--model turbo|sft|base|xl] [--seed N] [--steps N] [--guidance 7] [--takes 1]
 ```
 A score is JSON. You are the composer: you write the harmony, the melodies and the arrangement; joEdit voices the chords, plays every part like a player of its role would, and mixes and masters it. A real (short) song:
 ```json
@@ -57,4 +59,3 @@ A score is JSON. You are the composer: you write the harmony, the melodies and t
 - **Listening:** `review --genre` knows that lo-fi is dark and EDM is dense; `--reference` compares with a track you choose; `listen bands`, `listen loudness` and `look` the rest. `--takes` and different seeds give you options to choose from. Starters pass `check` and `review`; that only means nothing measurable is wrong, so listen before you ship.
 
 Related: `sound` (music under a film), `music-video`, `listen` (`beats`, `energy`, `bands`).
-CONFIRM: song models and commands if the sound part changes them.

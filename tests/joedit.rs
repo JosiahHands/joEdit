@@ -474,28 +474,57 @@ fn guide_lists_every_topic_and_prints_the_ones_asked_for() {
     assert!(wrong.stderr.contains("Did you mean \"colour\"?"), "{}", wrong.stderr);
 }
 
-#[test]
-fn every_command_is_explained_in_its_areas_guide_topic() {
-    use joedit::areas::*;
-    let areas = [
-        ("picture", picture::commands()),
-        ("video", video::commands()),
-        ("sound", sound::commands()),
-        ("look", look::commands()),
-        ("listen", listen::commands()),
-        ("graphics", graphics::commands()),
-        ("fx", fx::commands()),
-        ("movie", movie::commands()),
-        ("voice", voice::commands()),
-        ("music", music::commands()),
-        ("3d", three_d::commands()),
-    ];
-    for (area, commands) in areas {
-        let text = ok(&["guide", area]);
-        for name in commands.keys() {
-            assert!(regex::Regex::new(&format!(r"\b{name}\b")).unwrap().is_match(&text), "guide/{area}.md does not explain {area} {name}");
+// The lines of a guide page that show how a command is typed: in a code block, "name <in> ..." or "joedit area name ...",
+// with the indented lines under it. A "[layout]" in it stands for the block's own line "layout = [--align ...] ...".
+fn usage_in_guide(page: &str, area: &str, name: &str) -> String {
+    let mut found = String::new();
+    for block in page.split("\n```").skip(1).step_by(2) {
+        let mut inside = false;
+        for line in block.lines().skip(1) {
+            if !line.starts_with(' ') {
+                let typed = line.strip_prefix(&format!("joedit {area} ")).unwrap_or(line);
+                inside = typed.split_whitespace().next() == Some(name);
+            }
+            if inside {
+                found += line;
+                found += "\n";
+            }
+        }
+        for (group, flags) in block.lines().filter_map(|line| line.split_once(" = [")) {
+            found = found.replace(&format!("[{group}]"), &format!("[{flags}"));
         }
     }
+    found
+}
+
+#[test]
+fn every_command_has_its_usage_in_the_guide() {
+    let help = ok(&[]);
+    let list = ok(&["guide"]);
+    let flag = regex::Regex::new(r"--[a-z][a-z0-9-]*").unwrap();
+    let notes = regex::Regex::new(r"\([^()]*\)|  → .*").unwrap(); // what help says about a command, after its flags
+    let mut wrong = Vec::new();
+    let mut commands = 0;
+    for line in help.lines().filter(|line| line.starts_with("  ")) {
+        // "  sound trim <input> ..." is in guide sound; "  doctor", "  jobs list ..." are in guide setup.
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap();
+        let (topic, name) = if list.contains(&format!("\n  {first} ")) && first != "setup" { (first, words.next().unwrap()) } else { ("setup", first) };
+        let shown = usage_in_guide(&ok(&["guide", topic]), topic, name);
+        commands += 1;
+        if shown.is_empty() {
+            wrong.push(format!("guide {topic} does not show how to type {name}"));
+            continue;
+        }
+        let usage = notes.replace_all(line, "");
+        if words.next().is_some_and(|word| word.starts_with('<')) && shown.lines().next().unwrap().contains(&format!("{name}  ")) {
+            wrong.push(format!("guide {topic} shows {name} without what it is given"));
+        }
+        wrong.extend(flag.find_iter(&usage).filter(|f| !flag.find_iter(&shown).any(|s| s.as_str() == f.as_str())).map(|f| format!("guide {topic}: {name} lacks {}", f.as_str())));
+        wrong.extend(flag.find_iter(&shown).filter(|s| !flag.find_iter(line).any(|f| f.as_str() == s.as_str())).map(|s| format!("guide {topic}: {name} has no {}", s.as_str())));
+    }
+    assert!(commands > 100, "help lists only {commands} commands");
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 #[test]
