@@ -250,8 +250,10 @@ fn a_lut_reads_the_colors_its_domain_says() {
     };
     // A table that changes nothing for colors 0..2: colors 0..1 lie in its first half.
     let rows = |most: f64| (0..8).map(|n| format!("{} {} {}\n", most * f64::from(n & 1), most * f64::from(n >> 1 & 1), most * f64::from(n >> 2))).collect::<String>();
-    assert_eq!(run(&format!("LUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2\n{}", rows(2.0))), [200, 100, 50]);
-    assert_eq!(run(&format!("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0 2\n{}", rows(1.0))), [100, 50, 25]);
+    // Graphics chips round a little differently, so one step off is right too.
+    let is = |found: Vec<u8>, wanted: [u8; 3]| assert!(found.iter().zip(wanted).all(|(a, b)| a.abs_diff(b) <= 1), "{found:?} is not {wanted:?}");
+    is(run(&format!("LUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2\n{}", rows(2.0))), [200, 100, 50]);
+    is(run(&format!("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0 2\n{}", rows(1.0))), [100, 50, 25]);
     fs::write(file("domain.cube"), format!("LUT_3D_SIZE 2\nDOMAIN_MIN 1 0 0\n{}", rows(1.0))).unwrap();
     let wrong = fx::prepare_effects(&["lut".to_string()], &Default::default(), Some(&file("domain.cube"))).err().unwrap().to_string();
     assert!(wrong.contains("DOMAIN_MIN"), "{wrong}");
