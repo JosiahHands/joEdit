@@ -714,3 +714,19 @@ fn generate_makes_an_effect_from_words() {
     assert_eq!(result["seed"], 7);
     assert!(result["hit"].as_f64().unwrap() < 2.0);
 }
+
+#[test]
+fn lengthen_fills_a_long_clip_without_a_gap() {
+    // 5 seconds of noise for a 17 second clip (as `video generate --sound` does with a model's 30 seconds).
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=a=0.3:d=5:r=48000", &file("noise5.wav")]);
+    sound::lengthen(&file("noise5.wav"), &file("noise17.wav"), 17.0).unwrap();
+    near(duration(&file("noise17.wav")), 17.0, 0.01);
+    // As loud in every tenth of a second, seams included.
+    let audio = joedit::areas::listen::mono_samples(&file("noise17.wav"), 16000, 0.0, None).unwrap();
+    let loudness: Vec<f64> = audio[..16000 * 169 / 10].chunks(1600).map(|c| (c.iter().map(|v| f64::from(v * v)).sum::<f64>() / c.len() as f64).sqrt()).collect();
+    let average = loudness.iter().sum::<f64>() / loudness.len() as f64;
+    assert!(loudness.iter().all(|l| (l / average - 1.0).abs() < 0.25), "{loudness:?}");
+    // Shorter than the sound: only cut.
+    sound::lengthen(&file("noise5.wav"), &file("noise3.wav"), 3.0).unwrap();
+    near(duration(&file("noise3.wav")), 3.0, 0.01);
+}

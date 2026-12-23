@@ -1853,26 +1853,28 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
         // The pack's result, then what was made (width and height replace the rendered size, in place).
         let made_clip = info(output)?;
         let mut made = answer(&result)?;
-        made.insert("rendered".into(), json!({ "width": result["width"], "height": result["height"], "fps": fps }));
+        made.insert("rendered".into(), json!({ "width": result["width"], "height": result["height"], "fps": fps, "frames": result["frames"] }));
         made.insert("width".into(), json!(made_clip.width));
         made.insert("height".into(), json!(made_clip.height));
         made.insert("fps".into(), json!(round(made_clip.fps)));
         made.insert("upscaled".into(), json!(upscaled));
-        made.insert("duration".into(), json!(round(number("frames") / fps)));
+        made.insert("frames".into(), json!(js_round(made_clip.picture_duration * made_clip.fps)));
+        made.insert("duration".into(), json!(round(made_clip.duration)));
         Ok(made)
     })
 }
 
-// The sound of a generated clip: `sound generate`, from the words after "Sound:".
+// The sound of a generated clip, as long as the clip: `sound generate`, from the words after "Sound:", repeated when the
+// clip is longer than the model's longest sound.
 fn make_sound(output: &str, words: &str, seconds: f64, seed: Option<f64>) -> Result<()> {
-    let Some(command) = sound::commands().swap_remove("generate") else {
-        bail!("This joEdit cannot make sounds from words yet. Leave --sound out and add sound with `{CLI} sound sfx` or `{CLI} video add-audio`.");
-    };
-    let mut flags = IndexMap::from([("prompt".to_string(), words.to_string()), ("duration".to_string(), seconds.min(30.0).to_string())]);
-    if let Some(seed) = seed {
-        flags.insert("seed".into(), seed.to_string());
+    let once = seconds.min(sound::longest_generated());
+    let options = sound::GenerateSound { prompt: words.to_string(), duration: Some(once), seed, model: None };
+    if once == seconds {
+        return sound::generate(output, &options).map(|_| ());
     }
-    (command.run)(&Args { positional: vec![output.to_string()], flags }).map(|_| ())
+    let part = format!("{output}.once.wav");
+    sound::generate(&part, &options)?;
+    sound::lengthen(&part, output, seconds)
 }
 
 /// Picture-in-picture: a small video in a corner of the main one. Sound comes from the main video.
@@ -2042,7 +2044,11 @@ pub fn interpolate(input: &str, output: &str, fps: f64, method: &str) -> Result<
     }
     let ai = method == "ai" || (method == "auto" && is_asset_installed("interpolator"));
     if !ai {
-        let filter = format!("minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1");
+        // The filter never shows the last frames of a clip (it waits for the ones after them): 4 copies of the last frame
+        // follow, and the result is cut to the clip's own length.
+        let length = if source.picture_duration > 0.0 { source.picture_duration } else { source.duration };
+        let frames = js_round(length * fps).max(1.0);
+        let filter = format!("tpad=stop_mode=clone:stop=4,minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,trim=end_frame={frames}");
         edit_picture(input, output, &filter)?;
         return answer(json!({ "method": "motion", "fps": fps }));
     }
