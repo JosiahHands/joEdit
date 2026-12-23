@@ -430,6 +430,7 @@ fn every_command_of_every_area_is_reachable_through_joedit() {
     use joedit::areas::*;
     let help = ok(&[]);
     let areas = [
+        ("film", film::commands()),
         ("picture", picture::commands()),
         ("video", video::commands()),
         ("sound", sound::commands()),

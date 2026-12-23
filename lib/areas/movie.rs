@@ -255,6 +255,8 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duck: Option<bool>, // turn down automatically while people speak (for music)
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>, // voice (default: music ducks under it) or effect (it does not, and captions skip it)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pan: Option<f64>, // -1 (left) .. 1 (right)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb: Option<String>, // a room: room, studio, hall, plate, cathedral
@@ -458,7 +460,7 @@ const TEXT_KEYS: &[&str] = &["text", "subtitle", "at", "duration", "style", "lay
 const CAPTION_KEYS: &[&str] = &[
     "style", "position", "transcript", "model", "speakers", "font", "size", "color", "highlight", "background", "uppercase", "maxChars", "maxLines", "margin", "animation",
 ];
-const TRACK_KEYS: &[&str] = &["file", "at", "volume", "from", "to", "duration", "fadeIn", "fadeOut", "loop", "duck", "pan", "reverb"];
+const TRACK_KEYS: &[&str] = &["file", "at", "volume", "from", "to", "duration", "fadeIn", "fadeOut", "loop", "duck", "role", "pan", "reverb"];
 const LAYER_KEYS: &[&str] = &[
     "image", "video", "text", "style", "from", "at", "duration", "x", "y", "width", "scale", "rotate", "opacity", "blend", "fadeIn", "fadeOut", "keys", "track", "anchor", "crop",
 ];
@@ -1109,6 +1111,9 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
             check.error(format!("{place}: unknown reverb \"{}\". Rooms: {}.", shown(track.get("reverb")), sound::room_names().join(", ")));
         }
         check.sound_settings(&place, track);
+        if track.get("role").is_some_and(|role| !["voice", "effect"].iter().any(|known| role == known)) {
+            check.error(format!("{place}: role is \"voice\" (music ducks under it) or \"effect\" (it does not)."));
+        }
         check.number(&place, track, "duration", |d| d >= 0.01, "is seconds of the file to play (from \"from\"), 0.01 or more");
         if track.get("duration").is_some() && track.get("to").is_some() {
             check.error(format!("{place}: give \"to\" (where to stop in the file) or \"duration\" (how long it plays), not both."));
@@ -2090,7 +2095,8 @@ fn overlap_clip(n: usize, files: &[String], lengths: &[f64], cut: &Cut, ctx: &Ct
         return Ok(output);
     }
     let side = |file: &str, start: f64| Source {
-        inputs: strings!["-ss", num(round_to(start, 4)), "-t", num(round_to(duration, 4)), "-i", file],
+        // Half a frame early: a scene's times are in whole milliseconds, so its frame can be a hair before `start`.
+        inputs: strings!["-ss", num(round_to((start - 0.5 / ctx.fps).max(0.0), 4)), "-t", num(round_to(duration, 4)), "-i", file],
         graphs: vec!["[0:v]null[v]".into()],
         cwd: None,
     };
@@ -2150,8 +2156,10 @@ fn join_graph(movie: &Movie, files: &[String], lengths: &[f64], ctx: &Ctx) -> Re
     for n in 1..files.len() {
         if let Some((input, d)) = overlaps.get(&n).copied() {
             // Everything so far minus its last moment, then the overlap clip, then this scene minus its first moment.
-            picture += &format!("{v}trim=end={},setpts=PTS-STARTPTS[pre{n}];", num(round_to(length - d, 4)));
-            picture += &format!("[j{n}]trim=start={},setpts=PTS-STARTPTS[post{n}];", num(round_to(d, 4)));
+            // Cut between frames, never on one: which side a frame falls on would depend on rounding.
+            let half = 0.5 / ctx.fps;
+            picture += &format!("{v}trim=end={},setpts=PTS-STARTPTS[pre{n}];", num(round_to(length - d - half, 4)));
+            picture += &format!("[j{n}]trim=start={},setpts=PTS-STARTPTS[post{n}];", num(round_to(d - half, 4)));
             picture += &format!("[pre{n}][j{input}][post{n}]concat=n=3:v=1:a=0[v{n}];");
             sound += &format!("{a}[{n}:a]acrossfade=d={}[a{n}];", num(round_to(d, 4)));
             length += lengths[n] - d;
@@ -2177,7 +2185,7 @@ fn input_args(files: &[String]) -> Vec<String> {
 
 // Audio tracks that are speech (not music, which ducks): captions listen to these and the scenes.
 fn speech_tracks(movie: &Movie) -> Vec<Track> {
-    movie.audio.iter().flatten().filter(|track| track.duck != Some(true)).cloned().collect()
+    movie.audio.iter().flatten().filter(|track| track.duck != Some(true) && track.role.as_deref() != Some("effect")).cloned().collect()
 }
 
 // Captions are on: true or settings (false is off).
@@ -2574,7 +2582,7 @@ fn mix_sound(movie: &Movie, tracks: &[Track], lengths: &[f64], scene_sound: &str
         vec![Clip { file: scene_sound.to_string(), ..Clip::default() }]
     };
     for track in tracks {
-        let role = if track.duck == Some(true) { "music" } else { "voice" };
+        let role = if track.duck == Some(true) { "music" } else { track.role.as_deref().unwrap_or("voice") };
         clips.push(track_clip(track, path_from(&ctx.base, &track.file), role));
     }
     for effect in movie.sfx.iter().flatten() {

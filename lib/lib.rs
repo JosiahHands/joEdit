@@ -12,6 +12,7 @@ pub mod core {
 }
 
 pub mod areas {
+    pub mod film;
     pub mod fx;
     pub mod graphics;
     pub mod listen;

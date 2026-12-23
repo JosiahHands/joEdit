@@ -964,3 +964,24 @@ fn a_movie_render_job_reports_its_progress() {
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert!(run.stderr.contains("movie: 1/2 scenes ready"), "{}", run.stderr);
 }
+
+#[test]
+fn a_gpu_transition_keeps_the_cuts_after_it_on_their_frames() {
+    if !has_raylib() {
+        return skip("no GPU");
+    }
+    let dir = folder("movie-gpu-cut", &[]);
+    // 24 fps: green starts at frame 44 + 48 - 6 = 86. The lengths fall between whole milliseconds.
+    let movie = json!({ "size": "64x64", "fps": 24, "scenes": [
+        { "color": "red", "duration": 44.0 / 24.0 },
+        { "color": "blue", "duration": 2, "transition": { "type": "whip-left", "duration": 0.25 } },
+        { "color": "lime", "duration": 1 }
+    ] });
+    fs::write(at(&dir, "movie.json"), movie.to_string()).expect("movie.json");
+    ok(&["movie", "render", &at(&dir, "movie.json"), &at(&dir, "out.mp4")]);
+    let green = |frame: f64| {
+        frame_at(&at(&dir, "out.mp4"), (frame - 0.25) / 24.0, &at(&dir, "frame.png"));
+        rgba(&at(&dir, "frame.png"), Some("1x1+32+32"))[1] > 128
+    };
+    assert!(!green(85.0) && green(86.0));
+}
