@@ -31,6 +31,7 @@ pub use serde::{Deserialize, Serialize};
 pub use serde_json::{Map, Value, json};
 
 use image::RgbaImage;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::de::DeserializeOwned;
 use sha2::Digest;
 use skia_safe::textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextShadow, TypefaceFontProvider};
@@ -3973,8 +3974,126 @@ pub static ASSET_LIST: LazyLock<Vec<Asset>> = LazyLock::new(|| {
             files: vec![],
             install: Some(install_browser),
         },
+        Asset {
+            name: "3d",
+            description: "A starter set for 3D scenes: 20 models (furniture, plants, food), 12 scanned surfaces, 8 skies and studios, 2 people with 4 motions. 400 MB. One more, or several: `joedit install 3d:sofa_02,marble_01` (`joedit 3d assets <words>` finds them).",
+            license: "CC0 (Poly Haven); the people and their motions: MIT (Microsoft Rocketbox)",
+            files: vec![],
+            install: Some(|_| {
+                for (name, asset) in CATALOGUE_3D.iter() {
+                    if asset.starter {
+                        install_3d_asset(name)?;
+                    }
+                }
+                Ok(())
+            }),
+        },
     ]
 });
+
+/// A thing for 3D scenes: a model, a scanned surface, an HDRI, a person or a motion (packs/blender/assets.json).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Asset3d {
+    pub kind: String,
+    pub does: String,
+    /// Real size in meters (models: width, depth, height; surfaces: how much one tile covers).
+    #[serde(default)]
+    pub size: Vec<f64>,
+    #[serde(default)]
+    pub faces: Option<u64>,
+    /// `joedit install 3d` adds it.
+    #[serde(default)]
+    pub starter: bool,
+    /// (path in its folder, address, bytes, SHA-256). Addresses start with ph: or rb: (see ASSET_3D_SOURCES).
+    pub files: Vec<(String, String, u64, String)>,
+}
+
+// Where the 3D assets come from: (prefix, address). Rocketbox is pinned to a commit; every file to its SHA-256.
+const ASSET_3D_SOURCES: [(&str, &str); 2] = [
+    ("ph:", "https://dl.polyhaven.org/file/ph-assets/"),
+    ("rb:", "https://raw.githubusercontent.com/microsoft/Microsoft-Rocketbox/0943055db6ec570bcef9f2c8b41c9e5467c808f9/"),
+];
+
+/// Every thing for 3D scenes that can be installed, by name.
+pub static CATALOGUE_3D: LazyLock<IndexMap<String, Asset3d>> =
+    LazyLock::new(|| serde_json::from_slice(pack_file("blender/assets.json").unwrap_or(b"{}")).expect("packs/blender/assets.json"));
+
+/// The folder of a 3D asset.
+pub fn folder_3d(name: &str) -> PathBuf {
+    ASSETS.join("3d").join(name)
+}
+
+impl Asset3d {
+    pub fn megabytes(&self) -> f64 {
+        round_to(self.files.iter().map(|f| f.2).sum::<u64>() as f64 / 1e6, 1)
+    }
+
+    /// Its licence, and the page or project it is from.
+    pub fn credit(&self, name: &str) -> (&'static str, String) {
+        match self.kind.as_str() {
+            "person" | "motion" => ("MIT (Microsoft Rocketbox)", "https://github.com/microsoft/Microsoft-Rocketbox".to_string()),
+            _ => ("CC0 (Poly Haven)", format!("https://polyhaven.com/a/{name}")),
+        }
+    }
+}
+
+// Download one 3D asset into .assets/3d/<name>, checking every file (or do nothing when it is there).
+fn install_3d_asset(name: &str) -> Result<()> {
+    let asset = &CATALOGUE_3D[name];
+    let folder = folder_3d(name);
+    let done = folder.join(".installed");
+    if done.exists() {
+        return Ok(());
+    }
+    eprintln!("Adding {name} ({} MB)", asset.megabytes());
+    asset.files.par_iter().try_for_each(|(path, address, _, sha256)| -> Result<()> {
+        let target = path.split('/').fold(folder.clone(), |folder, part| folder.join(part));
+        // A person's pictures come uncompressed (13 MB each) and are kept small: hair with its see-through parts as a
+        // .png, the rest as .jpg.
+        let small = target.with_extension(if path.starts_with("opacity") { "png" } else { "jpg" });
+        let shrink = path.ends_with(".tga");
+        if shrink && small.exists() {
+            return Ok(());
+        }
+        let url = ASSET_3D_SOURCES.iter().find_map(|(prefix, start)| Some(format!("{start}{}", address.strip_prefix(prefix)?))).with_context(|| format!("Unknown source: {address}"))?;
+        if !sha256_of(&target).is_ok_and(|have| have == *sha256) {
+            download(&url, &target)?;
+            if sha256_of(&target)? != *sha256 {
+                let _ = fs::remove_file(&target);
+                bail!("{url} is not the file joEdit {VERSION} knows (its checksum differs), so it was not kept.");
+            }
+        }
+        if shrink {
+            let picture = image::open(&target)?;
+            if small.extension().is_some_and(|e| e == "png") {
+                picture.save(&small)?;
+            } else {
+                let file = std::io::BufWriter::new(fs::File::create(&small)?);
+                picture.to_rgb8().write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 94))?;
+            }
+            fs::remove_file(&target)?;
+        }
+        Ok(())
+    })?;
+    fs::write(&done, iso_now())?;
+    Ok(())
+}
+
+/// Install things for 3D scenes by name: "sofa_02", or several "sofa_02,marble_01".
+pub fn install_3d(names: &str) -> Result<Answer> {
+    let names: Vec<&str> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    if let Some(unknown) = names.iter().find(|n| !CATALOGUE_3D.contains_key(**n)) {
+        let close: Vec<&str> = CATALOGUE_3D.keys().map(String::as_str).filter(|n| strsim::jaro_winkler(&n.to_lowercase(), &unknown.to_lowercase()) > 0.8).take(8).collect();
+        bail!("No 3D asset called \"{unknown}\".{} Search: {CLI} 3d assets <words>", if close.is_empty() { String::new() } else { format!(" Close: {}.", close.join(", ")) });
+    }
+    if names.is_empty() {
+        bail!("Name what to install: {CLI} install 3d:sofa_02,marble_01 (search with {CLI} 3d assets <words>), or {CLI} install 3d for the starter set.");
+    }
+    for name in &names {
+        install_3d_asset(name)?;
+    }
+    answer(json!({ "assets": names, "installed": true, "folder": path_string(ASSETS.join("3d")) }))
+}
 
 // chrome-headless-shell from Chrome for Testing (the same build Puppeteer installs), the newest stable one.
 fn install_browser(folder: &Path) -> Result<()> {
@@ -4135,6 +4254,9 @@ pub fn install(name: &str, extra: &str, accept_licence: bool) -> Result<Answer> 
     }
     if ASSET_LIST.iter().any(|a| a.name == name) {
         return install_asset(name);
+    }
+    if let Some(names) = name.strip_prefix("3d:") {
+        return install_3d(names);
     }
     if name.is_empty() || pack_file(&format!("{name}/pyproject.toml")).is_none() {
         let add_ons: Vec<&str> = ADD_ONS.iter().map(|a| a.name).collect();
