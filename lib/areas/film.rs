@@ -8,6 +8,7 @@
 //! Library: film::check, film::stills ...
 
 use crate::areas::{graphics, listen, look, movie, music, picture, sound, three_d, video, voice};
+use crate::areas::video::LookSpec;
 use crate::core::shared::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -27,8 +28,38 @@ pub struct Look {
     pub lens: String,   // "50mm, shallow focus"
     pub palette: Palette,
     pub avoid: String,
-    pub lut: Option<String>, // a .cube over every pictured shot (never over the type)
-    pub grain: Option<f64>,  // 0..1 over every pictured shot
+    // Over every pictured shot, never over the type:
+    pub grade: Option<Value>, // a look by name, or its settings (video.rs LookSettings; "palette": "film" leans to the film's own colors)
+    pub lut: Option<String>,  // a .cube, after the grade
+    pub grain: Option<f64>,   // 0..1
+}
+
+impl Look {
+    // The grade and the .cube as one look for the movie.
+    fn graded(&self) -> Result<Option<LookSpec>> {
+        let mut settings = match &self.grade {
+            None | Some(Value::Null) => json!({}),
+            Some(Value::String(name)) => json!({ "name": name }),
+            Some(grade) => grade.clone(),
+        };
+        if settings["palette"] == json!("film") {
+            settings["palette"] = json!({});
+            for (part, color) in [("shadows", &self.palette.ground), ("highlights", &self.palette.light)] {
+                if !color.is_empty() {
+                    settings["palette"][part] = json!(color);
+                }
+            }
+        }
+        if let Some(lut) = &self.lut {
+            settings["lut"] = json!(lut);
+        }
+        if settings == json!({}) {
+            return Ok(None);
+        }
+        let spec: LookSpec = serde_json::from_value(settings).map_err(|_| anyhow!("a grade is a look's name, or settings like {{\"name\": \"film-print\", \"strength\": 0.8, \"exposure\": 0.2, \"palette\": \"film\"}}"))?;
+        spec.look()?;
+        Ok(Some(spec))
+    }
 }
 
 /// Three colors with jobs.
@@ -328,7 +359,7 @@ const SHOT_KEYS: &[&str] = &[
     "id", "beat", "see", "video", "image", "canvas", "html", "scene3d", "color", "from", "to", "speed", "volume", "reframe", "fit", "data", "cast", "place", "size", "angle", "lens", "move", "action",
     "start", "end", "prompt", "depth", "hero", "speaks", "duration", "hold", "cut", "line", "lead", "tail", "cues", "events", "text", "layers", "fx", "allow",
 ];
-const LOOK_KEYS: &[&str] = &["medium", "light", "lens", "palette", "avoid", "lut", "grain"];
+const LOOK_KEYS: &[&str] = &["medium", "light", "lens", "palette", "avoid", "grade", "lut", "grain"];
 const PALETTE_KEYS: &[&str] = &["ground", "light", "ink"];
 const TYPE_KEYS: &[&str] = &["font", "weight", "size", "color"];
 const DESCRIBED_KEYS: &[&str] = &["is", "picture", "voice", "consent"];
@@ -527,7 +558,6 @@ pub const FAULTS: &[(&str, &str, &str)] = &[
     ("take-out-of-date", "P1", "the shot changed after its take was made"),
     ("sound-missing", "P1", "a sound is not in the film"),
     ("music-missing", "P1", "the music is not in the film"),
-    ("effect-left-out", "P1", "the GPU did not start, so effects were left out"),
     ("blank-picture", "P0", "a take is one flat color"),
     ("unwanted-text", "P1", "the picture model wrote letters into the picture"),
     ("film-out-of-date", "P1", "film.json or a pick changed after this render"),
@@ -1417,6 +1447,9 @@ fn film_faults(project: &Project, time: &Timeline, faults: &mut Vec<Fault>) {
     if film.look.grain.is_some_and(|grain| !(0.0..=1.0).contains(&grain)) {
         faults.push(value("/look/grain", "grain is outside 0 to 1".into(), "0.05 to 0.1 looks like film"));
     }
+    if let Err(error) = film.look.graded() {
+        faults.push(value("/look/grade", error.to_string(), &format!("looks: {}. Settings: {}", video::look_names().join(", "), video::LOOK_SETTINGS)));
+    }
     if let Some(font) = film.style.font.as_deref().filter(|font| !has_font(font)) {
         let own: Vec<&str> = FONT_FAMILIES.iter().map(|(_, family)| *family).collect();
         faults.push(fault("font-missing", None, format!("the font \"{font}\" is not on this computer, so Inter would be used"), format!("use one that is: {}, or a font installed here", own.join(", "))).path("/type/font"));
@@ -2239,13 +2272,6 @@ fn make_folder(file: &str) -> Result<()> {
 
 // ---------- Compiling film.json to a movie ----------
 
-// What the GPU can do for this render (fx, 3D camera moves on stills), found out before any text is drawn.
-#[derive(Clone, Copy)]
-struct Gpu {
-    works: bool,
-    depth: bool, // the depth model is there too
-}
-
 /// The film as the engine's movie.json, and which picture each shot shows.
 struct Compiled {
     movie: Value,
@@ -2264,11 +2290,11 @@ fn is_drawn(film: &Film) -> bool {
 // The move a still gets: the shot's own. photo: a still that stands in for a clip, from a film that looks photographed:
 // it gets a 3D move from the picture's depth. Drawings tear apart in one (thin shapes split), so everything else moves
 // flat unless `move` asks for depth.
-fn still_motion(camera: &str, stand_in: bool, photo: bool, gpu: Gpu) -> String {
+fn still_motion(camera: &str, stand_in: bool, photo: bool, depth: bool) -> String {
     if is_locked(camera) && !stand_in {
         return "none".into();
     }
-    let deep = gpu.works && gpu.depth && (photo || phrase_in(camera, &["depth", "3d", "parallax", "orbit"]).is_some());
+    let deep = depth && (photo || phrase_in(camera, &["depth", "3d", "parallax", "orbit"]).is_some());
     match moves_in(camera).first().copied().unwrap_or("in") {
         "out" => "zoom-out",
         "left" => if deep { "parallax-pan-left" } else { "pan-left" },
@@ -2282,7 +2308,7 @@ fn still_motion(camera: &str, stand_in: bool, photo: bool, gpu: Gpu) -> String {
 }
 
 impl Project {
-    fn compile(&mut self, time: &Timeline, tracks: Vec<Value>, gpu: Gpu, engines: &Engines, draft: bool) -> Result<Compiled> {
+    fn compile(&mut self, time: &Timeline, tracks: Vec<Value>, depth: bool, engines: &Engines, draft: bool) -> Result<Compiled> {
         let film = self.film.clone();
         let mut out = Compiled { movie: Value::Null, pictures: Vec::new(), faults: Vec::new() };
         let mut scenes: Vec<Value> = Vec::new();
@@ -2290,7 +2316,7 @@ impl Project {
         for (n, (shot, slot)) in film.shots.iter().zip(&time.slots).enumerate() {
             let length = round_to(slot.length() + slot.under, 5);
             let mut scene = json!({ "duration": length });
-            let kind = self.scene_picture(&film, n, time, &scenes, gpu, draft, &mut scene, &mut out.faults)?;
+            let kind = self.scene_picture(&film, n, time, &scenes, depth, draft, &mut scene, &mut out.faults)?;
             if kind == "card" {
                 out.faults.push(fault("card-in-film", Some(&shot.id), "it has no picture yet, so its storyboard card is in the film", "make its still, or give it a picture of its own").at(slot.start));
             }
@@ -2298,22 +2324,17 @@ impl Project {
                 out.faults.push(fault("still-not-animated", Some(&shot.id), "it shows its still with a camera move", format!("{CLI} film shoot {} {}", quoted(&self.folder), shot.id)).at(slot.start));
             }
             if let Some((name, seconds, set)) = &slot.enter {
-                let name = if gpu.works && shot.cut_name() == "whip" { "whip-left" } else { name };
+                let name = if shot.cut_name() == "whip" { "whip-left" } else { name };
                 scene["transition"] = json!({ "type": name, "duration": seconds });
                 if let Some(set) = set {
                     scene["transition"]["set"] = json!(set);
                 }
             }
-            // The film's grade and the shot's own effects: on what was filmed, never on the type.
-            let pictured = !matches!(shot.source(), Source::Color(_) | Source::Canvas(_) | Source::Html(_)) && kind != "card";
-            if gpu.works {
-                if let Some(fx) = &shot.fx {
-                    scene["fx"] = fx.clone();
-                } else if let Some(lut) = film.look.lut.as_ref().filter(|_| pictured) {
-                    scene["fx"] = json!({ "effect": "lut", "lut": lut });
-                }
-            } else if shot.fx.is_some() || (film.look.lut.is_some() && pictured) {
-                out.faults.push(fault("effect-left-out", Some(&shot.id), "the GPU did not start, so its effects are not in the film", format!("see what is missing: {CLI} doctor")));
+            if let Some(fx) = &shot.fx {
+                scene["fx"] = fx.clone();
+            }
+            if kind == "card" {
+                scene["look"] = json!({}); // a storyboard card is not graded
             }
             // The agent's own layers, then the type.
             let mut layers = shot.layers.clone().unwrap_or_default();
@@ -2335,6 +2356,10 @@ impl Project {
         });
         if !tracks.is_empty() {
             movie["audio"] = json!(tracks);
+        }
+        // The film's grade: on what was filmed, never on type or drawings.
+        if let Some(look) = film.look.graded()? {
+            movie["look"] = json!(look);
         }
         if let Some(grain) = film.look.grain.filter(|g| *g > 0.0) {
             movie["effects"] = json!({ "grain": grain });
@@ -2375,7 +2400,7 @@ impl Project {
 
     // Put a shot's picture into its scene. Answers what it is.
     #[allow(clippy::too_many_arguments)]
-    fn scene_picture(&mut self, film: &Film, n: usize, time: &Timeline, before: &[Value], gpu: Gpu, draft: bool, scene: &mut Value, faults: &mut Vec<Fault>) -> Result<&'static str> {
+    fn scene_picture(&mut self, film: &Film, n: usize, time: &Timeline, before: &[Value], depth: bool, draft: bool, scene: &mut Value, faults: &mut Vec<Fault>) -> Result<&'static str> {
         let (shot, slot) = (&film.shots[n], &time.slots[n]);
         let there = |name: &str| Path::new(&self.path(name)).is_file();
         match shot.source() {
@@ -2402,7 +2427,7 @@ impl Project {
             }
             Source::Image(image) if there(&image) => {
                 scene["image"] = json!(image);
-                scene["motion"] = json!(still_motion(&shot.camera, false, false, gpu));
+                scene["motion"] = json!(still_motion(&shot.camera, false, false, depth));
                 return Ok("image");
             }
             Source::Canvas(script) if there(&script) => {
@@ -2445,12 +2470,12 @@ impl Project {
             && let Some(from) = film.shots[..n].iter().position(|s| s.id == other)
         {
             scene["image"] = json!(self.last_frame(&other, &before[from], time, draft)?);
-            scene["motion"] = json!(still_motion(&shot.camera, false, false, gpu));
+            scene["motion"] = json!(still_motion(&shot.camera, false, false, depth));
             return Ok("continued");
         }
         if let Some((take, unchosen)) = self.shown(&shot.id, false) {
             scene["image"] = json!(take.file);
-            scene["motion"] = json!(still_motion(&shot.camera, true, !is_drawn(film), gpu));
+            scene["motion"] = json!(still_motion(&shot.camera, true, !is_drawn(film), depth));
             if unchosen {
                 faults.push(not_chosen(&self.folder, shot, "still", take));
             }
@@ -2620,13 +2645,8 @@ const MOVIE_FILE: &str = ".joedit-movie.json"; // film.json compiled for the mov
 pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Result<Answer> {
     let mut project = Project::open(folder)?;
     project.readable()?;
-    // The GPU first: on macOS it cannot start after this thread has drawn text (movie render does the same).
+    crate::core::gpu::gpu()?; // films are composed on it: say so now, not after the lines are spoken
     let depth = is_model_installed("depth");
-    let shots = &project.film.shots;
-    let wants = depth && shots.iter().any(|s| !matches!(s.source(), Source::Color(_) | Source::Canvas(_) | Source::Html(_) | Source::Footage(_)))
-        || project.film.look.lut.is_some()
-        || shots.iter().any(|s| s.fx.is_some() || s.cut_name() == "whip" || matches!(s.cut, Some(CutSpec::Full { .. })));
-    let gpu = Gpu { works: wants && crate::areas::fx::start_gpu().is_ok(), depth };
 
     // A fault that would break the engine stops here, by name. The others are said and rendered.
     let plan = plan_faults(&project, engines);
@@ -2638,7 +2658,7 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
     let time = project.timeline();
     let (tracks, silent) = project.sound_tracks(&time, engines)?;
     faults.extend(silent);
-    let compiled = project.compile(&time, tracks, gpu, engines, draft)?;
+    let compiled = project.compile(&time, tracks, depth, engines, draft)?;
     faults.extend(compiled.faults);
     // Before the long part: what is changed while it renders is not in the film.
     let (id, key) = (random_id(8), project.plan_key());

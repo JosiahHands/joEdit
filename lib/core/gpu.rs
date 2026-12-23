@@ -1310,6 +1310,9 @@ pub enum Blend {
     Saturation,
     Color,
     Luminosity,
+    /// Normal, but mixed on display values as design tools do, so a type's thin strokes, a soft shadow and a box at 60%
+    /// look as they were drawn. For drawn things: text, logos (not in a movie.json: joEdit chooses it).
+    Drawn,
 }
 
 impl Blend {
@@ -1637,6 +1640,11 @@ fn shade(uv: vec2f) -> vec4f {
   let b = see(under, uv);
   let s = see(over, uv);
   if (s.a <= 0.0) { return b; }
+  if (u32(n.mode) == 17u) {
+    let alpha = s.a + b.a * (1.0 - s.a);
+    let mixed = toDisplay(s.rgb / s.a) * s.a + toDisplay(b.rgb / max(b.a, 1e-6)) * b.a * (1.0 - s.a);
+    return vec4f(toLight(mixed / alpha) * alpha, alpha);
+  }
   let shown = clamp(toDisplay(b.rgb / max(b.a, 1e-6)), vec3f(0.0), vec3f(1.0));
   let laid = clamp(toDisplay(s.rgb / s.a), vec3f(0.0), vec3f(1.0));
   let both = toLight(mode(shown, laid));

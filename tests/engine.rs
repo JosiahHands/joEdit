@@ -510,7 +510,7 @@ fn pictures_open_upright_and_save_in_any_format() {
 fn a_brand_file_sits_on_top_of_the_defaults() {
     fs::write(file("brand.json"), r##"{"colors": {"primary": "#FF0000"}, "logo": "logo.png"}"##).unwrap();
     let brand = load_brand(Some(&file("brand.json"))).unwrap();
-    assert_eq!((brand.colors.primary.as_str(), brand.colors.text.as_str(), brand.fonts.heading.as_str()), ("#FF0000", "#FFFFFF", "Montserrat"));
+    assert_eq!((brand.colors.primary.as_str(), brand.colors.text.as_str(), brand.fonts.heading.as_str()), ("#FF0000", default_brand().colors.text.as_str(), default_brand().fonts.heading.as_str()));
     assert_eq!(brand.logo, Some(file("logo.png")));
     assert_eq!(load_brand(None).unwrap(), default_brand());
 }
