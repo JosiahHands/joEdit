@@ -1340,6 +1340,14 @@ fn listens(script: &str) -> bool {
     files.iter().filter(|f| has_extension(f, &["mjs", "js", "cjs"])).any(|f| fs::read_to_string(f).is_ok_and(|text| text.contains("audio") || text.contains("level")))
 }
 
+// How many seconds of its footage a video scene plays. With a `duration` of its own that is longer than from..to, the
+// last frame is held, as at the end of the clip. (Without one, only beatSync makes a scene a little longer than
+// from..to: then the footage goes on.)
+fn footage_read(scene: &Scene, duration: f64) -> f64 {
+    let whole = duration * scene.speed.unwrap_or(1.0);
+    scene.to.filter(|_| scene.duration.is_some()).map_or(whole, |to| whole.min(to - scene.from.unwrap_or(0.0)))
+}
+
 // A fingerprint of everything that changes how a scene looks, so unchanged scenes can be reused.
 // start: when the scene starts in the film (only a canvas that hears the music depends on it).
 fn scene_key(scene: &Scene, start: f64, duration: f64, ctx: &Ctx) -> Result<String> {
@@ -1367,6 +1375,10 @@ fn scene_key(scene: &Scene, start: f64, duration: f64, ctx: &Ctx) -> Result<Stri
     // Render options that 3.1 did not have go in only when used, so a 3.1 movie keeps 3.1's cached files.
     if ctx.resized {
         recipe["unit"] = json!(ctx.unit);
+    }
+    // The same for footage held at its `to` (joEdit 3.2 played on past it).
+    if scene.video.is_some() && footage_read(scene, duration) < duration * scene.speed.unwrap_or(1.0) {
+        recipe["reads"] = json!(footage_read(scene, duration));
     }
     Ok(fingerprint(json_text(&recipe)))
 }
@@ -1422,7 +1434,8 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
         let has_audio = clip_info(&clip)?.has_audio && scene.volume != Some(0.0);
         let from = scene.from.unwrap_or(0.0);
         let speed = scene.speed.unwrap_or(1.0);
-        let mut inputs = strings!["-ss", num(from), "-t", num(round_to(duration * speed, 4)), "-i", clip];
+        let reads = footage_read(scene, duration);
+        let mut inputs = strings!["-ss", num(from), "-t", num(round_to(reads, 4)), "-i", clip];
         if !has_audio {
             inputs.extend(silence());
         }
@@ -1432,7 +1445,7 @@ fn scene_source(scene: &Scene, n: usize, start: f64, duration: f64, ctx: &Ctx) -
         if scene.reframe.as_deref() == Some("follow") {
             let folder = ctx.temp_file(&format!("follow-{n}"));
             fs::create_dir_all(&folder)?;
-            let options = video::FollowOptions { from, to: from + duration * speed, ..Default::default() };
+            let options = video::FollowOptions { from, to: from + reads, ..Default::default() };
             follow = format!("{},", video::follow_filter(&clip, &format!("{width}:{height}"), &folder, &options)?.filter);
             cwd = Some(folder);
         }
