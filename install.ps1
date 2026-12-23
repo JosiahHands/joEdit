@@ -61,6 +61,22 @@ try {
   $url = if ($env:JOEDIT_URL) { $env:JOEDIT_URL } else { "https://github.com/JosiahHands/joEdit/releases/latest/download/joEdit.zip" }
   Write-Host "Downloading $url"
   Invoke-WebRequest -Uri $url -OutFile (Join-Path $tmp "joEdit.zip") -UseBasicParsing
+  # Check it against the release's list of checksums. 3.1 and older have none (the answer is 404), nor has your own
+  # $env:JOEDIT_URL. Any other failure stops here: the download would go unchecked.
+  $sums = Join-Path $tmp "SHA256SUMS"
+  if (-not $env:JOEDIT_URL) {
+    try { Invoke-WebRequest -Uri ($url -replace "joEdit.zip$", "SHA256SUMS") -OutFile $sums -UseBasicParsing } catch {
+      if (-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404) {
+        throw "Could not get the release's list of checksums ($($_.Exception.Message)): nothing was changed. Try again."
+      }
+    }
+  }
+  if (Test-Path $sums) {
+    $sum = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp "joEdit.zip")).Hash.ToLower()
+    if ((Get-Content $sums) -notcontains "$sum  joEdit.zip") {
+      throw "The download is not the released file (its checksum differs): nothing was changed. Try again."
+    }
+  }
   # The Windows zip holds the files themselves (so Explorer's "Extract All" makes a joEdit folder).
   Expand-Archive -Path (Join-Path $tmp "joEdit.zip") -DestinationPath $stage
 

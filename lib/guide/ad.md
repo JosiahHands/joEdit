@@ -67,6 +67,14 @@ Idea: *a flat costs you one coffee, not a morning.* The coffee is the clock. 15 
 
 Nobody says "fast". The steam says it.
 
+## From one that was finished
+15 s for wireless earbuds, 16:9, seven shots: *the city never stops pouring, so they put a dry ring of quiet around you.*
+- **The feature became a picture.** Noise cancelling can't be filmed; rain that stops at the edge of a circle can. The noise is the rain, so the sound tells the same story: it stops dead when the bud seats.
+- **Hook and turn are one frame:** straight down on a crowd of umbrellas and one woman in yellow. The second time, the ground round her is dry.
+- **Claims stopped at what was known.** Nobody gave a battery life or a price, so there is none; the invented design is in `assumed`.
+- **Three short lines** in 15 s, one to a shot: "It's still pouring." "Just not on you." "Halo. Bring your own quiet." Four voices read them before one was chosen.
+- **Both reviews measured no faults,** and looking still found what mattered: hands with another person's skin, a coat of another yellow, passers-by stepping onto the dry stone.
+
 ## Where ads go wrong
 | You notice | Try |
 |---|---|

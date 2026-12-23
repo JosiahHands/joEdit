@@ -846,11 +846,11 @@ fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
         ],
     });
     let movie = write(&dir, "keys.json", &film);
-    // The names joEdit 4.0 (CACHE_VERSION 10) gives this movie's cached parts and picture (a final and a draft).
+    // The names joEdit 4.0 (CACHE_VERSION 11) gives this movie's cached parts and picture (a final and a draft).
     ok_json(&["movie", "render", &movie, &at(&dir, "keys.mp4")]);
     ok_json(&["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]);
-    for name in ["part-2575b0d574c5369a.mp4", "part-25adc74a41c1d572.mp4", "picture-a840700b46810ac0.mp4", "part-3d234a65265ac287.mp4", "part-bb5aab1899629336.mp4", "picture-c47c3a4fe9306e85.mp4"] {
-        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 10");
+    for name in ["part-e72dc6fe48236163.mp4", "part-4680fbda5b016544.mp4", "picture-9f1f4f0e18d16337.mp4", "part-4af826e0debd878b.mp4", "part-79f577532c9795b3.mp4", "picture-49da23c1cbfc6432.mp4"] {
+        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 11");
     }
     // A movie written from the Rust types reads back as valid (fields not given are left out, not null).
     use joedit::areas::movie::{Movie, Scene, validate};
@@ -1209,4 +1209,214 @@ fn a_transition_can_be_the_agents_own_glsl_file_beside_the_movie() {
     wipe("0.9"); // a changed file is another film
     assert_eq!(middle(), [true, true]);
     has_all(&errors(&write(&dir, "wrong.json", &film("gone.glsl"))), &["file not found: gone.glsl"]);
+}
+
+// ---------- 4.0: the final review ----------
+
+// The brightness (red) of the top left pixel of every frame of a video.
+fn first_pixels(path: &str) -> Vec<u8> {
+    let frames = joedit::core::shared::read_frames(path, &Default::default()).unwrap();
+    frames.map(|frame| frame.unwrap().pixels[0]).collect()
+}
+
+// A 2 second clip that gets brighter with every frame.
+fn brighter(path: &str, fps: u32) {
+    let source = format!("nullsrc=s=64x64:r={fps}:d=2,geq=lum='20+90*N/{fps}':cb=128:cr=128");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source, "-c:v", "libx264", "-crf", "0", "-pix_fmt", "yuv420p", path]);
+}
+
+#[test]
+fn a_trim_between_two_frames_starts_with_the_one_on_screen() {
+    let dir = folder("movie-off-grid", &[]);
+    for clip_fps in [10, 30] {
+        brighter(&at(&dir, "clip.mp4"), clip_fps);
+        let all = first_pixels(&at(&dir, "clip.mp4"));
+        for scene in [json!({ "video": "clip.mp4", "from": 0.06, "to": 1.06 }), json!({ "color": "black", "duration": 1, "layers": [{ "video": "clip.mp4", "from": 0.06, "width": 1 }] })] {
+            ok(&["movie", "render", &write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "scenes": [scene] })), &at(&dir, "out.mp4")]);
+            let shown = first_pixels(&at(&dir, "out.mp4"));
+            assert_eq!(shown.len(), 10);
+            for (n, value) in shown.iter().enumerate() {
+                let on_screen = ((n as f64 / 10.0 + 0.06) * f64::from(clip_fps)) as usize;
+                assert!(value.abs_diff(all[on_screen]) <= 2, "{clip_fps} fps, frame {n}: {value}, not {}", all[on_screen]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_layer_whose_video_is_over_holds_its_last_frame_through_a_scene_cut() {
+    let dir = folder("movie-over-cut", &[]);
+    brighter(&at(&dir, "clip.mp4"), 10);
+    let layer = json!([{ "video": "clip.mp4", "from": 1, "width": 1 }]);
+    let film = json!({ "size": "64x64", "fps": 10, "scenes": [{ "color": "black", "duration": 1.5 }, { "color": "black", "duration": 0.5 }], "layers": layer });
+    ok(&["movie", "render", &write(&dir, "movie.json", &film), &at(&dir, "out.mp4")]);
+    let shown = first_pixels(&at(&dir, "out.mp4"));
+    assert!(shown[10..].iter().all(|v| v.abs_diff(shown[10]) <= 1), "{shown:?}");
+}
+
+#[test]
+fn crossfades_that_overlap_sound_the_same_however_they_are_joined() {
+    let dir = folder("movie-overlapping-fades", &[]);
+    for (name, sound) in [("tone.mp4", "sine=300:r=48000:d=1"), ("silent.mp4", "anullsrc=r=48000:cl=mono:d=1")] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=64x64:r=25:d=1", "-f", "lavfi", "-i", sound, "-pix_fmt", "yuv420p", &at(&dir, name)]);
+    }
+    let fade = json!({ "type": "fade", "duration": 0.36 });
+    let tone = |cut: bool| if cut { json!({ "video": "tone.mp4", "to": 0.4, "transition": fade }) } else { json!({ "video": "tone.mp4", "to": 0.4 }) };
+    // The levels of the last 0.8 s: a tone, two short silent scenes and a tone, all fading into each other.
+    let ending = |before: usize, silent: Value| {
+        let mut silent = silent;
+        silent["transition"] = fade.clone();
+        let mut scenes: Vec<Value> = (0..before).map(|_| tone(false)).collect();
+        scenes.extend([silent.clone(), silent, tone(true)]);
+        let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 25, "master": "none", "scenes": scenes }));
+        ok(&["movie", "render", &movie, &at(&dir, "out.wav")]);
+        let end = 0.4 * (before + 3) as f64 - 3.0 * 0.36;
+        near(video::info(&at(&dir, "out.wav")).unwrap().duration, end, 0.001);
+        (1..=6).map(|n| level(&at(&dir, "out.wav"), end - 0.08 * f64::from(n), end - 0.08 * f64::from(n - 1))).collect::<Vec<f64>>()
+    };
+    let clips = ending(1, json!({ "video": "silent.mp4", "to": 0.4 }));
+    for (what, other) in [("colors", ending(1, json!({ "color": "black", "duration": 0.4 }))), ("22 scenes before", ending(23, json!({ "video": "silent.mp4", "to": 0.4 })))] {
+        assert!(clips.iter().zip(&other).all(|(a, b)| (a - b).abs() < 0.5), "{what}: {other:?}, not {clips:?}");
+    }
+}
+
+#[test]
+fn a_film_wide_video_goes_on_through_a_scene_cut() {
+    let dir = folder("movie-through-cut", &[]);
+    // More, fewer and as many frames a second as the film, and a rate that does not fit it.
+    for clip_fps in [60, 6, 10, 7] {
+        brighter(&at(&dir, "clip.mp4"), clip_fps);
+        let shown = |scenes: &[f64]| {
+            let scenes: Vec<Value> = scenes.iter().map(|d| json!({ "color": "black", "duration": d })).collect();
+            let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "scenes": scenes, "layers": [{ "video": "clip.mp4", "width": 1 }] }));
+            ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+            first_pixels(&at(&dir, "out.mp4"))
+        };
+        let (one, three) = (shown(&[2.0]), shown(&[0.7, 0.6, 0.7]));
+        assert_eq!(one.len(), 20);
+        assert!(one.iter().zip(&three).all(|(a, b)| a.abs_diff(*b) <= 1), "{clip_fps} fps: {one:?}\nin three scenes: {three:?}");
+    }
+}
+
+#[test]
+fn a_clip_shorter_than_a_frame_holds_the_one_picture_it_has() {
+    let dir = folder("movie-sliver", &[]);
+    brighter(&at(&dir, "clip.mp4"), 60);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=white:s=64x64:r=30:d=0.033", "-pix_fmt", "yuv420p", &at(&dir, "one.mp4")]);
+    let shown = |scene: Value| {
+        ok(&["movie", "render", &write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "scenes": [scene] })), &at(&dir, "out.mp4")]);
+        first_pixels(&at(&dir, "out.mp4"))
+    };
+    // One frame of the clip begins from 0.5 to 0.51; none does from 0.505 to 0.51, but one is on screen.
+    let held = shown(json!({ "video": "clip.mp4", "from": 0.5, "to": 0.51, "duration": 1 }));
+    assert!(held.len() == 10 && held.iter().all(|v| v.abs_diff(held[0]) <= 1), "{held:?}");
+    let between = shown(json!({ "video": "clip.mp4", "from": 0.505, "to": 0.51, "duration": 1 }));
+    assert!(between.len() == 10 && between.iter().all(|v| v.abs_diff(held[0]) <= 1), "{between:?}, not {held:?}");
+    // A clip of one frame, as a scene and as a layer.
+    assert!(shown(json!({ "video": "one.mp4", "duration": 1 })).iter().all(|v| *v > 250));
+    assert!(shown(json!({ "color": "black", "duration": 1, "layers": [{ "video": "one.mp4", "width": 1 }] })).iter().all(|v| *v > 250));
+}
+
+#[test]
+fn moving_text_longer_than_any_picture_renders() {
+    let dir = folder("movie-long-text", &[]);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "scenes": [{ "color": "black", "duration": 0.5, "layers": [
+        { "text": "W".repeat(4000), "keys": [{ "time": 0, "x": 0 }, { "time": 0.5, "x": 1 }] }] }] }));
+    ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+    frame_at(&at(&dir, "out.mp4"), 0.2, &at(&dir, "text.png"));
+    assert!(mean(&at(&dir, "text.png"), None) > 0.05, "the text is not there");
+}
+
+#[test]
+fn text_layers_one_after_another_hold_memory_only_while_they_show() {
+    if !has_gpu() {
+        return skip("no GPU");
+    }
+    let dir = folder("movie-layer-memory", &[]);
+    let layers = |from: usize| (from..from + 15).map(|n| json!({ "text": format!("Title {n}"), "at": n as f64 / 30.0, "duration": 1.0 / 30.0 })).collect::<Vec<_>>();
+    let film = json!({ "size": "1280x720", "fps": 30, "scenes": [{ "color": "black", "duration": 1, "layers": layers(0) }], "layers": layers(15) });
+    let movie = write(&dir, "movie.json", &film);
+    // In this process, where what the chip holds can be read.
+    joedit::areas::movie::render_movie(&movie, &at(&dir, "out.mp4"), &Default::default()).unwrap();
+    let frames = joedit::core::gpu::most_in_use() as f64 / (1280.0 * 720.0 * 8.0);
+    assert!(frames > 1.0 && frames < 10.0, "30 texts of one frame each held {frames} pictures at once");
+    // Each one shows in its own frame.
+    for time in [0.1, 0.7] {
+        frame_at(&at(&dir, "out.mp4"), time, &at(&dir, "text.png"));
+        assert!(mean(&at(&dir, "text.png"), None) > 0.002, "no text at {time}s");
+    }
+}
+
+#[test]
+fn the_sound_of_hundreds_of_scenes_is_joined_a_few_at_a_time() {
+    let dir = folder("movie-many-scenes", &["in.mp4"]);
+    // Every third scene sounds. (On one command line they are more than Windows takes.)
+    let mut scenes: Vec<Value> = (0..300).map(|n| if n % 3 == 0 { json!({ "video": "in.mp4", "from": 0.5, "duration": 0.4 }) } else { json!({ "color": "black", "duration": 0.4 }) }).collect();
+    for n in [71, 144, 216] {
+        scenes[n]["transition"] = json!({ "type": "fade", "duration": 0.1 }); // around where one lot ends and the next begins
+    }
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "master": "none", "scenes": scenes }));
+    let sound = at(&dir, "out.wav");
+    ok(&["movie", "render", &movie, &sound]);
+    near(video::info(&sound).unwrap().duration, 300.0 * 0.4 - 0.3, 0.001);
+    for n in [0, 3, 69, 72, 75, 141, 147, 150, 219, 297] {
+        let start = 0.4 * n as f64 - 0.1 * [71, 144, 216].iter().filter(|cut| **cut <= n).count() as f64;
+        let (loud, quiet) = (level(&sound, start + 0.1, start + 0.25), level(&sound, start + 0.5, start + 0.65));
+        assert!(loud > -40.0 && quiet < -80.0, "scene {n}: {loud} dB, and {quiet} dB in the silent one after it");
+    }
+}
+
+#[test]
+fn a_part_is_made_again_when_its_captions_move_or_change_color() {
+    let dir = folder("movie-caption-parts", &[]);
+    let film = |text: Value| json!({ "size": "320x180", "fps": 10, "captions": { "transcript": "words.json", "style": "minimal", "speakers": true },
+        "scenes": [{ "color": "black", "duration": 2 }, { "color": "black", "duration": 1, "text": text }] });
+    let words = |first: &str| {
+        let words = json!({ "words": [{ "word": "Hi.", "start": 0.3, "end": 0.7, "speaker": first }, { "word": "HELLO", "start": 1.4, "end": 1.9, "speaker": "Sam" }] });
+        fs::write(at(&dir, "words.json"), words.to_string()).unwrap();
+    };
+    let still = at(&dir, "still.png");
+    let render = |text: Value| {
+        ok(&["movie", "render", &write(&dir, "movie.json", &film(text)), &at(&dir, "out.mp4")]);
+        frame_at(&at(&dir, "out.mp4"), 1.6, &still);
+        (mean(&still, Some("320x60+0+0")), mean(&still, Some("320x60+0+120")))
+    };
+    // A name in the second scene sends the caption at the end of the first one to the top.
+    words("Sam");
+    let (top, bottom) = render(json!([]));
+    assert!(top < 0.002 && bottom > 0.005, "top {top}, bottom {bottom}");
+    let (top, bottom) = render(json!([{ "text": "Name", "duration": 1 }]));
+    assert!(top > 0.005 && bottom < 0.002, "the caption did not move: top {top}, bottom {bottom}");
+    // Another speaker before Sam gives Sam the second color, in the other parts too.
+    let colored = || rgba(&still, None).chunks(4).filter(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 90).count();
+    let one_speaker = colored();
+    fs::remove_dir_all(at(&dir, ".joedit-cache")).unwrap();
+    let words_at = |first: &str| json!({ "words": [{ "word": "Hi.", "start": 0.3, "end": 0.7, "speaker": first }, { "word": "HELLO", "start": 2.2, "end": 2.8, "speaker": "Sam" }] });
+    let late = |first: &str| {
+        fs::write(at(&dir, "words.json"), words_at(first).to_string()).unwrap();
+        ok(&["movie", "render", &write(&dir, "movie.json", &film(json!([]))), &at(&dir, "out.mp4")]);
+        frame_at(&at(&dir, "out.mp4"), 2.5, &still);
+        colored()
+    };
+    let (alone, second) = (late("Sam"), late("Alex"));
+    assert!(one_speaker < 5 && alone < 5 && second > 20, "colored pixels: {one_speaker}, {alone}, with another speaker {second}");
+}
+
+#[test]
+fn a_change_to_only_the_sound_needs_no_graphics_chip() {
+    let dir = folder("movie-no-chip", &["sound.mp3"]);
+    let mut film = json!({ "size": "64x64", "fps": 10, "scenes": [{ "color": "navy", "duration": 1 }] });
+    let output = at(&dir, "out.mp4");
+    // A kind of graphics this system does not have stands for no chip.
+    let nowhere = [("WGPU_BACKEND", if cfg!(target_os = "macos") { "dx12" } else { "metal" })];
+    let without = |film: &Value| cli_in(&lib(), Path::new(&dir), &["movie", "render", &write(&dir, "movie.json", film), &output, "--sheet", &at(&dir, "sheet.png")], &nowhere);
+    let first = without(&film);
+    assert!(first.code == 1 && first.stderr.contains("No graphics chip"), "{}{}", first.stdout, first.stderr);
+    ok(&["movie", "render", &write(&dir, "movie.json", &film), &output]);
+    film["audio"] = json!([{ "file": "sound.mp3" }]);
+    let again = without(&film);
+    assert!(again.code == 0 && again.stdout.contains("only the sound was mixed again"), "{}{}", again.stdout, again.stderr);
+    film["scenes"][0]["color"] = json!("red");
+    let other = without(&film);
+    assert!(other.code == 1 && other.stderr.contains("No graphics chip"), "{}{}", other.stdout, other.stderr);
 }

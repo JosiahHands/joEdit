@@ -970,3 +970,38 @@ fn captions_take_layout_flags() {
     assert!(region_diff(&file("cap-l-before.png"), &file("cap-l-after.png"), "320x80+0+0") > 0.03, "no caption at the top");
     assert!(region_diff(&file("cap-l-before.png"), &file("cap-l-after.png"), "320x80+0+160") < 0.03, "caption at the bottom");
 }
+
+#[test]
+fn an_edit_in_place_keeps_every_frame_and_all_the_sound() {
+    setup();
+    let clip = file("uneven.mp4");
+    // Picture and sound of different lengths, both ways round.
+    for (picture, sound) in [("4", "0.5"), ("1", "3")] {
+        for edit in [&["effects", "--vignette", "0.5"][..], &["grade", "--look", "warm"], &["effects", "--letterbox", "2.39"]] {
+            run_ffmpeg(&[
+                "-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=red:s=64x64:r=24:d={picture}"), "-f", "lavfi", "-i", &format!("sine=d={sound}"), "-pix_fmt", "yuv420p", &clip,
+            ]);
+            ok(&["video", edit[0], &clip, &clip, edit[1], edit[2]]);
+            let made = probe(&clip).unwrap();
+            near(made.video().unwrap().duration.unwrap(), picture.parse().unwrap(), 0.001);
+            near(made.audio().unwrap().duration.unwrap(), sound.parse().unwrap(), 0.05);
+        }
+    }
+}
+
+#[test]
+fn footage_with_an_odd_changing_frame_rate_gets_a_usual_one() {
+    setup();
+    // Frames 1 ms to 37 ms apart: the file states 2000 frames a second, and has about 46.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=r=1000:s=64x64:d=1", "-vf", "select='eq(mod(n,37),0)+eq(mod(n,53),0)'",
+        "-fps_mode", "vfr", "-enc_time_base", "1/1000", "-pix_fmt", "yuv420p", &file("odd-rate.mp4"),
+    ]);
+    assert!(info(&file("odd-rate.mp4")).fps > 500.0);
+    ok(&["video", "grade", &file("odd-rate.mp4"), &file("odd-rate-out.mp4"), "--look", "warm"]);
+    ok(&["fx", "transition", &file("odd-rate.mp4"), &file("odd-rate.mp4"), &file("odd-rate-join.mp4"), "--name", "fade", "--duration", "0.3"]);
+    for made in ["odd-rate-out.mp4", "odd-rate-join.mp4"] {
+        assert_eq!(info(&file(made)).rate, "48/1", "{made}");
+    }
+    near(info(&file("odd-rate-out.mp4")).duration, 1.0, 0.05);
+}

@@ -218,7 +218,7 @@ def _letters(text, font, weight):
     return found["lines"]
 
 
-def text3d(text, size=1.0, depth=0.15, bevel=0.02, font="Montserrat", weight=700, material=None, location=(0, 0, 0), rotation=(90, 0, 0)):
+def text3d(text, size=1.0, depth=0.15, bevel=0.02, font="Montserrat", material=None, location=(0, 0, 0), rotation=(90, 0, 0), weight=700):
     """Solid 3D letters in any script, centered on `location`, standing up and facing the camera (-Y) by default.
     font: joEdit's "Montserrat", "Bebas Neue", "Inter", "Playfair Display", "JetBrains Mono", a font installed on this
     computer, or a .ttf/.otf path. weight: 100 (hairline) .. 900 (black), for fonts that have weights. "\\n" starts a line."""
@@ -2392,7 +2392,9 @@ def setup(settings):
     render = scene.render
     render.resolution_x, render.resolution_y = WIDTH, HEIGHT
     render.resolution_percentage = 100
-    render.fps = FPS
+    # Blender counts in whole frames a second and a divisor: 29.97 is 30 / 1.001.
+    render.fps = max(1, round(FPS))
+    render.fps_base = render.fps / FPS
     scene.frame_start, scene.frame_end = 1, FRAMES
     render.engine = _engine_name(settings["engine"])
     render.film_transparent = settings["transparent"]

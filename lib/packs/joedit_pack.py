@@ -362,7 +362,7 @@ def _serve(pack, parser, load, make):
         file.write(str(os.getpid()))
 
     def status(state, **extra):
-        _write_json(me, {"pid": os.getpid(), "state": state, **extra})
+        _write_json(me, {"pid": os.getpid(), "state": state, "recipe": os.environ.get("JOEDIT_RECIPE"), **extra})
 
     status("waiting for the GPU")
     _take_gpu(status)

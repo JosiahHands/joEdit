@@ -474,28 +474,57 @@ fn guide_lists_every_topic_and_prints_the_ones_asked_for() {
     assert!(wrong.stderr.contains("Did you mean \"colour\"?"), "{}", wrong.stderr);
 }
 
-#[test]
-fn every_command_is_explained_in_its_areas_guide_topic() {
-    use joedit::areas::*;
-    let areas = [
-        ("picture", picture::commands()),
-        ("video", video::commands()),
-        ("sound", sound::commands()),
-        ("look", look::commands()),
-        ("listen", listen::commands()),
-        ("graphics", graphics::commands()),
-        ("fx", fx::commands()),
-        ("movie", movie::commands()),
-        ("voice", voice::commands()),
-        ("music", music::commands()),
-        ("3d", three_d::commands()),
-    ];
-    for (area, commands) in areas {
-        let text = ok(&["guide", area]);
-        for name in commands.keys() {
-            assert!(regex::Regex::new(&format!(r"\b{name}\b")).unwrap().is_match(&text), "guide/{area}.md does not explain {area} {name}");
+// The lines of a guide page that show how a command is typed: in a code block, "name <in> ..." or "joedit area name ...",
+// with the indented lines under it. A "[layout]" in it stands for the block's own line "layout = [--align ...] ...".
+fn usage_in_guide(page: &str, area: &str, name: &str) -> String {
+    let mut found = String::new();
+    for block in page.split("\n```").skip(1).step_by(2) {
+        let mut inside = false;
+        for line in block.lines().skip(1) {
+            if !line.starts_with(' ') {
+                let typed = line.strip_prefix(&format!("joedit {area} ")).unwrap_or(line);
+                inside = typed.split_whitespace().next() == Some(name);
+            }
+            if inside {
+                found += line;
+                found += "\n";
+            }
+        }
+        for (group, flags) in block.lines().filter_map(|line| line.split_once(" = [")) {
+            found = found.replace(&format!("[{group}]"), &format!("[{flags}"));
         }
     }
+    found
+}
+
+#[test]
+fn every_command_has_its_usage_in_the_guide() {
+    let help = ok(&[]);
+    let list = ok(&["guide"]);
+    let flag = regex::Regex::new(r"--[a-z][a-z0-9-]*").unwrap();
+    let notes = regex::Regex::new(r"\([^()]*\)|  → .*").unwrap(); // what help says about a command, after its flags
+    let mut wrong = Vec::new();
+    let mut commands = 0;
+    for line in help.lines().filter(|line| line.starts_with("  ")) {
+        // "  sound trim <input> ..." is in guide sound; "  doctor", "  jobs list ..." are in guide setup.
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap();
+        let (topic, name) = if list.contains(&format!("\n  {first} ")) && first != "setup" { (first, words.next().unwrap()) } else { ("setup", first) };
+        let shown = usage_in_guide(&ok(&["guide", topic]), topic, name);
+        commands += 1;
+        if shown.is_empty() {
+            wrong.push(format!("guide {topic} does not show how to type {name}"));
+            continue;
+        }
+        let usage = notes.replace_all(line, "");
+        if words.next().is_some_and(|word| word.starts_with('<')) && shown.lines().next().unwrap().contains(&format!("{name}  ")) {
+            wrong.push(format!("guide {topic} shows {name} without what it is given"));
+        }
+        wrong.extend(flag.find_iter(&usage).filter(|f| !flag.find_iter(&shown).any(|s| s.as_str() == f.as_str())).map(|f| format!("guide {topic}: {name} lacks {}", f.as_str())));
+        wrong.extend(flag.find_iter(&shown).filter(|s| !flag.find_iter(line).any(|f| f.as_str() == s.as_str())).map(|s| format!("guide {topic}: {name} has no {}", s.as_str())));
+    }
+    assert!(commands > 100, "help lists only {commands} commands");
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 #[test]
@@ -565,6 +594,9 @@ fn an_asset_counts_as_installed_only_when_its_install_finished() {
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("big.zip.part"), "half a download").unwrap();
     let unfinished = is_asset_installed("test-unfinished");
+    // One thing of a set (a sofa of the 3d library) is not the set.
+    fs::rename(folder.join("big.zip.part"), folder.join("sofa")).unwrap();
+    let unfinished = unfinished || is_asset_installed("test-unfinished");
     fs::write(folder.join(".installed"), "done").unwrap();
     let finished = is_asset_installed("test-unfinished");
     let _ = fs::remove_dir_all(&folder);
@@ -700,6 +732,26 @@ fn home_with_fake_pack(name: &str) -> Option<std::path::PathBuf> {
     Some(home)
 }
 
+#[test]
+#[cfg(unix)]
+fn a_program_that_got_a_crashed_workers_id_is_left_alone() {
+    let Some(home) = home_with_fake_pack("packs-stale-id") else { return };
+    let mut other = std::process::Command::new("sleep").arg("120").spawn().unwrap();
+    let record = home.join(".packs").join("image").join("worker.json");
+    for left in [serde_json::json!({ "pid": other.id(), "state": "ready", "recipe": "older" }), serde_json::json!({ "starter": other.id(), "state": "starting", "recipe": "older" })] {
+        cli_in(&home, &home, &["jobs", "stop"], &[]);
+        fs::write(&record, left.to_string()).unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options().write(true).open(&record).unwrap().set_modified(hour_ago).unwrap();
+        let run = cli_in(&home, &home, &["picture", "generate", "made.png", "--prompt", "a test"], &[QUICK_IDLE]);
+        assert!(other.try_wait().unwrap().is_none(), "joEdit stopped another program: {left}");
+        assert_eq!(run.code, 0, "{}", run.stderr);
+    }
+    cli_in(&home, &home, &["jobs", "stop"], &[]);
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
 // Idle workers of these tests leave after 20 seconds anyway.
 const QUICK_IDLE: (&str, &str) = ("JOEDIT_WORKER_IDLE", "20");
 
@@ -744,6 +796,22 @@ fn parent_of(pid: u32) -> Option<u32> {
     let pid = sysinfo::Pid::from_u32(pid);
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     system.process(pid)?.parent().map(|parent| parent.as_u32())
+}
+
+#[test]
+fn a_worker_from_before_an_update_makes_way_for_a_new_one() {
+    let Some(home) = home_with_fake_pack("packs-updated") else { return };
+    let make = || {
+        let run = cli_in(&home, &home, &["picture", "generate", "made.png", "--prompt", "a test"], &[QUICK_IDLE]);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        fs::read_to_string(home.join(".packs").join("image").join("worker.pid")).unwrap()
+    };
+    let first = make();
+    assert_eq!(make(), first, "the same recipe keeps its worker");
+    let recipe = home.join("packs").join("image").join("run.py");
+    fs::write(&recipe, fs::read_to_string(&recipe).unwrap() + "# a newer one\n").unwrap();
+    assert_ne!(make(), first, "the old worker got a job it may not know");
+    cli_in(&home, &home, &["jobs", "stop"], &[]);
 }
 
 #[test]

@@ -455,7 +455,7 @@ fn titles_fit_the_frame_wrap_cjk_and_long_words_and_read_right_to_left() {
     // whole title, as each system's Arabic font is its own width (one line on macOS, two with Linux's DejaVu Sans).
     assert!(joedit::areas::graphics::right_to_left("مرحبا بكم") && !joedit::areas::graphics::right_to_left("Hello مرحبا"));
     ok(&["graphics", "title", &file("rtl.mp4"), "--text", "مرحبا بكم في العرض الجديد", "--width", "640", "--height", "360", "--duration", "3"]);
-    frame_at(&file("rtl.mp4"), 0.15, &file("rtl-early.png"));
+    frame_at(&file("rtl.mp4"), 0.05, &file("rtl-early.png")); // the second word starts at 0.07 s
     frame_at(&file("rtl.mp4"), 2.0, &file("rtl-full.png"));
     let (left, _, right, _) = ink_box(&file("rtl-early.png"), 640).expect("no word in yet");
     let (full_left, _, full_right, _) = ink_box(&file("rtl-full.png"), 640).expect("no title");

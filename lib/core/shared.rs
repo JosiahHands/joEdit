@@ -321,8 +321,15 @@ static SPAWNING: Mutex<()> = Mutex::new(());
 /// Start a program that has pipes (stdin, stdout or stderr piped), one at a time across all threads (see above).
 /// Every area that starts programs with pipes should use this instead of `Command::spawn`.
 pub fn spawn_safely(command: &mut Process) -> std::io::Result<Child> {
-    let _one_at_a_time = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-    command.spawn()
+    loop {
+        let one_at_a_time = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        if !STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+            return command.spawn();
+        }
+        // joEdit is being stopped (see stop_now): it starts nothing new, or that would run on without it.
+        drop(one_at_a_time);
+        sleep_ms(1000);
+    }
 }
 
 /// `Command::output()` made safe the same way: stdout through a pipe started with `spawn_safely`, stderr to a file.
@@ -1040,6 +1047,9 @@ pub struct Frame {
 /// width. width + height: exactly this size, filling the frame (the middle is kept, extra edges are cut).
 /// start / duration / count: only part of the video (count = at most this many frames).
 /// graph: an ffmpeg filter graph run first, from [0:v] to [pre] (e.g. a color grade); inputs: more files it uses ([1:v] ...).
+/// on_screen (with start and fps): frame n is the one on screen at start + n / fps, also when it began before `start`
+/// (normally the first frame is the first one that begins there). So a clip read in two goes gives the frames it gives
+/// in one, and a clip shorter than a frame still gives its one picture.
 #[derive(Debug, Clone, Default)]
 pub struct FrameOptions {
     pub fps: Option<f64>,
@@ -1050,6 +1060,7 @@ pub struct FrameOptions {
     pub count: Option<u32>,
     pub graph: Option<String>,
     pub inputs: Vec<String>,
+    pub on_screen: bool,
 }
 
 /// A video's frames as RGBA pixels, one at a time (memory stays small for long videos).
@@ -1067,6 +1078,13 @@ pub struct FrameReader {
     // waiting for the pipe to close.
     limit: Option<u64>,
     finished: bool,
+}
+
+/// ffmpeg's fps filter from time 0 on, where each frame is the one on screen at that moment, up to the last that has
+/// begun when the clip ends. (Left alone it takes the nearest frame, which may begin later, and drops the last frame of a
+/// clip that ends in the first half of a frame.) A frame may begin a millisecond late: file times are rounded.
+pub fn fps_on_screen(fps: f64) -> String {
+    format!("settb=AVTB,setpts=PTS-1000,fps={fps}:start_time=0:round=up:eof_action=pass,trim=start=0")
 }
 
 /// Read a video's frames (see `FrameOptions`).
@@ -1096,17 +1114,25 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
         format!("scale={width}:{height}")
     };
     let mut filters = Vec::new();
+    // The frames before `start` come along (from the key frame before it, at times below 0) until fps has used them.
+    let on_screen = options.fps.filter(|_| options.on_screen);
+    if let Some(f) = on_screen {
+        filters.push(fps_on_screen(f));
+    }
     // HDR video is tone-mapped to SDR first, like every joEdit output (see bt709).
     let hdr = video.is_hdr() && options.graph.is_none();
     if hdr {
         filters.push(HDR_TO_SDR.to_string());
     }
-    if let Some(f) = options.fps {
+    if let Some(f) = options.fps.filter(|_| on_screen.is_none()) {
         filters.push(format!("fps={f}"));
     }
     filters.push(scale);
     filters.push("format=rgba".to_string());
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
+    if on_screen.is_some() {
+        args.push("-noaccurate_seek".to_string());
+    }
     if let Some(start) = options.start.filter(|s| *s != 0.0) {
         args.extend(strings!["-ss", start]);
     }
@@ -1257,14 +1283,16 @@ pub fn grab_frame(input: &str, time: f64, width: Option<u32>) -> Result<Option<F
     read_frames(input, &options)?.next().transpose()
 }
 
-/// How `write_video` writes. audio: a sound file to mux in. The encoder settings come from the output's
-/// extension (see `video_encoder`).
+/// How `write_video` writes. audio: a sound file to mux in. Every frame is kept, however short the sound is.
+/// audio_end: where the sound stops, in seconds (None: it plays to its end). The encoder settings come from the
+/// output's extension (see `video_encoder`).
 #[derive(Debug, Clone, Default)]
 pub struct VideoOptions {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
     pub audio: Option<String>,
+    pub audio_end: Option<f64>,
     pub transparent: bool,
     pub draft: bool,
 }
@@ -1284,10 +1312,12 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     ];
     let mut rest = Vec::new();
     if let Some(audio) = options.audio.as_ref().filter(|_| takes_audio(output)) {
+        if let Some(end) = options.audio_end {
+            rest.extend(strings!["-t", end]);
+        }
         // Only the first sound track (iPhones add a second, spatial one that other tools can't play).
         rest.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
         rest.extend(audio_encoder(output));
-        rest.push("-shortest".to_string());
     }
     rest.extend(video_encoder(output, options.transparent, options.draft));
     rest.push(output.to_string());
@@ -2857,10 +2887,21 @@ fn remove_file_patiently(file: &Path) {
     }
 }
 
+// The pack workers, and the uv that started each.
+fn worker_pids() -> Vec<sysinfo::Pid> {
+    let workers = list_packs().into_iter().filter_map(|pack| read_json_quietly(PACK_ENVIRONMENTS.join(&pack.name).join("worker.json")));
+    workers.flat_map(|w| [w["pid"].as_u64(), w["starter"].as_u64()]).flatten().map(|p| sysinfo::Pid::from_u32(p as u32)).collect()
+}
+
 /// Stop a program and every program it started (ffmpeg, Blender, uv ...), and wait until they are gone (asked
 /// politely first, then forced after 5 seconds). Pack workers among them are left running: they are shared by
 /// every joEdit, and stop their own job when asked (a .cancel file). Returns false if the program was not found.
 pub fn kill_tree(pid: u32) -> bool {
+    end_tree(pid, true)
+}
+
+// with_root: false leaves the program itself running (it is this one, about to stop).
+fn end_tree(pid: u32, with_root: bool) -> bool {
     if pid == 0 {
         return false;
     }
@@ -2870,22 +2911,16 @@ pub fn kill_tree(pid: u32) -> bool {
     if system.process(root).is_none() {
         return false;
     }
-    // The program and its descendants.
+    // The program and its descendants (Linux lists a program's threads too: those are the program itself).
     let mut tree = vec![root];
     let mut at = 0;
     while at < tree.len() {
         let parent = tree[at];
-        tree.extend(system.processes().iter().filter(|(_, p)| p.parent() == Some(parent)).map(|(child, _)| *child));
+        tree.extend(system.processes().iter().filter(|(_, p)| p.parent() == Some(parent) && p.thread_kind().is_none()).map(|(child, _)| *child));
         at += 1;
     }
     // Pack workers (and the uv that started them) are spared, with everything below them.
-    let workers: Vec<sysinfo::Pid> = list_packs()
-        .iter()
-        .filter_map(|pack| read_json_quietly(PACK_ENVIRONMENTS.join(&pack.name).join("worker.json")))
-        .flat_map(|w| [w["pid"].as_u64(), w["starter"].as_u64()])
-        .flatten()
-        .map(|p| sysinfo::Pid::from_u32(p as u32))
-        .collect();
+    let workers = worker_pids();
     let spared = |p: &sysinfo::Pid| {
         let mut up = Some(*p);
         while let Some(at) = up {
@@ -2906,7 +2941,7 @@ pub fn kill_tree(pid: u32) -> bool {
             false
         })
     };
-    let doomed: Vec<sysinfo::Pid> = tree.into_iter().filter(|p| *p == root || !spared(p)).collect();
+    let doomed: Vec<sysinfo::Pid> = tree.into_iter().filter(|p| if *p == root { with_root } else { !spared(p) }).collect();
     let signal = |p: &sysinfo::Pid, force: bool| {
         if let Some(process) = system.process(*p) {
             if force { process.kill() } else { process.kill_with(sysinfo::Signal::Term).unwrap_or_else(|| process.kill()) };
@@ -2925,7 +2960,7 @@ pub fn kill_tree(pid: u32) -> bool {
     // A background job leads its own process group: whatever it started that left the tree is still in it.
     // SAFETY (both): plain system calls with numbers.
     #[cfg(unix)]
-    let leader = unsafe { libc::getpgid(pid as i32) } == pid as i32;
+    let leader = with_root && unsafe { libc::getpgid(pid as i32) } == pid as i32;
     #[cfg(unix)]
     let group = |signal: i32| {
         if leader {
@@ -3273,22 +3308,54 @@ static QUEUE: LazyLock<PathBuf> = LazyLock::new(|| PACK_ENVIRONMENTS.join("queue
 /// While it starts, only the id of the program that starts it (uv) is known: { starter, state: "starting" }.
 pub fn pack_worker(name: &str) -> Option<Value> {
     let home = PACK_ENVIRONMENTS.join(name);
-    let worker = read_json_quietly(home.join("worker.json")).filter(Value::is_object);
-    if let Some(worker) = &worker {
-        let pid = if worker["pid"].is_null() { &worker["starter"] } else { &worker["pid"] };
-        if is_running(pid) {
-            return Some(worker.clone());
-        }
+    let file = home.join("worker.json");
+    let worker = read_json_quietly(&file).filter(Value::is_object);
+    if let Some(worker) = worker.as_ref().filter(|worker| worker["pid"].is_null() && wrote_it(&worker["starter"], &file)) {
+        return Some(worker.clone());
     }
-    // The worker holds worker.lock for as long as it runs (joedit_pack.py): that is the final word.
+    // The worker holds worker.lock for as long as it runs (joedit_pack.py): that is the final word. (An id in a file left
+    // by a worker that crashed may be another program's by now.)
     let held = fs::OpenOptions::new().write(true).open(home.join("worker.lock")).is_ok_and(|lock| lock.try_lock().is_err());
     if !held {
         return None;
+    }
+    if let Some(worker) = worker.as_ref().filter(|worker| is_running(&worker["pid"])) {
+        return Some(worker.clone());
     }
     let pid = fs::read_to_string(home.join("worker.pid")).ok().and_then(|text| text.trim().parse::<u64>().ok());
     let mut found = worker.unwrap_or_else(|| json!({ "state": "working" }));
     found["pid"] = json!(pid);
     Some(found)
+}
+
+// The program with this id runs, and did when the file naming it was written: one started later (5 s of doubt, clocks
+// are not exact) only got the same id again.
+fn wrote_it(pid: &Value, file: &Path) -> bool {
+    let Some(id) = pid.as_u64().filter(|_| is_running(pid)) else { return false };
+    let written = fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let id = sysinfo::Pid::from_u32(id as u32);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[id]), true);
+    written.zip(system.process(id)).is_some_and(|(written, program)| program.start_time() <= written.as_secs() + 5)
+}
+
+// What a worker runs: a sum of its recipe's program and of joedit_pack.py.
+fn recipe_sum(folder: &Path) -> String {
+    let files = [folder.join("run.py"), PACK_RECIPES.join("joedit_pack.py")];
+    files.iter().map(|file| sha256_of(file).unwrap_or_default()).collect::<Vec<_>>().join(" ")
+}
+
+// A worker that still runs an older recipe (from before an update) does not know today's jobs: it finishes what it is
+// doing and is stopped, and a new one takes its place.
+fn retire_old_worker(name: &str, folder: &Path) {
+    while let Some(worker) = pack_worker(name).filter(|worker| worker["recipe"] != recipe_sum(folder)) {
+        if worker["state"] != "working" {
+            stop_worker(name);
+            return;
+        }
+        job_progress(&format!("{name}: waiting for a worker from before the update to finish"));
+        sleep_ms(1000);
+    }
 }
 
 // Start the pack's worker unless one is running. Its messages go to .packs/<name>/worker.log.
@@ -3305,13 +3372,14 @@ fn start_worker(name: &str) -> Result<()> {
     command
         .args(["run", "--project", &path_string(&folder), "--no-sync", "python", &path_string(folder.join("run.py")), "--serve"])
         .envs(pack_environment(name))
+        .env("JOEDIT_RECIPE", recipe_sum(&folder))
         .envs([("HF_HUB_OFFLINE", "1"), ("TRANSFORMERS_OFFLINE", "1"), ("HF_DATASETS_OFFLINE", "1")])
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
     let starter = spawn_detached(&mut command).map_err(|error| not_installed("uv", error))?;
     // The worker replaces this with its own id once Python has started (and holds worker.lock from then on).
-    write_json_file(home.join("worker.json"), &json!({ "starter": starter, "state": "starting" }))
+    write_json_file(home.join("worker.json"), &json!({ "starter": starter, "state": "starting", "recipe": recipe_sum(&folder) }))
     // `starting` is let go here: the next joEdit to ask sees the starter running.
 }
 
@@ -3354,6 +3422,7 @@ static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 // delete its temporary folders and leave. A temporary output file (see run_cli) is in a temporary folder's place.
 fn stop_now() {
     STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(SPAWNING.lock().unwrap_or_else(|e| e.into_inner())); // a program just being started is in the list of what to stop
     if let Some(base) = WAITING_FOR.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let request = with_suffix(&base, ".json");
         if request.exists() {
@@ -3362,6 +3431,7 @@ fn stop_now() {
             let _ = fs::write(with_suffix(&base, ".cancel"), ""); // taken: the worker stops at its next progress report
         }
     }
+    end_tree(std::process::id(), false); // what it started: ffmpeg, Blender, the audio engine ...
     let folders = std::mem::take(&mut *TEMP_FOLDERS.lock().unwrap_or_else(|e| e.into_inner()));
     for folder in folders {
         let _ = fs::remove_dir_all(folder);
@@ -3386,12 +3456,13 @@ fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
 /// Run a job in a pack (its run.py arguments) and return its JSON result. Packs run offline: their models are in .packs/.
 /// While it works, progress is printed to stderr every few seconds (every step in a background job, for `jobs`).
 pub fn run_pack<S: AsRef<str>>(name: &str, args: &[S]) -> Result<Value> {
-    pack_recipe(name)?;
+    let recipe = pack_recipe(name)?;
     if !is_pack_installed(name) {
         bail!("The \"{name}\" pack is not installed (or its models are missing). Run: {CLI} install {name}");
     }
     fs::create_dir_all(&*QUEUE)?;
     clean_queue();
+    retire_old_worker(name, &recipe);
     let id = format!("{}-{}-{}", base36(now_ms()), std::process::id(), random_id(4));
     let base = QUEUE.join(&id);
     let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
@@ -3474,18 +3545,16 @@ fn wait_for_pack(name: &str, base: &Path) -> Result<Value> {
 
 /// Stop every pack worker now (frees their memory), and say which were stopped.
 pub fn stop_workers() -> Vec<String> {
-    let mut stopped = Vec::new();
-    for PackInfo { name, .. } in list_packs() {
-        let Some(worker) = pack_worker(&name) else { continue };
-        let mut stopped_one = false;
-        for pid in [worker["pid"].as_u64(), worker["starter"].as_u64()].into_iter().flatten() {
-            stopped_one |= kill_tree(pid as u32);
-        }
-        if stopped_one {
-            stopped.push(name.clone());
-        }
-        let _ = fs::remove_file(PACK_ENVIRONMENTS.join(&name).join("worker.json"));
+    list_packs().into_iter().map(|pack| pack.name).filter(|name| stop_worker(name)).collect()
+}
+
+fn stop_worker(name: &str) -> bool {
+    let Some(worker) = pack_worker(name) else { return false };
+    let mut stopped = false;
+    for pid in [worker["pid"].as_u64(), worker["starter"].as_u64()].into_iter().flatten() {
+        stopped |= kill_tree(pid as u32);
     }
+    let _ = fs::remove_file(PACK_ENVIRONMENTS.join(name).join("worker.json"));
     stopped
 }
 
@@ -3675,15 +3744,20 @@ pub const LICENCE_CONDITIONS: &[(&str, &str)] = &[(
      The sfx model (Apache-2.0) does the same job without conditions, slower.",
 )];
 
+// The conditions of a model were accepted, by somebody who was asked (`file`: .models/licences.json).
+fn is_licence_accepted(name: &str, file: &Path) -> bool {
+    read_json_quietly(file).is_some_and(|record| record[name]["accepted"].is_string())
+}
+
 /// Stop until the conditions of a model were accepted: now, or earlier (written in the `file`).
 pub fn check_licence(name: &str, conditions: &str, accepted: bool, file: &Path) -> Result<()> {
-    let mut record = if file.exists() { read_json(&path_string(file))? } else { json!({}) };
-    if !record[name].is_null() {
+    if is_licence_accepted(name, file) {
         return Ok(());
     }
     if !accepted {
         bail!("{conditions}\nTo accept these conditions and install it: {CLI} install {name} --accept-licence");
     }
+    let mut record = if file.exists() { read_json(&path_string(file))? } else { json!({}) };
     record[name] = json!({ "accepted": iso_now(), "conditions": conditions });
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
@@ -3699,8 +3773,12 @@ pub fn model_folder(name: &str) -> Result<PathBuf> {
     Ok(MODELS.join(model.repo))
 }
 
+/// Its files are here, and its licence conditions, if it has some, were accepted.
 pub fn is_model_installed(name: &str) -> bool {
     let (Some(model), Ok(folder)) = (AI_MODELS.get(name), model_folder(name)) else { return false };
+    if LICENCE_CONDITIONS.iter().any(|(n, _)| *n == name) && !is_licence_accepted(name, &MODELS.join("licences.json")) {
+        return false;
+    }
     model.files.iter().all(|file| folder.join(file).exists()) && model.with.is_none_or(is_model_installed)
 }
 
@@ -4227,7 +4305,9 @@ pub fn is_asset_installed(name: &str) -> bool {
     let Ok(entries) = fs::read_dir(&folder) else { return false };
     let items: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let files = ASSET_LIST.iter().find(|a| a.name == name).map(|a| a.files.clone()).unwrap_or_default();
-    !items.is_empty()
+    let known = !files.is_empty() || asset_program(name).is_some(); // the 3d library is not: only its marker counts
+    known
+        && !items.is_empty()
         && !items.iter().any(|item| item.ends_with(".part") || item.ends_with(".zip"))
         && files.iter().all(|f| f.unzip || folder.join(&f.path).exists())
         && asset_program(name).is_none_or(|program| program_inside(&folder, program).is_some())

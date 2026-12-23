@@ -123,8 +123,9 @@ fn render_checks_its_settings_and_scripts_use_font_names() {
     if !has_blender() {
         return skip("Blender not found");
     }
-    fs::write(file("words3d.py"), "text3d(\"HI\", font=\"Bebas Neue\")\n").unwrap();
-    ok(&["3d", "render", &file("words3d.py"), &file("words3d.png"), "--width", "160", "--height", "90", "--draft"]);
+    // (3.2's order of arguments, and a frame rate that is not whole.)
+    fs::write(file("words3d.py"), "text3d(\"HI\", 1, 0.15, 0.02, \"Bebas Neue\", material(\"#FF0000\"))\n").unwrap();
+    ok(&["3d", "render", &file("words3d.py"), &file("words3d.png"), "--width", "160", "--height", "90", "--draft", "--fps", "29.97"]);
     fs::write(file("badfont.py"), "text3d(\"HI\", font=\"Nope Sans\")\n").unwrap();
     let bad = cli(&["3d", "render", &file("badfont.py"), &file("x.png"), "--width", "160", "--height", "90", "--draft"]);
     assert!(bad.code == 1 && bad.stderr.contains("Unknown font \"Nope Sans\""), "{}", bad.stderr);
