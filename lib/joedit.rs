@@ -691,6 +691,9 @@ pub fn run_joedit(argv: &[String]) -> i32 {
 }
 
 pub fn main() {
+    // Microsoft's ONNX Runtime sends usage data to Microsoft, keeps a device ID for it, and may wait for the upload
+    // forever as the program ends. joEdit is local only: off, here before any thread starts, and in the packs it runs.
+    unsafe { std::env::set_var("ORT_DISABLE_TELEMETRY", "1") };
     // An update on Windows leaves the old program and its libraries as joedit.old.exe and *.dll.old, and an add-on
     // install the files that were in use as libs/<add-on>/*.old: delete them now that they are not running.
     if cfg!(windows)

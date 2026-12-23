@@ -3688,7 +3688,7 @@ fn onnx_gpu(environment: &ort::environment::Environment) -> bool {
 
 // Run something with this program's error messages switched off for that moment. Loading the GPU plug-in makes macOS
 // print "Class MATStreamingSessionDelegate is implemented in both ... mysterious crashes" (Microsoft put the same
-// unused logging class in both libraries), which means nothing here.
+// class for its usage data in both libraries, which joEdit turns off), which means nothing here.
 #[cfg(unix)]
 fn without_stderr<T>(work: impl FnOnce() -> T) -> T {
     use std::os::fd::AsRawFd;
@@ -3726,6 +3726,7 @@ pub fn onnx_environment() -> Result<ort::environment::Environment> {
     let environment = ort::init_from(dunce::simplified(&library))
         .map_err(|e| anyhow!("Could not load ONNX Runtime ({e}). Install it again: joedit install onnxruntime"))?
         .with_name("joedit")
+        .with_telemetry(false)
         .build()
         .map_err(|e| anyhow!("Could not start ONNX Runtime: {e}"))?;
     Ok(ONNX.get_or_init(|| environment).clone())

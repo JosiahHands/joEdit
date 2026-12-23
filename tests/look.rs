@@ -606,6 +606,10 @@ fn models_answer_the_same_on_the_gpu_and_the_cpu() {
     let sign = file("same-sign.png");
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x334455:s=1280x720", "-frames:v", "1", &sign]);
     write_text(&sign, &sign, "GRAND OPENING", 100.0, 150.0, 90.0);
-    let cpu = std::process::Command::new(env!("CARGO_BIN_EXE_joedit")).args(["look", "read", &sign]).env("JOEDIT_HOME", lib()).env("JOEDIT_AI_CPU", "1").output().unwrap();
+    let home = file("empty-home");
+    fs::create_dir_all(&home).unwrap();
+    let cpu = std::process::Command::new(env!("CARGO_BIN_EXE_joedit")).args(["look", "read", &sign]).env("JOEDIT_HOME", lib()).env("JOEDIT_AI_CPU", "1").env("HOME", &home).output().unwrap();
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&cpu.stdout).unwrap(), ok_json(&["look", "read", &sign]));
+    // ONNX Runtime's usage data for Microsoft is off: it leaves no device ID or log in the home folder.
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0, "a model run wrote into the home folder");
 }
