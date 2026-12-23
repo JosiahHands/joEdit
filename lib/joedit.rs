@@ -1,12 +1,12 @@
 //! joEdit: one entry point for every tool.
-//! Usage: joedit <area> <command> ...   (areas: picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d)
+//! Usage: joedit <area> <command> ...   (areas: film, picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d)
 //!        joedit doctor | setup | check <file> | packs | install <add-on, model, asset or pack> | bench | jobs | update
 //!        joedit --version  (joEdit X.Y.Z)
 //!        joedit            (lists every command)
 //! This file also holds the top-level commands: doctor, setup, check, bench, jobs and update.
 //! It is the program, and also the library's `joedit::cli` module (movie render uses `check`).
 
-use joedit::areas::{fx, graphics, listen, look, movie, music, picture, sound, three_d, video, voice};
+use joedit::areas::{film, fx, graphics, listen, look, movie, music, picture, sound, three_d, video, voice};
 use joedit::core::shared::*;
 use std::fs;
 use std::path::Path;
@@ -14,6 +14,7 @@ use std::path::Path;
 // Each area is a group of commands: joedit <area> <command>.
 fn areas() -> Vec<(&'static str, Commands)> {
     vec![
+        ("film", film::commands()),
         ("picture", picture::commands()),
         ("video", video::commands()),
         ("sound", sound::commands()),
@@ -586,7 +587,9 @@ fn tools() -> Commands {
         ),
         (
             "install",
-            Command::new("install <add-on, model, asset or pack> [--extra sft,base,xl]  (--extra: the song pack's bigger models)", |a| install(a.arg(0), a.flag("extra").unwrap_or(""))),
+            Command::new("install <film, or an add-on, model, asset or pack> [--extra sft,base,xl]  (film: everything a film needs; --extra: the song pack's bigger models)", |a| {
+                if a.arg(0) == "film" { film::install_film(&film::Engines::here()) } else { install(a.arg(0), a.flag("extra").unwrap_or("")) }
+            }),
         ),
         (
             "bench",
