@@ -565,6 +565,9 @@ fn an_asset_counts_as_installed_only_when_its_install_finished() {
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("big.zip.part"), "half a download").unwrap();
     let unfinished = is_asset_installed("test-unfinished");
+    // One thing of a set (a sofa of the 3d library) is not the set.
+    fs::rename(folder.join("big.zip.part"), folder.join("sofa")).unwrap();
+    let unfinished = unfinished || is_asset_installed("test-unfinished");
     fs::write(folder.join(".installed"), "done").unwrap();
     let finished = is_asset_installed("test-unfinished");
     let _ = fs::remove_dir_all(&folder);
@@ -744,6 +747,22 @@ fn parent_of(pid: u32) -> Option<u32> {
     let pid = sysinfo::Pid::from_u32(pid);
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     system.process(pid)?.parent().map(|parent| parent.as_u32())
+}
+
+#[test]
+fn a_worker_from_before_an_update_makes_way_for_a_new_one() {
+    let Some(home) = home_with_fake_pack("packs-updated") else { return };
+    let make = || {
+        let run = cli_in(&home, &home, &["picture", "generate", "made.png", "--prompt", "a test"], &[QUICK_IDLE]);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        fs::read_to_string(home.join(".packs").join("image").join("worker.pid")).unwrap()
+    };
+    let first = make();
+    assert_eq!(make(), first, "the same recipe keeps its worker");
+    let recipe = home.join("packs").join("image").join("run.py");
+    fs::write(&recipe, fs::read_to_string(&recipe).unwrap() + "# a newer one\n").unwrap();
+    assert_ne!(make(), first, "the old worker got a job it may not know");
+    cli_in(&home, &home, &["jobs", "stop"], &[]);
 }
 
 #[test]
