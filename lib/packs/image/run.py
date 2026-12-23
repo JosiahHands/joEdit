@@ -161,11 +161,24 @@ def load_diffusers(name, folder, device=None):
         return pipeline.from_pretrained(folder, torch_dtype=torch.bfloat16).to(device)
     # Smaller cards (8 GB and up): 4-bit weights, as on a Mac, and only the part at work (reading the prompt, drawing,
     # developing the picture) on the GPU. The rest waits in RAM, about 5 GB of it.
-    small = PipelineQuantizationConfig(
-        quant_backend="bitsandbytes_4bit", components_to_quantize=["transformer", "text_encoder"],
-        quant_kwargs={"load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": torch.bfloat16},
-    )
-    pipe = pipeline.from_pretrained(folder, quantization_config=small, torch_dtype=torch.bfloat16)
+    # Made from the full model (15 GB to read) the first time, then kept beside it: later starts read only that.
+    small = os.path.join(HOME, f"{name}-4bit-{MODELS[name][1][:8]}")
+    if os.path.exists(small):
+        pipe = pipeline.from_pretrained(small, torch_dtype=torch.bfloat16)
+    else:
+        bits = PipelineQuantizationConfig(
+            quant_backend="bitsandbytes_4bit", components_to_quantize=["transformer", "text_encoder"],
+            quant_kwargs={"load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": torch.bfloat16},
+        )
+        pipe = pipeline.from_pretrained(folder, quantization_config=bits, torch_dtype=torch.bfloat16)
+        part = f"{small}.part"  # (it gets its real name when whole)
+        shutil.rmtree(part, ignore_errors=True)
+        try:
+            pipe.save_pretrained(part)
+            os.replace(part, small)
+        except OSError as error:  # a full disk is no reason to stop: the next start makes it again
+            print(f"The 4-bit copy was not kept: {error}", file=sys.stderr)
+            shutil.rmtree(part, ignore_errors=True)
     pipe.enable_model_cpu_offload(device=device)
     pipe.vae.enable_tiling()
     return pipe
