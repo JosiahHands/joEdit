@@ -609,41 +609,9 @@ fn fx_set(set: &Option<FxSet>) -> Result<IndexMap<String, String>> {
     }
 }
 
-// fx settings measured in pixels (and their defaults): a draft is a third of the size, so they are made a third
-// as big, and the draft looks like a small copy of the film (grain as fine, blurs as soft). The same for a render
-// at another --size.
-const PIXEL_SETTINGS: &[(&str, &str, f64)] = &[
-    ("grain", "size", 1.5),
-    ("bloom", "radius", 16.0),
-    ("dream", "radius", 20.0),
-    ("blur", "radius", 8.0),
-    ("chromatic", "offset", 6.0),
-    ("scanlines", "spacing", 3.0),
-    ("pixelate", "size", 16.0),
-    ("halftone", "size", 8.0),
-    ("tilt-shift", "radius", 10.0),
-];
-
-// The fx settings, scaled to this render's size. Grain is also fainter in a draft: a full-size film's grain, seen
-// at a third of the size, averages out.
+// The fx settings for this render's size: in a draft (a third of the size) what is measured in pixels shrinks along.
 fn fx_settings(effects: &Fx, ctx: &Ctx) -> Result<IndexMap<String, String>> {
-    let mut set = fx_set(&effects.set)?;
-    if ctx.unit == 1.0 {
-        return Ok(set);
-    }
-    let names = effect_list(&effects.effect);
-    let mut scaled: Vec<(&str, &str, f64)> = PIXEL_SETTINGS.to_vec();
-    scaled.push(("grain", "strength", 0.12));
-    for (effect, setting, default) in scaled {
-        if !names.iter().any(|name| name == effect) {
-            continue;
-        }
-        let key = format!("{effect}.{setting}");
-        let given = set.get(&key).or_else(|| set.get(setting)).map(|value| js_number(value)).filter(|value| value.is_finite());
-        let value = given.unwrap_or(default) * ctx.unit;
-        set.insert(key, num(round_to(value, 4)));
-    }
-    Ok(set)
+    fx::scaled_settings(&effect_list(&effects.effect), &fx_set(&effects.set)?, ctx.unit)
 }
 
 fn key_value(key: &Key, name: &str) -> Option<f64> {
@@ -2886,8 +2854,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
     let cache = path_string(Path::new(&base).join(".joedit-cache"));
     fs::create_dir_all(&cache)?;
 
-    // Start the GPU on this thread before any text is drawn on it: on macOS, raylib's window cannot open on a thread
-    // that has already loaded fonts (Skia's FontMgr); the program would abort.
+    // A film that needs a graphics chip says so now when there is none, not halfway.
     if movie_uses_gpu(&movie) {
         fx::start_gpu()?;
     }

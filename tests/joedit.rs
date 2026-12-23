@@ -872,9 +872,9 @@ fn before_setup_a_release_folder_says_to_run_it_and_missing_add_ons_name_their_i
     let video = cli_in(&home, &home, &["video", "info", &file("in.mp4")], &[]);
     assert_eq!(video.code, 1);
     assert!(video.stderr.contains("needs the ffmpeg add-on") && video.stderr.contains("joedit setup"), "{}", video.stderr);
-    let effect = cli_in(&home, &home, &["fx", "apply", &file("in.png"), &path(&home.join("glow.png")), "--effect", "bloom"], &[]);
-    assert_eq!(effect.code, 1);
-    assert!(effect.stderr.contains("GPU effects need the raylib add-on: joedit install raylib"), "{}", effect.stderr);
+    let preview = cli_in(&home, &home, &["fx", "preview", &file("in.png"), "--effect", "bloom"], &[]);
+    assert_eq!(preview.code, 1);
+    assert!(preview.stderr.contains("Live previews need the raylib add-on: joedit install raylib"), "{}", preview.stderr);
     // doctor names the fix for each.
     let doctor: serde_json::Value = serde_json::from_str(cli_in(&home, &home, &["doctor"], &[]).stdout.trim()).unwrap();
     assert_eq!(doctor["ready"], false);

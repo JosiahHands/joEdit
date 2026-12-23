@@ -1362,7 +1362,7 @@ pub struct ParallaxOptions {
 }
 
 /// 2.5D camera move: the picture is split into layers by its depth map and the "camera" moves, so near things
-/// move more than far things. Rendered on the GPU (fx::shader_frame, raylib). Answers { frames, motion }.
+/// move more than far things. Rendered on the GPU (fx::shader_frame). Answers { frames, motion }.
 pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<Answer> {
     require_file(input)?;
     let (duration, amount) = (options.duration.unwrap_or(5.0), options.amount.unwrap_or(1.0));

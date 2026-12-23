@@ -1,10 +1,10 @@
 //! Shared helpers for joEdit's tests: run the `joedit` program the way an AI would, make sample files once,
 //! and read pixels and loudness back with joEdit's own ffmpeg.
-//! Tests that need a model, pack, asset, Chrome, Blender or raylib say "skipped" and pass when it is missing.
+//! Tests that need a model, pack, asset, Chrome, Blender or a graphics chip say "skipped" and pass when it is missing.
 #![allow(dead_code)] // each test file uses some of these
 
 use joedit::areas::{fx, graphics, three_d};
-use joedit::core::shared::{FFMPEG, LIB, arch, is_asset_installed, is_model_installed, platform, probe};
+use joedit::core::shared::{FFMPEG, LIB, is_asset_installed, is_model_installed, probe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -66,23 +66,9 @@ pub fn run_ffmpeg(args: &[&str]) {
 
 // ---------- What this computer has ----------
 
-/// GPU effects need raylib (included in lib/libs/raylib for macOS, Windows x64 and Linux) and a GPU it can start
-/// (CI machines and servers without a display have none). Tried once with a tiny picture.
-pub fn has_raylib() -> bool {
-    static GPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *GPU.get_or_init(|| {
-        if !fx::raylib_file(platform(), arch()).exists() {
-            return false;
-        }
-        let folder = std::env::temp_dir().join(format!("joedit-gpu-check-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let still = folder.join("still.png");
-        image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 100, 50, 255])).save(&still).unwrap();
-        let out = folder.join("out.png");
-        let works = cli(&["fx", "apply", still.to_str().unwrap(), out.to_str().unwrap(), "--effect", "invert"]).code == 0;
-        let _ = std::fs::remove_dir_all(&folder);
-        works
-    })
+/// Is there a graphics chip (or a program that acts as one)? CI machines may have none.
+pub fn has_gpu() -> bool {
+    fx::start_gpu().is_ok()
 }
 
 /// Graphics HTML tests need Chrome.
