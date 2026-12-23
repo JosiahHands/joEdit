@@ -967,7 +967,7 @@ fn a_movie_render_job_reports_its_progress() {
 
 #[test]
 fn a_gpu_transition_keeps_the_cuts_after_it_on_their_frames() {
-    if !has_raylib() {
+    if !has_gpu() {
         return skip("no GPU");
     }
     let dir = folder("movie-gpu-cut", &[]);
