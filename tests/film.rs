@@ -685,6 +685,21 @@ fn picks_at_the_same_time_all_stay_in_the_record() {
 }
 
 #[test]
+fn two_files_with_one_number_become_two_takes() {
+    for round in 0..5 {
+        let folder = film_folder(&format!("film-same-number-{round}"), &json!({ "idea": "x", "shots": [{ "id": "one", "see": "A table", "duration": 1 }] }));
+        fs::create_dir_all(at(&folder, "stills")).unwrap();
+        let files = [at(&folder, "stills/one-1.jpg"), at(&folder, "stills/one-1.png")];
+        for name in &files {
+            run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x36", "-frames:v", "1", name]);
+        }
+        let picked = at_once(2, |n| film::pick(&folder, "one", &files[n], "mine", &bare()).unwrap());
+        assert!(picked[0]["file"].as_str().unwrap().ends_with(".jpg") && picked[1]["file"].as_str().unwrap().ends_with(".png"), "{picked:?}");
+        assert_ne!(picked[0]["picked"], picked[1]["picked"]);
+    }
+}
+
+#[test]
 fn of_two_new_films_in_one_folder_one_is_made() {
     setup();
     for round in 0..5 {
@@ -760,6 +775,13 @@ fn footage_is_as_long_as_its_picture() {
     longer["shots"][0]["duration"] = json!(3);
     write(&folder, &longer);
     assert!(codes(&check(&folder)).contains(&"footage-short".into()));
+    // `to` ends the sound too, also where the picture ends anyway: nothing runs on under the next shot.
+    let cut = json!({ "idea": "x", "shape": "320x180", "shots": [{ "id": "one", "see": "Bars", "video": "long-sound.mp4", "to": 1, "duration": 1 },
+        { "id": "two", "see": "Red", "color": "red", "duration": 1, "cut": { "type": "dissolve", "duration": 0.4 } }] });
+    write(&folder, &cut);
+    ok(&["film", "render", &folder]);
+    let movie: Value = serde_json::from_str(&fs::read_to_string(at(&folder, ".joedit-movie.json")).unwrap()).unwrap();
+    assert_eq!(movie["scenes"][0]["to"].as_f64(), Some(1.0), "{}", movie["scenes"][0]);
 }
 
 #[test]

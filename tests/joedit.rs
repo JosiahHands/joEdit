@@ -732,6 +732,26 @@ fn home_with_fake_pack(name: &str) -> Option<std::path::PathBuf> {
     Some(home)
 }
 
+#[test]
+#[cfg(unix)]
+fn a_program_that_got_a_crashed_workers_id_is_left_alone() {
+    let Some(home) = home_with_fake_pack("packs-stale-id") else { return };
+    let mut other = std::process::Command::new("sleep").arg("120").spawn().unwrap();
+    let record = home.join(".packs").join("image").join("worker.json");
+    for left in [serde_json::json!({ "pid": other.id(), "state": "ready", "recipe": "older" }), serde_json::json!({ "starter": other.id(), "state": "starting", "recipe": "older" })] {
+        cli_in(&home, &home, &["jobs", "stop"], &[]);
+        fs::write(&record, left.to_string()).unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options().write(true).open(&record).unwrap().set_modified(hour_ago).unwrap();
+        let run = cli_in(&home, &home, &["picture", "generate", "made.png", "--prompt", "a test"], &[QUICK_IDLE]);
+        assert!(other.try_wait().unwrap().is_none(), "joEdit stopped another program: {left}");
+        assert_eq!(run.code, 0, "{}", run.stderr);
+    }
+    cli_in(&home, &home, &["jobs", "stop"], &[]);
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
 // Idle workers of these tests leave after 20 seconds anyway.
 const QUICK_IDLE: (&str, &str) = ("JOEDIT_WORKER_IDLE", "20");
 

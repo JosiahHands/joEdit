@@ -1080,10 +1080,11 @@ pub struct FrameReader {
     finished: bool,
 }
 
-/// ffmpeg's fps filter, with a picture for every frame that has begun when the clip ends. (Left alone it drops the last
-/// frame of a clip that ends in the first half of a frame: all there is of a clip that short.)
-pub fn fps_to_the_end(fps: f64) -> String {
-    format!("fps={fps}:eof_action=pass")
+/// ffmpeg's fps filter from time 0 on, where each frame is the one on screen at that moment, up to the last that has
+/// begun when the clip ends. (Left alone it takes the nearest frame, which may begin later, and drops the last frame of a
+/// clip that ends in the first half of a frame.) A frame may begin a millisecond late: file times are rounded.
+pub fn fps_on_screen(fps: f64) -> String {
+    format!("settb=AVTB,setpts=PTS-1000,fps={fps}:start_time=0:round=up:eof_action=pass,trim=start=0")
 }
 
 /// Read a video's frames (see `FrameOptions`).
@@ -1116,7 +1117,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     // The frames before `start` come along (from the key frame before it, at times below 0) until fps has used them.
     let on_screen = options.fps.filter(|_| options.on_screen);
     if let Some(f) = on_screen {
-        filters.push(format!("{},trim=start=0", fps_to_the_end(f)));
+        filters.push(fps_on_screen(f));
     }
     // HDR video is tone-mapped to SDR first, like every joEdit output (see bt709).
     let hdr = video.is_hdr() && options.graph.is_none();
@@ -3289,22 +3290,35 @@ static QUEUE: LazyLock<PathBuf> = LazyLock::new(|| PACK_ENVIRONMENTS.join("queue
 /// While it starts, only the id of the program that starts it (uv) is known: { starter, state: "starting" }.
 pub fn pack_worker(name: &str) -> Option<Value> {
     let home = PACK_ENVIRONMENTS.join(name);
-    let worker = read_json_quietly(home.join("worker.json")).filter(Value::is_object);
-    if let Some(worker) = &worker {
-        let pid = if worker["pid"].is_null() { &worker["starter"] } else { &worker["pid"] };
-        if is_running(pid) {
-            return Some(worker.clone());
-        }
+    let file = home.join("worker.json");
+    let worker = read_json_quietly(&file).filter(Value::is_object);
+    if let Some(worker) = worker.as_ref().filter(|worker| worker["pid"].is_null() && wrote_it(&worker["starter"], &file)) {
+        return Some(worker.clone());
     }
-    // The worker holds worker.lock for as long as it runs (joedit_pack.py): that is the final word.
+    // The worker holds worker.lock for as long as it runs (joedit_pack.py): that is the final word. (An id in a file left
+    // by a worker that crashed may be another program's by now.)
     let held = fs::OpenOptions::new().write(true).open(home.join("worker.lock")).is_ok_and(|lock| lock.try_lock().is_err());
     if !held {
         return None;
+    }
+    if let Some(worker) = worker.as_ref().filter(|worker| is_running(&worker["pid"])) {
+        return Some(worker.clone());
     }
     let pid = fs::read_to_string(home.join("worker.pid")).ok().and_then(|text| text.trim().parse::<u64>().ok());
     let mut found = worker.unwrap_or_else(|| json!({ "state": "working" }));
     found["pid"] = json!(pid);
     Some(found)
+}
+
+// The program with this id runs, and did when the file naming it was written: one started later (5 s of doubt, clocks
+// are not exact) only got the same id again.
+fn wrote_it(pid: &Value, file: &Path) -> bool {
+    let Some(id) = pid.as_u64().filter(|_| is_running(pid)) else { return false };
+    let written = fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let id = sysinfo::Pid::from_u32(id as u32);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[id]), true);
+    written.zip(system.process(id)).is_some_and(|(written, program)| program.start_time() <= written.as_secs() + 5)
 }
 
 // What a worker runs: a sum of its recipe's program and of joedit_pack.py.

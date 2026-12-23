@@ -1734,7 +1734,7 @@ impl Footage {
         if play.speed != 1.0 {
             filters.push(format!("setpts=PTS/{}", num(play.speed)));
         }
-        filters.push(format!("{},trim=start=0", fps_to_the_end(ctx.fps)));
+        filters.push(fps_on_screen(ctx.fps));
         if skip > 0 {
             // A clip that is over before then still has a last frame to hold.
             filters.push(format!("tpad=stop=-1:stop_mode=clone,trim=start_frame={skip}"));
@@ -2178,7 +2178,7 @@ impl Drawer {
             let end = if details.picture_duration > 0.0 { details.picture_duration } else { details.duration };
             let options = FrameOptions {
                 fps: Some(ctx.fps),
-                start: Some(from.min((end - 1.5 / details.fps.max(1.0)).max(0.0))),
+                start: Some(from.min((end - 0.25 / details.fps.max(1.0)).max(0.0))),
                 on_screen: true,
                 width: Some(frame_width as u32),
                 height: Some(frame_height as u32),
@@ -2750,6 +2750,14 @@ struct Stretch {
     input: Vec<String>,
     filters: String,
     cut: Option<f64>,
+    length: f64,
+}
+
+impl Stretch {
+    // The crossfade into it is over before the one out of it (as long as `next`) begins.
+    fn stands_clear(&self, next: Option<f64>) -> bool {
+        self.length + 1e-9 >= self.cut.unwrap_or(0.0) + next.unwrap_or(0.0)
+    }
 }
 
 // How many stretches one ffmpeg joins: its files and filters are on the command line, which holds 32,767 characters on
@@ -2787,7 +2795,7 @@ fn join_stretches(stretches: &[Stretch], output: &[String]) -> Result<()> {
 fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<String> {
     let mut stretches: Vec<Stretch> = Vec::new();
     let mut recipe = Vec::new();
-    let mut silence = 0.0; // how long the last stretch is, when it is silent
+    let mut silent = false; // the last stretch is
     let cuts: Vec<Option<f64>> = movie.scenes.iter().map(|scene| transition_of(scene).map(|cut| cut.duration)).collect();
     for ((scene, long), cut) in movie.scenes.iter().zip(lengths).zip(&cuts) {
         let trimmed = |seconds: f64| format!("atrim=end={},asetpts=PTS-STARTPTS", num(round_to(seconds, 6)));
@@ -2799,20 +2807,19 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                 let reads = footage_read(scene, *long);
                 recipe.push(json!([file_stamp("", &clip)?, from, reads, speed, volume]));
                 let filters = format!("{}{AUDIO_FORMAT},volume={},apad,{}", tempo_filter(speed), num(volume), trimmed(*long));
-                stretches.push(Stretch { input: strings!["-ss", num(from), "-t", num(round_to(reads, 4)), "-i", clip], filters, cut: *cut });
-                silence = 0.0;
+                stretches.push(Stretch { input: strings!["-ss", num(from), "-t", num(round_to(reads, 4)), "-i", clip], filters, cut: *cut, length: *long });
+                silent = false;
             }
             _ => {
                 recipe.push(Value::Null);
-                // Silent scenes in a row are one silence.
-                if silence > 0.0 {
-                    silence += long - cut.unwrap_or(0.0);
-                } else {
-                    silence = *long;
-                    stretches.push(Stretch { input: Vec::new(), filters: String::new(), cut: *cut });
+                // Silent scenes in a row are one silence (unless a sound still fades out when the next one comes).
+                match stretches.last_mut().filter(|last| silent && last.stands_clear(*cut)) {
+                    Some(last) => last.length += long - cut.unwrap_or(0.0),
+                    None => stretches.push(Stretch { input: Vec::new(), filters: String::new(), cut: *cut, length: *long }),
                 }
+                silent = true;
                 if let Some(last) = stretches.last_mut() {
-                    last.filters = format!("anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp,{}", trimmed(silence));
+                    last.filters = format!("anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp,{}", trimmed(last.length));
                 }
             }
         }
@@ -2823,16 +2830,26 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
         touch(&file)?;
         return Ok(file);
     }
-    // A few at a time into longer stretches (in float samples, so nothing is lost), until few enough are left.
+    // A few at a time into longer stretches (in float samples, so nothing is lost), until few enough are left. Where the
+    // crossfades into and out of a stretch overlap, the order matters: it goes on from what is joined so far.
     let mut files = 0;
     while stretches.len() > JOINED_AT_ONCE {
+        let cuts: Vec<Option<f64>> = stretches.iter().map(|stretch| stretch.cut).collect();
         let mut longer = Vec::new();
-        for few in stretches.chunks(JOINED_AT_ONCE) {
-            let file = ctx.temp_file(&format!("stretch-{files}.w64"));
-            files += 1;
-            join_stretches(few, &strings!["-c:a", "pcm_f32le", file])?;
-            longer.push(Stretch { input: strings!["-i", file], filters: "anull".into(), cut: few[0].cut });
+        let mut few: Vec<Stretch> = Vec::new();
+        for (n, stretch) in stretches.into_iter().enumerate() {
+            if few.len() == JOINED_AT_ONCE {
+                let file = ctx.temp_file(&format!("stretch-{files}.w64"));
+                files += 1;
+                join_stretches(&few, &strings!["-c:a", "pcm_f32le", file])?;
+                let length = few.iter().map(|one| one.length).sum::<f64>() - few.iter().skip(1).filter_map(|one| one.cut).sum::<f64>();
+                let joined = Stretch { input: strings!["-i", file], filters: "anull".into(), cut: few[0].cut, length };
+                few.clear();
+                if stretch.stands_clear(cuts.get(n + 1).copied().flatten()) { longer.push(joined) } else { few.push(joined) }
+            }
+            few.push(stretch);
         }
+        longer.extend(few);
         stretches = longer;
     }
     let partial = ctx.temp_file("joined.wav");

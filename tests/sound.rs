@@ -715,6 +715,19 @@ fn a_model_with_conditions_asks_for_its_licence_first() {
 }
 
 #[test]
+fn a_loop_of_any_length_is_heard_where_it_plays() {
+    // 2.01 s is no whole number of the 50 ms steps speech is measured in: the 21st time it speaks is at 40.2 s.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=1000:duration=0.5", "-af", "apad=whole_dur=2.01", &file("odd-loop.wav")]);
+    let clips = serde_json::json!([{ "file": "duck-music.wav", "role": "ambience", "loop": true }, { "file": "odd-loop.wav", "role": "voice", "loop": true }]);
+    let _ = &*DUCK_FILES;
+    fs::write(file("odd-loop.json"), clips.to_string()).unwrap();
+    let result = ok_json(&["sound", "timeline", &file("odd-loop.json"), &file("odd-loop-mix.wav"), "--length", "42"]);
+    let speech = result["speech"].as_array().unwrap();
+    assert_eq!(speech.len(), 21, "{result}");
+    near(speech[20][0].as_f64().unwrap(), 40.2, 0.06);
+}
+
+#[test]
 #[cfg(unix)]
 fn a_model_whose_licence_nobody_accepted_is_never_used() {
     // Its files are here (copied, or left by an older install), but no record says that somebody accepted.

@@ -1742,10 +1742,10 @@ struct Voice<'a> {
 fn speech_times(voices: &[Voice], length: f64) -> Vec<[f64; 2]> {
     const STEP: f64 = 0.05;
     let bins = (length / STEP).ceil() as usize + 1;
+    let per_bin = RATE as usize / 20;
     let mut speaking = vec![false; bins];
     for voice in voices {
         let (left, right) = (&voice.data[0], &voice.data[1]);
-        let per_bin = (STEP * f64::from(RATE)) as usize;
         let levels: Vec<f64> = left
             .chunks(per_bin)
             .zip(right.chunks(per_bin))
@@ -1765,8 +1765,8 @@ fn speech_times(voices: &[Voice], length: f64) -> Vec<[f64; 2]> {
         let threshold = (loud * 0.1).max(room * 2.0).min(loud * 0.5).max(0.001);
         let first = (voice.at / STEP).round() as i64;
         for (bin, speaking) in speaking.iter_mut().enumerate().skip(first.max(0) as usize) {
-            let n = (bin as i64 - first) as usize;
-            let level = levels.get(if voice.repeat { n % levels.len() } else { n });
+            let sample = (bin as i64 - first) as usize * per_bin;
+            let level = levels.get(if voice.repeat { sample % left.len() } else { sample } / per_bin);
             *speaking |= level.is_some_and(|level| *level >= threshold);
         }
     }
@@ -1942,9 +1942,12 @@ pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<M
         (0..clips.len())
             .filter(|n| which(*n) && !bands[*n].is_empty())
             .map(|n| {
-                let bin = ((time - clips[n].at.unwrap_or(0.0)) * 20.0).floor();
-                let bin = if bin >= 0.0 && clips[n].repeat.unwrap_or(false) { bin % bands[n].len() as f64 } else { bin };
-                if bin < 0.0 { 0.0 } else { bands[n].get(bin as usize).unwrap_or(&0.0) * clips[n].volume.unwrap_or(1.0).powi(2) }
+                let sample = (time - clips[n].at.unwrap_or(0.0)) * f64::from(RATE);
+                if sample < 0.0 {
+                    return 0.0;
+                }
+                let sample = if clips[n].repeat.unwrap_or(false) { sample as usize % decoded[n][0].len() } else { sample as usize };
+                bands[n].get(sample / (RATE as usize / 20)).unwrap_or(&0.0) * clips[n].volume.unwrap_or(1.0).powi(2)
             })
             .sum()
     };

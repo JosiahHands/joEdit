@@ -764,7 +764,7 @@ impl Project {
     fn change(&mut self, work: impl FnOnce(&mut State)) -> Result<()> {
         let name = self.path(".joedit-cache/state.lock");
         make_folder(&name)?;
-        let lock = fs::OpenOptions::new().create(true).append(true).open(&name).with_context(|| format!("Could not write {name}"))?;
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&name).with_context(|| format!("Could not write {name}"))?;
         // It is let go when `lock` is dropped, also by a program that stops. Some network disks have no locks.
         if let Err(error) = lock.lock()
             && error.kind() != std::io::ErrorKind::Unsupported
@@ -2439,8 +2439,9 @@ impl Project {
                 if let Some(FromSpec::Seconds(from)) = shot.from {
                     scene["from"] = json!(from);
                 }
-                // Under a transition, or a line that made the shot longer, the last frame before `to` is held.
-                if let Some(to) = shot.to.filter(|to| self.footage_length(&clip).is_some_and(|length| *to < length)) {
+                // Under a transition, or a line that made the shot longer, the last frame before `to` is held, and it is
+                // silent from there on (the file's sound may be longer than its picture).
+                if let Some(to) = shot.to.filter(|to| video::info(&self.path(&clip)).is_ok_and(|file| *to < file.duration)) {
                     scene["to"] = json!(to);
                 }
                 for (key, value) in [("speed", shot.speed), ("volume", shot.volume)] {
@@ -3444,13 +3445,23 @@ pub fn pick(folder: &str, id: &str, take: &str, why: &str, engines: &Engines) ->
                 bail!("{take} has no picture.");
             }
             let clip = details.duration > 0.1 && !has_extension(&given, &["png", "jpg", "jpeg", "webp", "avif", "heic", "tif", "tiff", "bmp", "svg", "gif"]);
-            let (number, name) = project.add_take(id, &given, clip)?;
-            let given = Take { take: number, file: name, recipe: "given".into(), engine: "yours".into(), duration: if clip { look::picture_length(&given) } else { 0.0 }, made: iso_now(), ..Default::default() };
-            project.change(|state| {
-                let shot = state.shots.entry(id.to_string()).or_default();
-                if clip { shot.clips.push(given) } else { shot.stills.push(given) }
-            })?;
-            (clip, number)
+            let duration = if clip { look::picture_length(&given) } else { 0.0 };
+            loop {
+                let (number, file) = project.add_take(id, &given, clip)?;
+                let mut mine = true;
+                project.change(|state| {
+                    let shot = state.shots.entry(id.to_string()).or_default();
+                    let takes = if clip { &mut shot.clips } else { &mut shot.stills };
+                    match takes.iter().find(|t| t.take == number) {
+                        Some(take) => mine = take.file == file,
+                        None => takes.push(Take { take: number, file, recipe: "given".into(), engine: "yours".into(), duration, made: iso_now(), ..Default::default() }),
+                    }
+                })?;
+                if mine {
+                    break (clip, number);
+                }
+                // Another program just gave this number to another file (one-1.jpg beside one-1.png): this one gets its own.
+            }
         }
     } else {
         let (kind, number) = take.rsplit_once('-').unwrap_or(("", take));
