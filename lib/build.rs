@@ -5,6 +5,7 @@
 // - ONNX Runtime (Microsoft's build, pinned in core/pins.rs) in libs/onnxruntime/, where the program loads it from,
 //   so AI models and their tests run in a source checkout (a release gets the onnxruntime add-on), with its GPU
 //   plug-in where there is one (Macs).
+// - The audio engine (audio.cpp, pinned in core/pins.rs) in libs/audio/, the same way (a release gets the audio add-on).
 // - The pack recipes (packs/, see pack_files.rs) built into the program, so a release needs no packs/ folders.
 // - The SHA-256 of every file of the raylib and three add-ons (libs/raylib, libs/three; see add_on_files.rs), which
 //   `joedit install` checks the downloaded add-on against.
@@ -21,6 +22,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=libs/ffmpeg");
     println!("cargo:rerun-if-changed=libs/onnxruntime");
+    println!("cargo:rerun-if-changed=libs/audio");
     println!("cargo:rerun-if-changed=core/pins.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=packs");
@@ -40,6 +42,12 @@ fn main() {
     }
     // Without it AI models run on the CPU.
     if let Err(error) = fetch_onnx_gpu(&manifest.join("libs").join("onnxruntime"), &os, &arch) {
+        println!("cargo:warning={error}");
+    }
+    // The same for the audio engine (there is none for Linux arm64).
+    if audiocpp_build(&os, &arch).is_some()
+        && let Err(error) = fetch_audiocpp(&manifest.join("libs").join("audio"), &os, &arch)
+    {
         println!("cargo:warning={error}");
     }
     if std::env::var("JOEDIT_SKIP_FFMPEG").is_ok_and(|v| !v.is_empty()) {

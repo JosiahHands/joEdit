@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use joedit::areas::{sound, voice};
+use joedit::areas::{listen, sound, voice};
 use joedit::core::shared::has_program;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -108,6 +108,77 @@ fn voices_lists_kokoro_and_say() {
     assert_eq!(kokoro.len(), 35);
     assert_eq!(kokoro[0]["name"], "af_heart");
     assert_eq!(result["say"].as_array().unwrap().is_empty(), !has_program("say"));
+    assert_eq!(result["expressive"].as_array().unwrap().len(), voice::EXPRESSIVE_VOICES.len());
+    assert!(result["tags"].as_array().unwrap().iter().any(|t| t == "[Laughter]"));
+}
+
+// ---------- The expressive voice ----------
+
+#[test]
+fn tags_and_styles_without_the_expressive_voice_still_speak_and_say_so() {
+    if !has_model("kokoro") {
+        return skip("kokoro model not installed");
+    }
+    // A Kokoro voice was asked for by name: it speaks, without direction and without reading the tag aloud.
+    let words = file("tagged.json");
+    let result = ok_json(&["voice", "speak", &file("tagged.wav"), "--text", "[laugh] Good evening. [door slams]", "--voice", "af_heart", "--style", "warm"]);
+    assert_eq!(result["engine"], "kokoro");
+    let warnings = result["warnings"].to_string();
+    assert!(warnings.contains("--style was left out") && warnings.contains("[door slams]"), "{warnings}");
+    if has_whisper() {
+        let heard = ok_json(&["listen", "transcribe", &file("tagged.wav"), &words, "--model", "base"]);
+        assert_eq!(heard["text"].as_str().unwrap().trim().to_lowercase().trim_end_matches('.'), "good evening", "{heard}");
+    }
+}
+
+#[test]
+fn the_expressive_voice_refuses_what_it_cannot_do() {
+    let home = fake_home("expressive-home");
+    let result = cli_in(&home, &home, &["voice", "speak", "x.wav", "--text", "Hello.", "--engine", "expressive"], &[]);
+    assert_eq!(result.code, 1);
+    assert!(result.stderr.contains("joedit "), "{}", result.stderr);
+    let result = cli(&["voice", "speak", &file("x.wav"), "--text", "Hello.", "--engine", "opera"]);
+    assert!(result.code == 1 && result.stderr.contains("expressive"), "{}", result.stderr);
+    if !has_model("expressive") {
+        return skip("expressive model not installed");
+    }
+    for (args, words) in [(["--voice", "nobody"], "charlotte"), (["--language", "xx"], "speaks en")] {
+        let result = cli(&[&["voice", "speak", &file("x.wav"), "--text", "Hello.", "--engine", "expressive"][..], &args].concat());
+        assert!(result.code == 1 && result.stderr.contains(words), "{args:?}: {}", result.stderr);
+    }
+}
+
+#[test]
+fn a_style_makes_the_expressive_voice_speak_at_the_level_of_the_others() {
+    if !has_model("expressive") {
+        return skip("expressive model not installed");
+    }
+    let output = file("directed.wav");
+    let result = ok_json(&["voice", "speak", &output, "--text", "[sigh] The bread is not ready yet.", "--style", "tired, quiet, close"]);
+    assert_eq!(result["engine"], "expressive");
+    assert_eq!(result["voice"], "james");
+    assert!(result.get("warnings").is_none(), "{result}");
+    assert!(duration(&output) > 1.0);
+    near(listen::loudness(&output).unwrap().lufs, -20.0, 2.5);
+    if has_whisper() {
+        let heard = ok_json(&["listen", "transcribe", &output, &file("directed.json"), "--model", "base"]);
+        assert!(heard["text"].as_str().unwrap().to_lowercase().contains("bread is not ready yet"), "{heard}");
+    }
+}
+
+// ---------- A photo that talks ----------
+
+#[test]
+fn talk_needs_consent_and_names_the_install() {
+    setup();
+    let result = cli(&["video", "talk", &file("in.png"), &file("sound.mp3"), &file("talk.mp4")]);
+    assert_eq!(result.code, 1);
+    assert!(result.stderr.contains("--consent"), "{}", result.stderr);
+    let home = fake_home("talk-home");
+    let result = cli_in(&home, &home, &["video", "talk", &file("in.png"), &file("sound.mp3"), "talk.mp4", "--consent", "A drawn test picture, nobody real"], &[]);
+    assert_eq!(result.code, 1);
+    assert!(result.stderr.contains("joedit "), "{}", result.stderr);
+    assert!(!home.join("talk.mp4").exists());
 }
 
 #[test]
@@ -305,7 +376,7 @@ fn speak_says_every_word_of_a_long_sentence_and_no_emoji() {
     let said = ok_json(&["listen", "transcribe", &file("emoji.wav"), &file("emoji.json"), "--model", "base"])["text"].as_str().unwrap().to_lowercase();
     assert!(!said.contains("party") && !said.contains("grin"), "{said}");
     // Text mostly in a script the Kokoro voices cannot read is refused with what to use instead.
-    let japanese = cli(&["voice", "speak", &file("x.wav"), "--text", "これは日本語の文章です"]);
+    let japanese = cli(&["voice", "speak", &file("x.wav"), "--text", "これは日本語の文章です", "--engine", "kokoro"]);
     assert!(japanese.code == 1 && japanese.stderr.contains("Japanese") && japanese.stderr.contains("say"), "{}", japanese.stderr);
 }
 

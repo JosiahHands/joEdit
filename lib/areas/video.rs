@@ -5,6 +5,7 @@
 //! CLI:     joedit video <command> <input> <output> [--flags]
 //! Library: joedit::areas::video::trim(...)
 
+use crate::areas::voice::{TalkOptions, talk};
 use crate::areas::{graphics, listen, look, sound};
 use crate::core::shared::*;
 use sha2::{Digest, Sha256};
@@ -2310,6 +2311,16 @@ pub fn commands() -> Commands {
                     generate(a.arg(0), a.flag("prompt").unwrap_or(""), &options)
                 },
             ),
+        ),
+        (
+            "talk",
+            Command::new(r#"talk <photo> <voice.wav> <output.mp4> --consent "who is pictured, and that they agreed" [--emotion neutral|happy|sad|angry|surprise|fear|disgust|contempt] [--motion 1] [--seed N]  (only the face and head move; best: a face towards the camera with its mouth closed or nearly; needs: install talk)"#, |a| {
+                if a.positional.len() < 3 {
+                    bail!("Give the photo, the voice recording and the output.");
+                }
+                let options = TalkOptions { emotion: a.flag_string("emotion"), motion: a.number("motion")?, seed: a.number("seed")? };
+                talk(a.arg(0), a.arg(1), a.arg(2), a.flag("consent").unwrap_or(""), &options)
+            }),
         ),
         (
             "pip",

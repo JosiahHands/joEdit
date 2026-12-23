@@ -2278,6 +2278,99 @@ pub fn sfx(output: &str, kind: &str, duration: Option<f64>) -> Result<Answer> {
     answer(json!({ "type": kind, "duration": length }))
 }
 
+// ---------- Sounds from a description (AI models on the audio engine) ----------
+
+/// What to make. duration: seconds (default 3). seed: the same seed and prompt give the same sound again.
+/// model: "sfx" (the best match, about half a minute), "stable-audio" (a few seconds, up to 2 minutes long, licence with
+/// conditions) or "auto" (the first of them that is installed and can make it this long).
+#[derive(Debug, Clone, Default)]
+pub struct GenerateSound {
+    pub prompt: String,
+    pub duration: Option<f64>,
+    pub seed: Option<f64>,
+    pub model: Option<String>,
+}
+
+// The models that make sounds, the one "auto" prefers first: (name, the engine's name for it, the longest sound in seconds).
+const SOUND_MODELS: &[(&str, &str, f64)] = &[("sfx", "moss_soundeffect", 30.0), ("stable-audio", "stable_audio", 120.0)];
+
+/// Can `generate` run here: { installed, engine, install, secondsPerItem (the last sound made on this computer) }.
+pub fn can_generate() -> Value {
+    let found = SOUND_MODELS.iter().find(|(name, ..)| require_audio_model(name).is_ok()).map(|(name, ..)| *name);
+    json!({
+        "installed": found.is_some(),
+        "engine": found.unwrap_or("sfx"),
+        "install": format!("{CLI} install sfx"),
+        "secondsPerItem": found.map(|name| seconds_last_time(&format!("sound {name}"))),
+    })
+}
+
+/// Make a sound effect or an ambience from a description. Its loudest moment is at -3 dB, like `sfx`.
+/// Answers { model, prompt, duration, seed, hit, match?, seconds }. hit: when the loudest moment starts, so an
+/// effect lands on a cut at `cut - hit`. match: how well it fits the description (-1 to 1, needs the sounds model).
+pub fn generate(output: &str, options: &GenerateSound) -> Result<Answer> {
+    let prompt = options.prompt.trim();
+    if prompt.is_empty() {
+        bail!("Describe the sound with --prompt, e.g. --prompt \"dough slapped on a steel table, close, heavy\".");
+    }
+    let wanted = options.model.as_deref().unwrap_or("auto");
+    let duration = options.duration.unwrap_or(3.0);
+    let model = match wanted {
+        "auto" => {
+            let installed = || SOUND_MODELS.iter().filter(|(name, ..)| is_model_installed(name));
+            installed().find(|(.., longest)| duration <= *longest).or_else(|| installed().next()).or(SOUND_MODELS.first())
+        }
+        name => SOUND_MODELS.iter().find(|(n, ..)| *n == name),
+    };
+    let Some(&(model, family, longest)) = model else { bail!("Unknown model \"{wanted}\". Models: auto, sfx, stable-audio.") };
+    if !(0.2..=longest).contains(&duration) {
+        bail!("--duration is 0.2 to {longest} seconds with the {model} model. For a longer ambience, repeat one: {CLI} sound loop, or \"loop\" in a sound timeline or movie.");
+    }
+    let seed = options.seed.map_or_else(|| (random_u64() % 1_000_000) as f64, f64::floor);
+    if seed < 0.0 {
+        bail!("--seed is 0 or more.");
+    }
+    let started = std::time::Instant::now();
+    with_temp_dir(|folder| {
+        let raw = file_in(folder, "raw.wav");
+        // At least a second: the models know few shorter sounds, and a click still sits at the start.
+        let length = duration.max(1.0);
+        let mut args = strings!["--text", prompt, "--seed", seed, "--out", raw];
+        // MOSS in 25 steps, not its own 100: a quarter of the time, and it matches the words as well.
+        args.extend(if model == "sfx" { strings!["--request-option", format!("duration_sec={length}"), "--request-option", "num_steps=25"] } else { strings!["--duration-seconds", length] });
+        let note = run_audio_engine(model, family, "gen", &args)?;
+        let gain = -3.0 - peak_db(&raw)?;
+        if gain > 60.0 {
+            bail!("The model made silence. Try another --seed, or describe what makes the sound, on what, and how close.");
+        }
+        // A cut in the middle of a sound would click: the last moment fades out.
+        let fade = (duration * 0.1).min(0.05);
+        ffmpeg(&strings!["-i", raw, "-af", format!("atrim=0:{duration},afade=t=out:st={}:d={fade},volume={gain}dB", duration - fade), "-ar", RATE, output])?;
+        let seconds = started.elapsed().as_secs_f64();
+        remember_seconds(&format!("sound {model}"), seconds);
+        let mut made = answer(json!({ "model": model, "prompt": prompt, "duration": round(duration), "seed": seed, "hit": round(hit_time(&mono_of(output)?)), "seconds": round_to(seconds, 1) }))?;
+        if is_model_installed("sounds") {
+            made.insert("match".into(), crate::areas::listen::find(output, prompt, 1, 4.0)?["matches"][0]["score"].clone());
+        }
+        if let Some(note) = note {
+            made.insert("note".into(), json!(note));
+        }
+        Ok(made)
+    })
+}
+
+// When the loudest moment of a sound (mono, 48000 per second) starts: from the loudest 10 ms, back to where it rose.
+fn hit_time(audio: &[f32]) -> f64 {
+    let step = RATE as usize / 100;
+    let levels: Vec<f32> = audio.chunks(step).map(|c| c.iter().fold(0.0f32, |most, v| most.max(v.abs()))).collect();
+    let loudest = levels.iter().copied().fold(0.0f32, f32::max);
+    let mut at = levels.iter().position(|level| *level == loudest).unwrap_or(0);
+    while at > 0 && levels[at - 1] > loudest * 0.25 {
+        at -= 1;
+    }
+    at as f64 / 100.0
+}
+
 // ---------- Mixing helpers ----------
 
 /// Mix music under a voice and turn the music down whenever the voice speaks ("ducking").
@@ -2545,6 +2638,16 @@ pub fn commands() -> Commands {
                     bail!("Missing output path.");
                 }
                 sfx(a.arg(0), &string_flag(a, "type")?, a.number("duration")?)
+            }),
+        ),
+        (
+            "generate",
+            Command::new(r#"generate <output.wav> --prompt "dough slapped on a steel table, close, heavy" [--duration 3] [--seed N] [--model auto|sfx|stable-audio]  (any effect or ambience, about half a minute each; needs: install sfx. stable-audio takes seconds: install stable-audio)"#, |a| {
+                if a.arg(0).is_empty() {
+                    bail!("Missing output path.");
+                }
+                let options = GenerateSound { prompt: a.flag("prompt").unwrap_or("").to_string(), duration: a.number("duration")?, seed: a.number("seed")?, model: a.flag_string("model") };
+                generate(a.arg(0), &options)
             }),
         ),
         (

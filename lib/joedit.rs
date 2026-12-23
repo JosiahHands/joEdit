@@ -587,7 +587,9 @@ fn tools() -> Commands {
         ),
         (
             "install",
-            Command::new("install <add-on, model, asset or pack> [--extra sft,base,xl]  (--extra: more models of a pack: song has sft,base,xl; image has z-image,upscale)", |a| install(a.arg(0), a.flag("extra").unwrap_or(""))),
+            Command::new("install <add-on, model, asset or pack> [--extra sft,base,xl] [--accept-licence]  (--extra: more models of a pack: song has sft,base,xl; image has z-image,upscale; --accept-licence: for a model whose licence has conditions, after reading them)", |a| {
+                install(a.arg(0), a.flag("extra").unwrap_or(""), a.is_true("accept-licence"))
+            }),
         ),
         (
             "bench",
