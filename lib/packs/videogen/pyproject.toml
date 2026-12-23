@@ -1,19 +1,23 @@
 [project]
 name = "joedit-videogen"
-version = "0.2.0"
-description = "Video clips from a description or a starting picture (FastWan 2.2 TI2V-5B, 3 steps, Apache-2.0). Runs on NVIDIA GPUs from 8 GB and Apple Silicon; ~24 GB of models."
+version = "0.4.0"
+description = "Video clips from a picture, a first and last picture, or a description (Wan 2.2, Apache-2.0). Runs on Apple Silicon (MLX) and NVIDIA GPUs from 8 GB; 14 GB of models on a Mac, 24 GB on NVIDIA; --extra 14b adds the better model for pictures (21 GB)."
 requires-python = ">=3.11,<3.13"
 dependencies = [
-  "diffusers>=0.36",
-  "transformers>=4.51",
-  "torch>=2.5",
-  "accelerate",
-  "ftfy",
-  "sentencepiece",
-  "pillow",
+  "huggingface-hub",
   "numpy",
-  # 4-bit models for GPUs under 10 GB (NVIDIA only).
-  "bitsandbytes>=0.45; sys_platform != 'darwin'",
+  "pillow",
+  # Apple Silicon: the models run straight on MLX (wan_mlx.py).
+  "mlx>=0.30; sys_platform == 'darwin'",
+  "tokenizers; sys_platform == 'darwin'",
+  # NVIDIA: PyTorch and diffusers (wan_torch.py).
+  "torch>=2.5; sys_platform != 'darwin'",
+  "diffusers>=0.36; sys_platform != 'darwin'",
+  "transformers>=4.51; sys_platform != 'darwin'",
+  "accelerate; sys_platform != 'darwin'",
+  "sentencepiece; sys_platform != 'darwin'",
+  "bitsandbytes>=0.45; sys_platform != 'darwin'",  # 4-bit models for GPUs under 10 GB
+  "gguf>=0.10; sys_platform != 'darwin'",  # the packed 14B model
 ]
 
 [tool.uv]

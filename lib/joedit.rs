@@ -372,7 +372,7 @@ pub fn bench(only: &[String], output: &str) -> Result<Answer> {
             }),
             "videogen" => (
                 "5 s clip, 832x480",
-                video::generate(&file(&format!("clip-{n}.mp4")), "waves rolling onto a beach at sunset", &video::GenerateOptions { seconds: Some(5.0), width: Some(832.0), height: Some(480.0), seed, ..Default::default() }),
+                video::generate(&file(&format!("clip-{n}.mp4")), &video::GenerateVideo { prompt: "waves rolling onto a beach at sunset".into(), seconds: Some(5.0), width: Some(832.0), height: Some(480.0), seed, ..Default::default() }),
             ),
             _ => return None,
         })
@@ -587,7 +587,7 @@ fn tools() -> Commands {
         ),
         (
             "install",
-            Command::new("install <add-on, model, asset or pack> [--extra sft,base,xl] [--accept-licence]  (--extra: more models of a pack: song has sft,base,xl; image has z-image,upscale; --accept-licence: for a model whose licence has conditions, after reading them)", |a| {
+            Command::new("install <add-on, model, asset or pack> [--extra z-image,upscale] [--accept-licence]  (--extra: more models of a pack: song has sft,base,xl; image has z-image,upscale; videogen has 14b; --accept-licence: for a model whose licence has conditions, after reading them)", |a| {
                 install(a.arg(0), a.flag("extra").unwrap_or(""), a.is_true("accept-licence"))
             }),
         ),
