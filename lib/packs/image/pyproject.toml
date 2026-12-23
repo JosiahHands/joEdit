@@ -1,13 +1,13 @@
 [project]
 name = "joedit-image"
-version = "0.1.0"
-description = "Pictures from a description (Z-Image Turbo, Apache-2.0): mflux on Apple Silicon, diffusers on NVIDIA. ~6 GB of models."
+version = "0.2.0"
+description = "Pictures from a description, kept the same from shot to shot with references, edited by instruction, shaped by a depth map (FLUX.2 klein 4B, Apache-2.0): mflux on Apple Silicon (4.6 GB of models), diffusers on NVIDIA 8 GB+ (16 GB). --extra z-image adds Z-Image-Turbo for candid photos (Apache-2.0), --extra upscale adds SeedVR2 for restoring pictures (Apple Silicon, Apache-2.0)."
 requires-python = ">=3.11,<3.13"
 dependencies = [
-  "mflux>=0.24; sys_platform == 'darwin' and platform_machine == 'arm64'",
-  "diffusers>=0.36; sys_platform != 'darwin'",
+  "mflux>=0.25,<0.26; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "diffusers>=0.43; sys_platform != 'darwin'",
   "torch>=2.5; sys_platform != 'darwin'",
-  "transformers>=4.51; sys_platform != 'darwin'",
+  "transformers>=5.5; sys_platform != 'darwin'",
   "accelerate; sys_platform != 'darwin'",
 ]
 
@@ -17,6 +17,8 @@ environments = [
   "sys_platform == 'linux'",
   "sys_platform == 'win32'",
 ]
+# mflux asks for PyTorch and OpenCV for models and detectors joEdit does not use: 0.6 GB less on a Mac without them.
+override-dependencies = ["torch>=2.5; sys_platform != 'darwin'", "opencv-python; sys_platform == 'never'"]
 
 # On Windows, PyPI's torch runs on the CPU only: the NVIDIA (CUDA) build comes from PyTorch's own index.
 [[tool.uv.index]]

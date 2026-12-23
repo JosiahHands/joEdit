@@ -316,6 +316,9 @@ parser.add_argument("--width", type=int, default=1)
 parser.add_argument("--height", type=int, default=1)
 parser.add_argument("--steps", type=int, default=1)
 parser.add_argument("--seed", type=int, default=-1)
+parser.add_argument("--ref", action="append", default=[])
+parser.add_argument("--edit", default="")
+parser.add_argument("--depth", default="")
 
 
 def png():
@@ -328,6 +331,9 @@ def png():
 def make(models, args, progress):
     with open(os.path.join(joedit_pack.LIB, "asked-for.txt"), "w") as file:
         file.write(os.path.abspath(args.output))
+    with open(os.path.join(joedit_pack.LIB, "asked-with.txt"), "w") as file:  # which pictures it got, all PNGs that exist
+        given = {"ref": args.ref, "edit": [args.edit] if args.edit else [], "depth": [args.depth] if args.depth else []}
+        file.write(" ".join(f"{name}:{sum(open(p, 'rb').read(4) == bytes([137, 80, 78, 71]) for p in paths)}" for name, paths in given.items()))
     with open("seen-from.txt", "w") as file:  # relative: lands in the folder of whoever asked
         file.write(os.getcwd())
     for step in range(args.steps):

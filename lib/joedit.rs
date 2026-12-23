@@ -353,7 +353,7 @@ pub fn bench(only: &[String], output: &str) -> Result<Answer> {
         Some(match name {
             "image" => (
                 "768x768 picture",
-                picture::generate(&file(&format!("picture-{n}.png")), "a lighthouse on a cliff at dawn, film photo", &picture::GenerateOptions { width: Some(768.0), height: Some(768.0), seed, ..Default::default() }),
+                picture::generate(&file(&format!("picture-{n}.png")), &picture::Generate { prompt: "a lighthouse on a cliff at dawn, film photo".into(), width: Some(768.0), height: Some(768.0), seed, ..Default::default() }),
             ),
             "song" => ("30 s instrumental song", music::song(&file(&format!("song-{n}.wav")), "upbeat indie pop, guitar, drums, bass", &music::SongOptions { duration: Some(30.0), seed, ..Default::default() })),
             "clone" => ("one cloned sentence", {

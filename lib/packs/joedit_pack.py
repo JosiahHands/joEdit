@@ -86,11 +86,18 @@ def _apple_gpu_gb():
     return torch.mps.driver_allocated_memory() / 1024**3
 
 
+def _mlx():
+    """MLX, if the pack uses it (Apple Silicon): it counts its own GPU memory, which the process's RAM leaves out."""
+    return sys.modules.get("mlx.core")
+
+
 def _gpu_held_gb():
     """GPU memory this worker is holding right now (NVIDIA: what PyTorch has reserved), in GB. 0 without torch on a GPU."""
     torch = _torch_cuda()
     if torch:
         return torch.cuda.memory_reserved() / 1024**3
+    if _mlx():
+        return (_mlx().get_active_memory() + _mlx().get_cache_memory()) / 1024**3
     return _apple_gpu_gb() or 0.0
 
 
@@ -108,12 +115,18 @@ def _measured(make, models, args, progress):
     torch = _torch_cuda()
     if torch:
         torch.cuda.reset_peak_memory_stats()
+    if _mlx():
+        _mlx().reset_peak_memory()
     progress.apple_gpu_peak = 0.0
     started = time.time()
     result = make(models, args, progress) or {}
-    result["seconds"] = round(time.time() - started, 1)
+    # A pack that loads its models during a job says how long that took in "loadSeconds": it is not counted as making.
+    result["seconds"] = round(time.time() - started - result.get("loadSeconds", 0), 1)
+    torch = _torch_cuda()
     if torch:
         result["vramGb"] = round(torch.cuda.max_memory_allocated() / 1024**3, 1)  # the most GPU memory the job used
+    elif _mlx():
+        result["vramGb"] = round(_mlx().get_peak_memory() / 1024**3, 1)
     elif progress.apple_gpu_peak:
         result["vramGb"] = round(progress.apple_gpu_peak, 1)  # the most seen at a progress report (Apple Silicon)
     result["ramGb"] = peak_ram_gb()
@@ -362,7 +375,7 @@ def _do(make, models, parser, request, base, load_seconds):
         args = parser.parse_args(request.get("args", []))
         result = _measured(make, models, args, progress)
         if load_seconds is not None:
-            result["loadSeconds"] = load_seconds  # the first job after starting also waited for the models to load
+            result["loadSeconds"] = round(load_seconds + result.get("loadSeconds", 0), 1)  # the first job after starting also waited for the models to load
         outcome = {"ok": True, "result": result}
     except Cancelled:
         outcome = None  # whoever asked has stopped waiting: no answer to leave behind
@@ -401,6 +414,6 @@ def main(pack, parser, download, load, make):
     models = load()
     load_seconds = round(time.time() - started, 1)
     result = _measured(make, models, args, _Progress())
-    result["loadSeconds"] = load_seconds
+    result["loadSeconds"] = round(load_seconds + result.get("loadSeconds", 0), 1)
     sys.stdout = real_stdout
     print(json.dumps(result))
