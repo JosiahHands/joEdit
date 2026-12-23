@@ -1,8 +1,9 @@
 # Video clips from a picture and a description, from a first and a last picture, or from a description alone,
 # with Wan 2.2 (Apache-2.0) in two sizes:
-#   wan-5b    Wan 2.2 TI2V-5B, distilled to 3 steps by FastVideo. 24 frames a second.
+#   wan-5b    Wan 2.2 TI2V-5B, distilled to 3 steps by FastVideo. Quick, and works from words alone; its colours
+#             are bolder than real footage, and it may redraw a given picture. 24 frames a second.
 #   wan-14b   Wan 2.2 I2V-A14B, distilled to 4 steps by lightx2v: two 14B models, one for the rough shape of the motion and
-#             one for the detail. It starts from a picture and can end on one. 16 frames a second.
+#             one for the detail. It starts from a picture, stays true to it, and can end on one. 16 frames a second.
 # Usage: python run.py <frames-folder> --prompt "..." [--image start.png] [--end-image end.png] [--seconds 5]
 #                      [--width 0] [--height 0] [--seed N] [--model auto|wan-5b|wan-14b] [--draft] [--memory auto|...]
 # Writes <frames-folder>/00000.png, 00001.png, ... as they are made (joEdit turns them into a video).
@@ -131,7 +132,7 @@ def noise_level(t, shift=5):
     return shift * t / (1 + (shift - 1) * t)
 
 
-def clip_5b(engine, words, start, end, width, height, frames, dice, tick):
+def clip_5b(engine, words, start, width, height, frames, dice, tick):
     """The latents of a clip by the 5B model. A given picture is a finished latent that stays as it is, at noise 0."""
     import numpy
 
@@ -141,8 +142,6 @@ def clip_5b(engine, words, start, end, width, height, frames, dice, tick):
     given, known = numpy.zeros(shape, numpy.float32), numpy.zeros((shape[0], 1, 1, 1), numpy.float32)
     if start is not None:
         given[0], known[0] = engine.encode("wan-5b", [start])[0], 1
-    if end is not None:  # (a latent holds 4 frames, so the last picture is held for a moment)
-        given[-1], known[-1] = engine.encode("wan-5b", [end, numpy.repeat(end, 4, axis=0)])[1], 1
     network = engine.network("wan-5b", None)
     x = noise()
     for n, level in enumerate(levels):
@@ -150,6 +149,9 @@ def clip_5b(engine, words, start, end, width, height, frames, dice, tick):
         clean = x - level * network(x, words, 1000 * level * (1 - known[:, 0, 0, 0]), tick(n, len(levels)))
         after = levels[n + 1] if n + 1 < len(levels) else 0
         x = (1 - after) * clean + (after * noise() if after else 0)
+    # Its 3 steps come out with about a third more contrast and colour than real footage: calm them down again.
+    middle = x.mean(axis=(0, 1, 2))
+    x = middle + 0.75 * (x - middle)
     return given * known + x * (1 - known)
 
 
@@ -181,7 +183,12 @@ def clip_14b(engine, words, start, end, width, height, frames, dice, tick):
     return x
 
 
-def render_size(most, width, height, draft):
+# The biggest size worth rendering: what a model was made for, and for a draft less than half the pixels.
+MOST = {"wan-5b": (1280, 704), "wan-14b": (832, 480)}
+DRAFT = {"wan-5b": (832, 480), "wan-14b": (512, 288)}
+
+
+def render_size(most, width, height):
     """The size to render: the one asked for, made smaller (same shape) when it is bigger than this computer renders well.
     The models work in blocks of 32 pixels."""
     if not width or not height:
@@ -211,13 +218,15 @@ def make(models, args, progress):
         raise SystemExit("--seconds is 0.5 to 60.")
     model = args.model
     if model == "auto":
-        model = "wan-14b" if args.image and not args.draft and "wan-14b" in engine.places else "wan-5b"
+        model = "wan-14b" if args.image and "wan-14b" in engine.places else "wan-5b"
     if model not in engine.places:
         raise SystemExit("wan-14b is not installed. Run: joedit install videogen --extra 14b")
+    if model == "wan-5b" and args.end_image:
+        raise SystemExit("--end-image needs a first picture (--image) and the wan-14b model (joedit install videogen --extra 14b).")
     if model == "wan-14b" and not args.image:
         raise SystemExit("wan-14b starts from a picture: give --image, or use --model wan-5b.")
-    plan, most = engine.plan(model, args.memory, args.draft)
-    width, height = render_size(most, args.width, args.height, args.draft)
+    plan, most = engine.plan(args.memory)
+    width, height = render_size(min(most, (DRAFT if args.draft else MOST)[model]), args.width, args.height)
     fps = FPS[model]
     prompts = [p.strip() for p in args.prompt.split("|") if p.strip()]
     pieces = math.ceil(args.seconds / PIECE_SECONDS - 1e-9)
@@ -238,8 +247,11 @@ def make(models, args, progress):
             return lambda block, blocks: progress((k * steps + step) * blocks + block, pieces * steps * blocks, phase=name)
 
         end = picture(args.end_image, width, height) if args.end_image and k == pieces - 1 else None
-        clip = clip_5b if model == "wan-5b" else clip_14b
-        latents = clip(engine, models["words"][prompts[k]], start, end, width, height, frames, numpy.random.default_rng(seed + k), tick)
+        words, dice = models["words"][prompts[k]], numpy.random.default_rng(seed + k)
+        if model == "wan-5b":
+            latents = clip_5b(engine, words, start, width, height, frames, dice, tick)
+        else:
+            latents = clip_14b(engine, words, start, end, width, height, frames, dice, tick)
         progress(phase="turning it into pictures")
         shift = None
         for n, frame in enumerate(engine.decode(model, latents)):

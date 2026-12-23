@@ -40,7 +40,7 @@ class Engine:
         self.memory = "cpu"
         self.loaded = {}  # "network" and "vae": (what it is, the model)
 
-    def plan(self, model, wanted, draft):
+    def plan(self, wanted):
         """Which way to run, and the biggest size it renders."""
         if self.device == "cpu":
             self.memory = "cpu"
@@ -49,8 +49,7 @@ class Engine:
         else:
             vram = torch.cuda.get_device_properties(0).total_memory / 1e9
             self.memory = "full" if vram >= 22 else "gpu" if vram >= 14 else "offload" if vram >= 10 and self.ram >= 24 else "small"
-        most = (832, 480) if model == "wan-14b" or draft else (1280, 704)
-        return self.memory, min(most, MAX_SIZE[self.memory])
+        return self.memory, MAX_SIZE[self.memory]
 
     def _get(self, slot, what, make):
         """The model in this slot, loaded when it is not the one asked for."""
@@ -118,9 +117,9 @@ class Engine:
                 return network
             return network.to(self.device)
 
-        network = self._get("network", (model, part, self.memory), load)
-
         def run(latents, words, noise, tick):
+            # Fetched here, not outside: whoever holds this function must not keep one 14B model alive while the next loads.
+            network = self._get("network", (model, part, self.memory), load)
             blocks = len(network.blocks)
             done = [0]
 

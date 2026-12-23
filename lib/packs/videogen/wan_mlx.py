@@ -498,12 +498,12 @@ class Vae:
 
     def encode(self, pictures):
         """Pictures (frames x height x width x 3, -1..1; 1 + a multiple of 4 frames, given in pieces of 1, then 4s) as latents.
-        The same piece over and over (grey, where the 14B model is given no picture) soon gives the same latent: from
+        The same piece over and over (grey, where the 14B model is given no picture) slowly settles on one latent: from
         then on it is copied."""
         self.memory = {}
         moments, before, settled = [], None, False
         for piece in pictures:
-            settled = piece is before and len(moments) > 2 and (settled or mx.abs(moments[-1] - moments[-2]).max().item() < 0.002)
+            settled = piece is before and len(moments) > 2 and (settled or mx.abs(moments[-1] - moments[-2]).max().item() < 0.02)
             before = piece
             if settled:
                 moments.append(moments[-1])
@@ -589,8 +589,8 @@ class Engine:
         self.places = places
         mx.set_cache_limit(1 << 29)
 
-    def plan(self, model, wanted, draft):
-        return "streamed", (832, 480) if model == "wan-14b" or draft else (1280, 704)
+    def plan(self, wanted):
+        return "streamed", (1280, 704)
 
     def words(self, prompt):
         return read_prompt(f"{self.places['text']}/umt5-xxl-encoder-Q8_0.gguf", f"{self.places['wan-5b']}/tokenizer/tokenizer.json", prompt)

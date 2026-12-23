@@ -820,7 +820,7 @@ fn setup_writes_installed_packs_recipes_from_the_program_and_keeps_your_own() {
     // joEdit 3.0's Windows zip gave the videogen recipe Windows line endings: still joEdit's own.
     installed_pack(&home, "videogen");
     fs::create_dir_all(recipe("videogen")).unwrap();
-    for file in ["pyproject.toml", "run.py", "uv.lock"] {
+    for file in ["pyproject.toml", "run.py", "uv.lock", "wan_mlx.py", "wan_torch.py"] {
         let lf = String::from_utf8(pack_file(&format!("videogen/{file}")).unwrap().to_vec()).unwrap();
         fs::write(recipe(&format!("videogen/{file}")), lf.replace('\n', "\r\n")).unwrap();
     }

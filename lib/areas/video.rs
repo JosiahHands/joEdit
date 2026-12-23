@@ -1743,8 +1743,9 @@ pub struct GenerateVideo {
     pub memory: Option<String>,  // NVIDIA: auto | full | gpu | offload | small
 }
 
-/// Can `generate` run here: { installed, engine (the model it takes for a picture), models, install, secondsPerItem (the
-/// last 5-second clip made on this computer) }. The pack keeps these facts in .packs/videogen/clips.json.
+/// Can `generate` run here: { installed, engine (the model it takes for a picture), models, endImage (it can go to a last
+/// picture: only wan-14b), install (with the 14B model, the one to have for pictures), secondsPerItem (the last 5-second
+/// clip made on this computer) }. The pack keeps these facts in .packs/videogen/clips.json.
 pub fn can_generate() -> Value {
     let installed = is_pack_installed("videogen");
     let facts = read_json(&path_string(PACK_ENVIRONMENTS.join("videogen").join("clips.json"))).unwrap_or_default();
@@ -1754,7 +1755,8 @@ pub fn can_generate() -> Value {
         "installed": installed,
         "engine": engine,
         "models": models,
-        "install": format!("{CLI} install videogen"),
+        "endImage": installed && engine == "wan-14b",
+        "install": format!("{CLI} install videogen --extra 14b"),
         "secondsPerItem": if installed { facts["seconds"][engine].clone() } else { Value::Null },
     })
 }
@@ -1770,6 +1772,9 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
         Some((prompt, words)) => (prompt.trim(), words.trim()),
         None => (options.prompt.trim(), ""),
     };
+    if options.end_image.is_some() && options.image.is_none() {
+        bail!("--end-image needs a first picture too: --image first.png");
+    }
     if prompt.is_empty() {
         bail!("Describe the clip with --prompt, e.g. --prompt \"waves rolling onto a beach at sunset, slow camera push\".");
     }
@@ -1820,13 +1825,16 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
         }
         let mut upscaled = "no".to_string();
         let (w, h) = (f64::from(width), f64::from(height));
-        if style != "none" && !options.draft && is_asset_installed("upscaler") && (rendered_width < w || rendered_height < h) {
-            let big = file_in(folder, "big.mp4");
-            upscale(&clip, &big, &UpscaleOptions { width: Some(w.min(rendered_width * 4.0)), style: Some(style.to_string()), scale: None })?;
-            clip = big;
-            upscaled = style.to_string();
-        } else if style != "none" && rendered_width < w {
-            upscaled = format!("resized ({CLI} install upscaler for AI detail)");
+        let bigger = (w / rendered_width).max(h / rendered_height); // 1280x704 for 1280x720 is as good as there
+        if bigger > 1.1 && style != "none" && !options.draft {
+            if is_asset_installed("upscaler") {
+                let big = file_in(folder, "big.mp4");
+                upscale(&clip, &big, &UpscaleOptions { width: Some(rendered_width * bigger.min(4.0)), style: Some(style.to_string()), scale: None })?;
+                clip = big;
+                upscaled = style.to_string();
+            } else {
+                upscaled = format!("resized ({CLI} install upscaler for AI detail)");
+            }
         }
         // The model works in blocks of 32 pixels (960x540 renders as 960x544): fill exactly the frame asked for, cropping the edges.
         let mut finish = strings!["-i", clip];
@@ -2353,7 +2361,7 @@ pub fn commands() -> Commands {
         (
             "generate",
             Command::new(
-                r#"generate <output.mp4> --prompt "what happens, camera move, style" [--image first.png] [--end-image last.png] [--seconds 5] [--width 1280] [--height 720] [--seed N] [--model auto|wan-14b|wan-5b] [--draft] [--sound] [--upscale fast|photo|art|none] [--memory auto|full|gpu|offload|small]  (--draft: small and quick, to judge the motion; --sound: from the words after "Sound:" in the prompt; --memory: NVIDIA only; needs: install videogen [--extra 14b], a Mac with Apple Silicon or an NVIDIA GPU with 8 GB+)"#,
+                r#"generate <output.mp4> --prompt "what happens, camera move, style" [--image first.png] [--end-image last.png] [--seconds 5] [--width 1280] [--height 720] [--seed N] [--model auto|wan-14b|wan-5b] [--draft] [--sound] [--upscale fast|photo|art|none] [--memory auto|full|gpu|offload|small]  (with --image and wan-14b the clip stays true to the picture: make a still first, then bring it to life; --end-image needs wan-14b; --draft: small and quick, to judge the motion; --sound: from the words after "Sound:" in the prompt; --memory: NVIDIA only; needs: install videogen [--extra 14b], a Mac with Apple Silicon or an NVIDIA GPU with 8 GB+)"#,
                 |a| {
                     if a.arg(0).is_empty() {
                         bail!("Missing output path.");

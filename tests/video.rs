@@ -494,6 +494,7 @@ fn generate_says_what_is_wrong_before_any_long_work() {
     refused(&["--prompt", "a wave", "--upscale", "huge"], "--upscale must be");
     refused(&["--prompt", "a wave", "--image", "no-such.png"], "no-such.png");
     refused(&["--prompt", "a wave", "--image", &file("in.mp4"), "--end-image", "no-such.png"], "no-such.png");
+    refused(&["--prompt", "a wave", "--end-image", &file("in.mp4")], "--image first.png");
     refused(&["--prompt", "a wave", "--sound"], "after \"Sound:\"");
     let can = joedit::areas::video::can_generate();
     assert_eq!((can["installed"].as_bool(), can["install"].as_str().map(|i| i.contains("install videogen"))), (Some(has_pack("videogen")), Some(true)));
@@ -505,19 +506,19 @@ fn generate_makes_a_clip_from_a_description_on_this_gpu() {
         return skip("videogen pack not installed");
     }
     setup();
-    // 256x240 renders as 256x256 (blocks of 32): the file must still be exactly the size asked for, as reported.
+    // 256x272 renders as 256x256 (blocks of 32): the file must still be exactly the size asked for, as reported.
     let result = ok_json(&[
         "video", "generate", &file("gen.mp4"), "--prompt", "waves rolling onto a beach at sunset",
-        "--seconds", "1", "--width", "256", "--height", "240", "--seed", "1",
+        "--seconds", "1", "--width", "256", "--height", "272", "--seed", "1",
     ]);
     assert_eq!(
         [&result["frames"], &result["rendered"]["width"], &result["rendered"]["height"], &result["width"], &result["height"]],
-        [&json!(25), &json!(256), &json!(256), &json!(256), &json!(240)]
+        [&json!(25), &json!(256), &json!(256), &json!(256), &json!(272)]
     );
     assert!(["streamed", "full", "gpu", "offload", "small", "cpu"].contains(&result["memory"].as_str().unwrap_or("")));
     assert_eq!(result["model"], json!("wan-5b")); // without a picture there is one choice
     let made = info(&file("gen.mp4"));
-    assert_eq!((made.width, made.height), (256, 240));
+    assert_eq!((made.width, made.height), (256, 272));
     near(made.duration, 1.04, 0.05);
 }
 
