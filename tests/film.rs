@@ -455,6 +455,28 @@ fn a_shot_with_no_picture_is_a_card_that_review_reports() {
 }
 
 #[test]
+fn music_comes_in_with_its_shot_and_words_stack_where_they_are_put() {
+    let mut film = bakery();
+    film["sound"] = json!({ "music": { "file": "song.wav", "in": "fire" } });
+    film["shots"][2]["text"] = json!([{ "words": "Miller", "size": 0.2, "place": [0.1, 0.3] }, { "words": "Open from five", "size": 0.08, "place": [0.1, 0.55] }]);
+    let folder = film_folder("film-music-in", &film);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=220:duration=9", &at(&folder, "song.wav")]);
+    assert!(codes(&check(&folder)).iter().all(|code| code != "wrong-value" && code != "unknown-field"));
+    film::render(&folder, "", true, &studio()).unwrap();
+    let movie: Value = serde_json::from_str(&std::fs::read_to_string(at(&folder, "movie.json")).unwrap()).unwrap();
+    let music = &movie["audio"][0];
+    near(music["at"].as_f64().unwrap(), 1.2, 0.05);
+    near(music["from"].as_f64().unwrap(), 0.0, 0.001); // on its first note
+    let layers = movie["scenes"][2]["layers"].as_array().unwrap();
+    let left = |n: usize| layers[n]["x"].as_f64().unwrap();
+    assert!(left(0) > 0.1 && left(0) < 0.5 && layers[0]["y"].as_f64() < layers[1]["y"].as_f64(), "{layers:?}");
+    // Words put past the edge are said before anything is rendered.
+    film["shots"][2]["text"] = json!({ "words": "Miller Street Bakery", "place": [0.9, 0.3] });
+    write(&folder, &film);
+    assert!(codes(&check(&folder)).contains(&"wrong-value".into()));
+}
+
+#[test]
 fn a_track_that_is_an_effect_does_not_turn_the_music_down() {
     setup();
     let folder = file("film-role");

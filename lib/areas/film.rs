@@ -99,6 +99,8 @@ pub struct Music {
     pub score: Option<String>,
     pub file: Option<String>,
     pub volume: Option<f64>,
+    #[serde(rename = "in")]
+    pub enters: Option<String>, // the shot it starts with, from its own first note
     pub out: Option<String>,
     pub back: Option<String>,
 }
@@ -151,12 +153,21 @@ pub enum TextSpec {
 #[serde(default)]
 pub struct ScreenText {
     pub words: String,
-    pub place: Option<String>, // "lower third", "upper third", "center", "top left" ...
+    pub place: Option<TextPlace>,
     pub at: Option<f64>,       // seconds after the shot starts
     pub duration: Option<f64>, // default: until the shot ends
     pub size: Option<f64>,     // part of the frame's short side
     pub weight: Option<f64>,
     pub color: Option<String>,
+}
+
+/// Where words sit: "lower third", "upper third", "center", "top left" ..., or the top left corner of the first line
+/// as parts of the frame ([0.07, 0.4]), to stack a big line and a small one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TextPlace {
+    Named(String),
+    Corner([f64; 2]),
 }
 
 impl TextSpec {
@@ -321,7 +332,7 @@ const TYPE_KEYS: &[&str] = &["font", "weight", "size", "color"];
 const DESCRIBED_KEYS: &[&str] = &["is", "picture", "voice", "consent"];
 const VOICE_KEYS: &[&str] = &["name", "speed", "engine", "style"];
 const SOUND_KEYS: &[&str] = &["music", "ambience"];
-const MUSIC_KEYS: &[&str] = &["prompt", "score", "file", "volume", "out", "back"];
+const MUSIC_KEYS: &[&str] = &["prompt", "score", "file", "volume", "in", "out", "back"];
 const SOUND_OF_KEYS: &[&str] = &["sound", "volume"];
 const LINE_KEYS: &[&str] = &["says", "by", "file", "style", "volume"];
 const TEXT_KEYS: &[&str] = &["words", "place", "at", "duration", "size", "weight", "color"];
@@ -1137,11 +1148,17 @@ fn lettering(film: &Film, text: &ScreenText, on_card: bool, width: u32, height: 
     }
     let lines: Vec<String> = measure_text(&text.words, &style).lines.into_iter().map(|line| line.trim().to_string()).collect();
     style.max_width = None;
-    let place = text.place.as_deref().unwrap_or("lower third").to_lowercase();
+    let (place, corner) = match &text.place {
+        Some(TextPlace::Corner(corner)) => (String::new(), Some(*corner)),
+        Some(TextPlace::Named(name)) => (name.to_lowercase(), None),
+        None => ("lower third".into(), None),
+    };
     let has = |words: &[&str]| words.iter().any(|word| place.contains(word));
     let step = size * 1.16;
     let tall = step * lines.len() as f64;
-    let first = if has(&["lower", "bottom"]) {
+    let first = if let Some([_, y]) = corner {
+        y * h
+    } else if has(&["lower", "bottom"]) {
         bottom - tall
     } else if has(&["upper", "top"]) {
         top
@@ -1157,9 +1174,10 @@ fn lettering(film: &Film, text: &ScreenText, on_card: bool, width: u32, height: 
     };
     let widths: Vec<f64> = lines.iter().map(|line| text_width(line, &style)).collect();
     let widest = widths.iter().copied().fold(0.0, f64::max);
-    let centre = |wide: f64| (left + (right - left - wide) * across + wide / 2.0) / w;
+    let start = |wide: f64| corner.map_or(left + (right - left - wide) * across, |[x, _]| x * w);
+    let centre = |wide: f64| (start(wide) + wide / 2.0) / w;
     let places = widths.iter().enumerate().map(|(n, wide)| (centre(*wide), (first + step * (n as f64 + 0.5)) / h)).collect();
-    let area = [(left + (right - left - widest) * across) / w, first / h, widest / w, tall / h];
+    let area = [start(widest) / w, first / h, widest / w, tall / h];
     Lettering { lines, size, style, places, area }
 }
 
@@ -1326,7 +1344,7 @@ fn film_faults(project: &Project, time: &Timeline, faults: &mut Vec<Fault>) {
     if let Some(music) = &film.sound.music {
         missing_file(project, None, music.file.as_deref(), "/sound/music/file", faults);
         missing_file(project, None, music.score.as_deref(), "/sound/music/score", faults);
-        for (key, id) in [("out", &music.out), ("back", &music.back)] {
+        for (key, id) in [("in", &music.enters), ("out", &music.out), ("back", &music.back)] {
             if let Some(id) = id.as_deref().filter(|id| project.shot(id).is_none()) {
                 faults.push(unknown_name(None, id, "shot", &shot_names(film)).path(format!("/sound/music/{key}")));
             }
@@ -1549,6 +1567,9 @@ fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults
         let short = f64::from(time.width.min(time.height));
         if laid.size < SMALLEST_TEXT * short - 0.5 {
             faults.push(fault("text-small", id, format!("the text is {} px high, {}% of the short side", js_round(laid.size), round_to(laid.size / short * 100.0, 1)), "fewer words or a bigger `size` (at least 0.026)").path(&path));
+        }
+        if matches!(text.place, Some(TextPlace::Corner(_))) && (laid.area[0] < 0.0 || laid.area[1] < 0.0 || laid.area[0] + laid.area[2] > 1.0 || laid.area[1] + laid.area[3] > 1.0) {
+            faults.push(value("text", format!("\"{words}\" runs out of the frame"), "`place` as [x, y] is the top left corner of the words, as parts of the frame, 0 to 1"));
         }
         if let Some(line) = laid.lines.iter().find(|line| count_words(line) > 6.0) {
             faults.push(fault("text-long-line", id, format!("\"{line}\" is {} words on one line", count_words(line)), "break it with \\n where the voice would pause").path(&path));
@@ -1965,17 +1986,18 @@ impl Project {
         if let Some(music) = self.film.sound.music.clone() {
             match self.music_file(time.length, engines) {
                 Ok(Some(file)) => {
-                    let file = self.long_enough(&file, time.length)?;
                     let start_of = |id: &Option<String>| id.as_ref().and_then(|id| shots.iter().position(|s| s.id == *id)).map(|n| time.slots[n].start);
+                    let enters = start_of(&music.enters).unwrap_or(0.0);
+                    let file = self.long_enough(&file, time.length - enters)?;
                     let speech = shots.iter().any(|s| s.spoken().is_some());
                     let volume = music.volume.unwrap_or(if speech { 0.3 } else { 0.8 });
                     let out = start_of(&music.out);
                     let first = out.unwrap_or(time.length);
-                    let part = |from: f64, to: f64, fade_in: f64, fade_out: f64| json!({ "file": file, "at": round_to(from, 3), "from": round_to(from, 3), "duration": round_to(to - from, 3), "volume": volume, "duck": true, "fadeIn": fade_in, "fadeOut": fade_out });
-                    if first > 0.3 {
-                        tracks.push(part(0.0, first, 0.05, if out.is_some() { 0.5 } else { 1.5f64.min(first / 3.0) }));
+                    let part = |from: f64, to: f64, fade_in: f64, fade_out: f64| json!({ "file": file, "at": round_to(from, 3), "from": round_to(from - enters, 3), "duration": round_to(to - from, 3), "volume": volume, "duck": true, "fadeIn": fade_in, "fadeOut": fade_out });
+                    if first - enters > 0.3 {
+                        tracks.push(part(enters, first, 0.05, if out.is_some() { 0.5 } else { 1.5f64.min((first - enters) / 3.0) }));
                     }
-                    if let Some(back) = start_of(&music.back).filter(|back| out.is_some_and(|out| *back > out) && time.length - back > 0.3) {
+                    if let Some(back) = start_of(&music.back).filter(|back| out.is_some_and(|out| *back > out && *back >= enters) && time.length - back > 0.3) {
                         tracks.push(part(back, time.length, 0.3, 1.5f64.min((time.length - back) / 2.0)));
                     }
                 }

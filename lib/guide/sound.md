@@ -19,7 +19,7 @@ sound huge.
 5. **Overlaps:** let sound lead or trail the picture on a few cuts (`lead`, `tail`).
 6. **Music last,** and ask if it is needed at all.
 
-In film.json that is `sound.ambience` per place, `cues` per shot, `line` with `lead` and `tail`, and `sound.music` with `out` naming the shot where it stops
+In film.json that is `sound.ambience` per place, `cues` per shot, `line` with `lead` and `tail`, and `sound.music` with `in` naming the shot where it starts, `out` where it stops
 and `back` the shot where it returns. Cues and ambience take words, a file or a sound design script; music takes `prompt`, `file` or `score`.
 
 ## Making the sounds
