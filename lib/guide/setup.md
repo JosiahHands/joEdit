@@ -6,7 +6,7 @@
 | For | Add |
 |---|---|
 | **a film from an idea** | `film`: all of `image`, `videogen` with `14b`, `song`, `sfx`, `expressive`, `talk`, `kokoro`, `depth`, `read`, `whisper`, `vision` and `instruments`, in one go: about 60 GB on a Mac, 95 GB with an NVIDIA GPU. What can't run here is named, and the rest goes on |
-| edited video, sound, podcasts, pictures, titles, drawings; GPU effects, transitions, LUTs, particles | nothing more |
+| edited video, films from footage and drawings, sound, podcasts, pictures, titles; looks, effects, transitions, particles | nothing more |
 | pictures from words and references, edits by instruction | `image` (FLUX.2 klein: 5 GB on a Mac, about 25 GB with NVIDIA). `--extra z-image` adds a model for candid photos from words alone; `--extra upscale` adds SeedVR2, the better enlarger for photos (Apple Silicon) |
 | clips from a still or from words | `videogen` (Wan 2.2: 14 GB on a Mac, 24 GB or more with NVIDIA), best with `--extra 14b` (21 GB more), which stays true to a still and can end on a chosen picture |
 | sound effects and ambience from words | `sfx` (4 GB, about half a minute a sound), or `stable-audio` (1.7 GB, seconds a sound, up to 2 minutes long, stereo; its licence has conditions) |
@@ -21,7 +21,7 @@
 | searching and naming sounds; who speaks when | `sounds`; `speakers` |
 | splitting music into vocals, drums, bass and other | `stems` |
 | bigger pictures and video; smoother or slower motion | `upscaler` (Real-ESRGAN); `interpolator` (RIFE) |
-| 3D | Blender (`doctor` says how to install it) |
+| 3D | Blender (`doctor` says how to install it), and `3d`: a starter set of models, surfaces, skies and people (400 MB); one more by name, `3d:sofa_02,marble_01` (`joedit 3d assets <words>` finds them) |
 | HTML pages as video; 3D in those pages | Chrome, or `browser`; `three` |
 | a live window to try effects in, for a person (`fx preview`) | `raylib` |
 
@@ -39,8 +39,8 @@ Everything works the same on all three; `doctor` gives each fix for this system.
 - **Windows:** `.\joedit ...` in PowerShell, `joedit ...` in cmd. Paths with `C:\`, spaces or quotes are fine, and so are JSON files saved with a byte-order mark. Packs need `uv` (`winget install astral-sh.uv`) and use an NVIDIA GPU
   through CUDA when there is one. On GPUs under 20 GB, `picture generate` uses 4-bit weights (made from the full model in its first run) and keeps only the part at work on the GPU; about 5 GB waits in main memory. `song` uses ACE-Step's settings for the GPU's memory (what waits in main memory, which
   language model) and runs its language model on PyTorch. Both report `seconds` and `vramGb` (peak GPU memory). Blender and Chrome or Edge are found in their usual folders.
-- **Linux:** GPU effects (`fx`, transitions, `parallax`) need a Vulkan driver and no display, so they run on a server too. Without a graphics card, Mesa's software driver draws the same pictures, slowly (`apt install mesa-vulkan-drivers`).
-- **Which chip does what:** effects draw on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can, and the processor when they can't;
+- **Linux:** films, looks, effects and `parallax` need a Vulkan driver and no display, so they run on a server too. Without a graphics card, Mesa's software driver draws the same pictures, slowly (`apt install mesa-vulkan-drivers`).
+- **Which chip does what:** films, looks and effects are drawn on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can, and the processor when they can't;
   `JOEDIT_AI_CPU=1` keeps the first five on the processor. The other models run on the processor.
 
 ## Long work
@@ -61,7 +61,7 @@ doctor                                      tools, libraries, machine (RAM, GPU 
 setup                                       what every install needs, brought up to this version
 check <file>                                quality report with fix commands: black or frozen picture, long silence, loudness, picture and sound that end apart
 packs                                       add-ons, AI models, assets and packs: which are installed, and which run here (supported)
-install <name> [--extra 14b] [--accept-licence]   add one, or everything for films (`install film`). --extra adds a pack's other models:
+install <name> [--extra 14b] [--accept-licence]   add one, everything for films (`install film`), or 3D things by name (`install 3d:sofa_02`). --extra adds a pack's other models:
                                             videogen 14b; image z-image,upscale; song sft,base,xl
 bench [--only image,song] [--save bench.json]  time, RAM and GPU memory of each installed pack, cold and warm
 jobs list | wait <id> [--timeout 3600] | cancel <id> | stop   background jobs (--background) and loaded packs
@@ -77,7 +77,7 @@ guide [topic ...]                           these pages
   the edit is made on a copy that then replaces it. Every output is written under a temporary name and renamed when the command succeeds, so a failed command leaves no broken file and keeps the old one. A format joEdit cannot write (`.heic` ...) is
   refused before any work.
 - **Flags:** `--width 100` or `--width=100`. A flag a command doesn't have is refused with the closest match, so a typo never passes silently. A command in the wrong area says where it lives.
-- **Colour:** video is BT.709, the HD standard, and tagged as such, so colours stay the same through any number of edits and look right in players and editors. H.264 files are 8-bit 4:2:0 (they play everywhere) and start playing while they download. HDR
+- **Colour:** video is BT.709, the HD standard, and tagged as such, so colours stay the same through any number of edits and look right in players and editors. H.264 files are 8-bit 4:2:0 (they play everywhere) and start playing while they download; `movie render --codec hevc10` or `prores` keeps 10 bits. Films, looks and effects are worked out in 16-bit float light in between. HDR
   footage (iPhone HLG, HDR10 PQ; `video info` says `hdr: true`) is tone-mapped to normal SDR colours wherever it is read: edits, stills, frames for effects and AI, films. Display P3 and Adobe RGB photos are converted to sRGB as they open.
 - **Engines:** Skia (pictures, text, drawing), Web Audio (mixing, sound design), a JavaScript engine for canvas and sound scripts, fonts and transition shaders are built in. Add-ons bring FFmpeg 8 and ONNX Runtime (AI models). No Node, Python or Rust
   is needed for the core.

@@ -49,7 +49,7 @@ The craft is built in: `joedit guide` holds short, practical pages on ads, stori
 
 ## What your computer needs
 
-Editing, type, drawings, mixing and effects run on any recent Mac with Apple Silicon, Windows PC or Linux machine. Pictures, clips and songs from words need Apple Silicon or an NVIDIA GPU with 8 GB or more, and room for the models; your agent installs only what you agree to.
+Editing, type, drawings, mixing, looks and effects run on any recent Mac with Apple Silicon, Windows PC or Linux machine (on Linux with a Vulkan driver, also a software one). Pictures, clips and songs from words need Apple Silicon or an NVIDIA GPU with 8 GB or more, and room for the models; your agent installs only what you agree to.
 
 | Measured, seconds | Mac, M5 Pro, 24 GB | Windows PC, RTX 4060 8 GB, 32 GB RAM |
 |---|---|---|
@@ -63,9 +63,9 @@ Editing, type, drawings, mixing and effects run on any recent Mac with Apple Sil
 ## What's inside
 
 - **Films from an idea:** shot plan, consistent people and places, stills, clips, voice, sound, music, type, review.
-- **Films from one JSON file:** scenes, 100+ transitions, layers with keyframes, titles, captions, voice-over, music that ducks under speech, GPU effects and looks. Cached, so a music change re-renders in seconds.
+- **Films from one JSON file:** scenes, 100+ transitions, layers with keyframes and motion blur, titles, captions, voice-over, music that ducks under speech, effects, and 14 film looks or your own `.cube`. Composed on the graphics chip in float light, exported as H.264, HEVC, 10-bit HEVC or ProRes. Cached, so a music change re-renders in seconds.
 - **Edit:** trims, joins, jump cuts, filler removal, phone reframes that follow the subject, face blurring, stabilizing, grades, mixing, denoising.
-- **Create:** titles and motion graphics, your own canvas animations and GLSL, designed pictures, sound design, composed music and AI songs, 3D scenes in Blender.
+- **Create:** titles and motion graphics, your own canvas animations and GLSL, designed pictures, sound design, composed music and AI songs, and 3D scenes in Blender with studio lighting, real materials and a library of 277 free models, surfaces, skies and people.
 - **AI, run locally (optional):** pictures from words and references, pictures edited by instruction, clips from a still, voices that take direction, talking photos, sound effects from words, songs, voice cloning, speech-to-text, speakers, object and face tracking, on-screen text, search by meaning, background removal, depth, upscaling.
 - **See & hear:** contact sheets, footage index, loudness, beats, transcripts, subtitles and a one-command quality `check` with fixes.
 

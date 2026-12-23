@@ -54,7 +54,7 @@ Write the move as **what + how far + how fast + where it ends**: "slow push in, 
 | pull back | leaving, or finding out how alone they are | the same |
 | pan, tilt | following an eye; connecting two things | footage, `animate`, `scene3d` |
 | track, slide | going along with them | generated, `scene3d`, `parallax-pan-left` or `-right` |
-| orbit, a quarter turn at most | admiring; an object's shape | `scene3d` (`orbit_camera`), `turntable`, `parallax-orbit` |
+| orbit, a quarter turn at most | admiring; an object's shape | `scene3d` (`shoot(move="orbit")`), `turntable`, `parallax-orbit` |
 | crane up | the end, the bigger picture | `parallax-rise`, `scene3d` |
 | handheld, small | being there; nerves | generated, footage |
 | whip pan | "meanwhile"; speed | `cut: whip` between two shots |

@@ -17,7 +17,7 @@ fit <in> <out> [--aspect 9:16] [--width N] [--height N] [--focus smart|center|to
 compose <design.json> <out> [--brand brand.json]   a designed picture from layers (thumbnails, posters, slides)
 batch <folder> <out-folder> [--width] [--height] [--aspect 1:1] [--format webp|jpg|png|avif] [--quality]
                                             → count, skipped (pictures that could not be read, with why)
-grade <in> <out> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid [--strength 0..1]
+grade <in> <out> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid|film-print|film-night|film-portrait|film-slide|film-silver|film-faded|look.cube [--strength 0..1]
 effects <in> <out> [--grain 0..1] [--vignette 0..1] [--letterbox 2.39] [--glow 0..1] [--chromatic PX] [--sharpen 0..1]   see-through parts stay see-through
 animate <in> <out.mp4> [--duration 5] [--motion zoom-in|zoom-out|pan-left|pan-right|pan-up|pan-down|none] [--amount 0.15]
         [--width 1920] [--height 1080] [--fps 30]   slow camera move over a still

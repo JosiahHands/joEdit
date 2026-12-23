@@ -4,7 +4,7 @@
 A real product has an exact shape, label and colour, and a generated one will not. Build from what the user has:
 1. **Their photo, cut out:** `picture cutout`, then a new place and light behind it. True label, true shape.
 2. **Their 3D model:** `3d turntable`, or `scene3d` for any camera path and light you like.
-3. **A model you build** in Blender for simple forms (a bottle, a box, a puck), with their label as a picture on it. Render it on plain grey from the angles you need: those are its reference pictures, and the hero shot at the end can be the model itself, with a generated, out-of-focus street or room behind it.
+3. **A model you build** in Blender for simple forms (a bottle, a box, a puck), with their label printed on it (`label`). Render it on plain grey from the angles you need: those are its reference pictures, and the hero shot at the end can be the model itself, with a generated, out-of-focus street or room behind it.
 4. **Generated pictures** for the world around it: hands, tables, weather, splashes. Keep the product itself out of the prompt, or use
    it as a `--ref` and compare the label letter by letter.
 
@@ -58,20 +58,19 @@ height matches, and one grade and one grain go over both.
 
 ## In 3D
 ```python
-sky("#0C0E10")
-ground("#101316", reflect=0.35)
-body = shape("cylinder", location=(0, 0, 0.6), size=1.2, material=material("#C9CDD2", metal=1, rough=0.22), bevel=0.06)
-strip = bpy.data.lights.new("strip", "AREA"); strip.shape = "RECTANGLE"; strip.size, strip.size_y, strip.energy = 0.25, 3, 120
-lamp = bpy.data.objects.new("strip", strip); bpy.context.collection.objects.link(lamp)
-lamp.rotation_euler = (math.radians(65), 0, 0)
-rim = bpy.data.lights.new("rim", "AREA"); rim.size, rim.energy = 2, 160
-back = bpy.data.objects.new("rim", rim); bpy.context.collection.objects.link(back)
-back.location, back.rotation_euler = (2.2, 2.4, 2.2), (math.radians(-50), 0, math.radians(-40))   # draws the far edge
-keyframe(lamp, "location", {1: (-2.4, -1.6, 2.4), FRAMES: (1.6, -1.6, 2.4)})   # the highlight travels round the metal
-camera(location=(0, -9, 1.3), target=(0, 0, 0.65), lens=85)
+steel = surface("brushed_steel")
+body = lathe([(0, 0), (0.085, 0), (0.085, 0), (0.09, 0.02), (0.075, 0.15), (0.05, 0.19), (0.05, 0.19), (0, 0.2)], steel)
+spout = tube([(0.07, 0, 0.09), (0.11, 0, 0.12), (0.125, 0, 0.17)], radius=0.012, material=steel)
+handle = tube([(-0.055, 0, 0.17), (-0.12, 0, 0.17), (-0.12, 0, 0.05), (-0.085, 0, 0.05)], radius=0.008, material=surface("soft_touch"))
+kettle = group([body, spout, handle])
+shoot(kettle, angle=-15, height=6, lens=100, move="static")
+left, *others = rig("rim")
+x, y, z = left.location
+keyframe(left, "location", {1: (x, y, z), FRAMES: (x + 0.3, y, z)}, ease=False)   # the light moves, the camera doesn't
 ```
-`rough` between 0.15 and 0.35 looks like real metal; 0 looks like computer graphics. Bevel every edge a little: real edges catch light.
-Exact paint colours: `color_view("Standard")`. White studio: `--background "#FFFFFF"` on `turntable`.
+`rig` is the studio from the table above, sized to the product: `glass`, `rim` and `dark_product` for shine, `soft_product` and `clean_product` for the shop, `window_light` for the kitchen table. `label(bottle, "label.png")` prints the real label round the curve, `droplets(can)` makes it cold, and `backdrop()` or `room()` gives it a
+place to stand. `joedit 3d check` first: it says what floats, what is out of focus and how long the render takes. All the helpers: `joedit guide 3d`.
+Exact paint colours: `color_view("Standard")`. A white studio for a model you were given: `3d turntable kettle.glb spin.mp4 --background "#FFFFFF"`.
 
 ## Worked: a 20 s film for a kettle
 Idea: *the quietest minute of the day belongs to you.* Blue morning, one warm lamp. No voice until the end.

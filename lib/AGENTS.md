@@ -81,7 +81,7 @@ The plan decides most of how good the film is, and it is the cheapest part to ch
 |---|---|
 | exact words, numbers, charts, screens, logos, maps | `canvas` or `text`: drawn, so never misspelt or melted |
 | a real product or person | their own photo or footage; `picture cutout` puts it in a new place |
-| an exact camera path, something passing in front, a mechanism | `scene3d` (Blender), or footage |
+| an exact camera path, something passing in front, a mechanism, a product with no photo | `scene3d` (Blender; `3d check` shows it before the long render), or footage |
 | people, animals, weather, water, crowds, places | a generated still, then a short generated clip |
 | a calm move over a place or object | a still with a depth move (`parallax`): exact, quick, and it can't melt |
 | a face speaking to us | footage, or `video talk` with a consented photo; otherwise voice over what they do |
@@ -164,7 +164,7 @@ Two shots that need no AI model, footage and a drawing:
 Times inside a shot count from its own start, so nothing slips when an earlier shot changes length. Cues and ambience
 take a sound file or a sound design script in place of words. `voice` takes `engine`, `name`, `speed` and, for the expressive voice, `style`
 (`"close, low, half a smile"`). Music takes `{"file": "song.mp3"}` or `{"score": "score.json"}`, and its
-`in`, `out` and `back` name the shots where it starts (from its first note), stops and returns. For the whole film: `"captions": true`, `look.lut` (a `.cube`), `look.grain`, `fps`.
+`in`, `out` and `back` name the shots where it starts (from its first note), stops and returns. For the whole film: `"captions": true`, `fps`, and in `look`: `grade` (`"film-print"` and 13 others, or settings: `joedit guide colour`), `lut` (a `.cube`), `grain`.
 
 ## Taste, as numbers
 Starting points from working editors, not laws. Break any of them on purpose.

@@ -24,7 +24,7 @@ gif <in> <out.gif> [--fps 10] [--width 480]
 text <in> <out> --text "words" [--x N] [--y N] [--at S] [--duration S] [--fade S] [--size 32] [--color white] [--font Inter] [--weight 700] [--stroke black] [--stroke-width N]
      [--shadow N] [--box "#000000AA"] [--align left|center|right] [--max-width N]   whole video, or only a while
 convert <in> <out>                          copies the picture when the new container takes it as it is
-grade <in> <out> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid [--strength 0..1]
+grade <in> <out> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid|film-print|film-night|film-portrait|film-slide|film-silver|film-faded|look.cube [--strength 0..1]
 effects <in> <out> [--grain 0..1] [--vignette 0..1] [--letterbox 2.39] [--glow 0..1] [--chromatic PX] [--sharpen 0..1]
 captions <in> <out> [--transcript words.json] [--style karaoke|pop|bold|minimal] [--position bottom|center|top] [--animation none|fade|pop]
          [--font "Bebas Neue"] [--size N] [--color white] [--highlight "#FFD166"] [--box "rgba(0,0,0,0.6)"|none] [--uppercase]

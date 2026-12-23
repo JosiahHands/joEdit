@@ -41,21 +41,39 @@ These are examples of the method, not presets: take yours from the story's own p
 | | |
 |---|---|
 | the film's three colours, `look.palette` | in film.json: in the stills' prompts, the type, plain cards, and your drawings (`info.brand`) |
-| one grade over all the footage, `look.lut` (a `.cube`), and `look.grain` | in film.json: on filmed and generated pictures, never on type, cards or drawings. A shot with its own `fx` gets that in place of the `lut`: name both, `{"effect": "grade,lut", "lut": "film.cube"}` |
-| named looks, `--strength` 0 to 1 | `picture grade`, `video grade`, `"look"` in a movie |
-| your own or a colourist's `.cube` | `fx apply --effect lut --lut look.cube` |
+| one grade over all the footage, `look.grade`; `look.lut` (a `.cube`, after it) and `look.grain` | in film.json: on filmed and generated pictures, never on type, cards or drawings. `"film-print"`, or settings: `{"name": "film-portrait", "strength": 0.7, "exposure": 0.2, "palette": "film"}` |
+| a correction for one shot | its `fx`, which comes on top of the film's grade (and over any type in that shot): `{"effect": "grade", "set": {"grade.saturation": 0.9}}` |
+| named looks, `--strength` 0 to 1 | `picture grade`, `video grade`, `"look"` in a movie, with all its settings in `joedit guide movie` |
+| your own or a colourist's `.cube` | `--look look.cube` in `picture grade` and `video grade`; `"look": "look.cube"` in a movie |
 | exact numbers: exposure, contrast, saturation, tint | `fx apply --effect grade --set "grade.saturation=0.9"` (`fx list` has them all) |
 | duotone, black and white, tint | `fx`: for a chapter, a memory, a cover |
 | grain, halation, vignette | on the footage, below what anyone would notice: grain 0.04 to 0.08 |
 
-CONFIRM: named film looks (`picture grade`, `video grade`, `"look"`): film.json has only `look.lut` and `look.grain` so far.
+| Look | Like |
+|---|---|
+| `film-print` | a cinema print: deep, rich, creamy whites, a touch of red round the lights |
+| `film-portrait` | soft negative film: low contrast, kind to skin, daylight |
+| `film-night` | tungsten film at night: cool shadows, lamps that glow red at the edge |
+| `film-slide` | slide film: clean, saturated, deep blacks |
+| `film-silver` | black and white film: long greys, soft highlights |
+| `film-faded` | an old print: milky blacks, warm paper |
+| `cinematic` | gentle contrast, cool shadows, warm light |
+| `teal-orange` | the blockbuster: teal shadows, orange skin and lamps |
+| `bleach` | silver left in: hard and nearly colourless |
+| `noir` | hard black and white |
+| `vintage` | faded blacks, yellowed whites |
+| `vivid` | strong, clean colour |
+| `warm`, `cool` | an hour later in the day; an overcast morning |
+
+They work on light, before it becomes a picture, as film does, so highlights roll off instead of clipping. Start at a `strength` of 0.5 to 0.8. **`"palette": "film"`** leans the shadows to the film's own `ground` and the highlights to its `light`, a quick way to tie shots from different sources together
+(in a movie, give the colours: `"palette": {"shadows": "#14202B", "highlights": "#F2B46A"}`).
 
 ## Where colour goes wrong
 | You notice | Try |
 |---|---|
 | everything is teal and orange | choose a light source instead of a look |
 | shots from different films | match exposure and white first; the look can't fix it |
-| banding in a dark sky | a little grain; export 10-bit (`joedit guide movie`) |
+| banding in a dark sky | a little grain; export with `--codec hevc10` (`joedit movie render`) |
 | muddy | raise the light, not the saturation; give the ground one clear hue |
 | the picture is too busy behind the title | darken that side of the frame a little, fading to nothing by the middle, instead of a box behind the words |
 | the title looks grey | take the ink from the shot's own highlight, and check nothing is graded over it |
