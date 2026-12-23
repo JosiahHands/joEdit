@@ -237,6 +237,22 @@ fn a_line_makes_its_shot_longer_and_runs_over_the_cuts() {
 // ---------- stills, shoot and pick ----------
 
 #[test]
+fn a_still_names_each_person_and_picture_once() {
+    let mut film = bakery();
+    film["cast"] = json!({ "ines": "a woman of sixty", "baker": "a man in an apron" });
+    film["shots"][2]["cast"] = json!(["ines", "baker"]);
+    film["shots"][2]["see"] = json!("Ines opens the door");
+    let folder = film_folder("film-names", &film);
+    film::stills(&folder, &["door".into()], 1, &studio()).unwrap();
+    let made = state(&folder);
+    let prompt = made["shots"]["door"]["stills"][0]["prompt"].as_str().unwrap();
+    for part in ["Ines is the one in image 1: a woman of sixty.", "The baker is the one in image 2: a man in an apron.", "The place is a brick street."] {
+        assert!(prompt.contains(part), "{part} is missing: {prompt}");
+    }
+    assert_eq!(prompt.matches("image 1").count(), 1, "two mentions split the picture in two: {prompt}");
+}
+
+#[test]
 fn stills_wait_for_the_place_and_follow_the_plan() {
     let folder = film_folder("film-stills", &bakery());
     let engines = studio();
@@ -259,7 +275,7 @@ fn stills_wait_for_the_place_and_follow_the_plan() {
     let made = state(&folder);
     assert_eq!(made["shots"]["fire"]["stills"][0]["refs"], json!(["stills/slap-2.png"]), "the approved still shows the place");
     let prompt = made["shots"]["fire"]["stills"][0]["prompt"].as_str().unwrap();
-    for part in ["35mm film photograph", "Loaves swell in the oven", "a narrow bakery kitchen", "one warm lamp", "Image 1 shows the kitchen", "Without logos"] {
+    for part in ["35mm film photograph", "Loaves swell in the oven", "a narrow bakery kitchen", "one warm lamp", "The place is the one in image 1: a narrow", "Without logos"] {
         assert!(prompt.contains(part), "{part} is missing: {prompt}");
     }
     assert!(!prompt.contains('#'), "colors are words, or a model paints the code: {prompt}");
