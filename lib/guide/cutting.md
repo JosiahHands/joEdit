@@ -50,8 +50,8 @@ a style; six is a demo reel.
 Ground that dries, a room that lights up, winter turning to spring: a change like that is a strong turn, and a video model will rarely time it for you. Make it from two clips of one frame.
 1. The first state as a still. The second as an edit of it (`picture edit --mask`, with only the changing part white), so everything else stays where it was.
 2. Animate both, and say what must not change: "the round patch of dry stone does not change and stays empty".
-3. Go from one to the other with a transition: `dissolve`, or one with a shape that grows (`circleopen`). In the same framing it looks as if the place itself changes. For a shape and a moment of your own, write the transition: `joedit fx transition wet.mp4 dry.mp4 turn.mp4 --name ring.glsl` makes one clip, which goes in the shot as its `video`
-   (`joedit guide fx`).
+3. Go from one to the other with a transition: `dissolve`, or one with a shape that grows (`circleopen`). In the same framing it looks as if the place itself changes. For a shape of your own, write it: `"cut": {"type": "ring.glsl", "duration": 1}`
+   (`joedit guide fx` shows how).
 
 The hook's frame once more, with one thing different, says it without a word. The plan check will ask about it: `"allow": {"same-framing": "the hook's frame, now dry"}`.
 

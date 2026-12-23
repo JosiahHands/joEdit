@@ -58,6 +58,8 @@ Editing, type, drawings, mixing, looks and effects run on any recent Mac with Ap
 | a 5 s clip from words | 104 | 107 |
 | a line in the expressive voice | 6 to 14 | 6 |
 | a sound effect | 26 to 32 | 20 |
+| cutting a 16 s ad from its clips: graded, titled, mixed | 3 | not measured |
+| a 3D product shot, each 1920x1080 frame | 2 to 6 | not measured |
 | models for all of it | about 60 GB | about 95 GB |
 
 ## What's inside

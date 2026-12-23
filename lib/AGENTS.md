@@ -149,7 +149,7 @@ A 16 second ad, from the one sentence "make an ad for my bakery that opens at 5a
 | `cues` | sounds, timed from the start of the shot: `{"sound": "words or a file", "at": 0.3, "volume": 1}` |
 | `events` | what must happen, checked in the finished film: `{"id": "off", "at": 1.2, "expect": "darker"}` (or brighter, changes, moves, still, sound; `region` for a part of the frame). A cue can sound `"at": "off+0.1"` |
 | `text` | words on screen: `{"words", "place", "at", "duration", "size", "weight", "color"}`, or a list of them. `place` is `lower third`, `upper third`, `center`, `left`, `top right` ..., or `[x, y]`, the top left corner as parts of the frame, to stack a big line over a small one |
-| `cut` | how we enter: `cut` (default), `on action`, `match`, `dissolve`, `push`, `whip`, `dip`, or any transition as `{"type", "duration"}` |
+| `cut` | how we enter: `cut` (default), `on action`, `match`, `dissolve`, `push`, `whip`, `dip`, or any transition, or your own `.glsl`, as `{"type", "duration"}` |
 | `duration`, `hold` | seconds; stillness you mean, before a payoff (so the checks know it is on purpose). A `line` can lengthen a shot |
 | `prompt` | used exactly as written, in place of the prompt joEdit builds: `"..."` for the still, or `{"still", "clip"}`. Words after `Sound:` at the end of `clip` become the shot's own sound |
 | `speaks` | the `line` is said on camera, by the first name in `cast` (with a real person's `picture`, say who agreed in `consent` beside it) |

@@ -21,7 +21,7 @@
 | searching and naming sounds; who speaks when | `sounds`; `speakers` |
 | splitting music into vocals, drums, bass and other | `stems` |
 | bigger pictures and video; smoother or slower motion | `upscaler` (Real-ESRGAN); `interpolator` (RIFE) |
-| 3D | Blender (`doctor` says how to install it), and `3d`: a starter set of models, surfaces, skies and people (400 MB); one more by name, `3d:sofa_02,marble_01` (`joedit 3d assets <words>` finds them) |
+| 3D | Blender (`doctor` says how to install it), and `3d`: a starter set of models, surfaces, skies and people (390 MB); one more by name, `3d:sofa_02,marble_01` (`joedit 3d assets <words>` finds them) |
 | HTML pages as video; 3D in those pages | Chrome, or `browser`; `three` |
 | a live window to try effects in, for a person (`fx preview`) | `raylib` |
 
@@ -31,7 +31,7 @@
 - Models whose licence has conditions print their terms and wait for `--accept-licence`. Show the terms to the user: it is their agreement.
 - Models bring the add-on that runs them: `onnxruntime`, or `audio` (audio.cpp, for `sfx`, `stable-audio`, `expressive` and `talk`; there is none for Linux on ARM). Add-ons live in `libs/` (`ffmpeg`, `onnxruntime`, `audio`, `raylib`, `three`), models in `.models/`, assets in `.assets/`, packs in `.packs/`.
 
-**Updating:** `joedit update` gets the newest release, keeps your add-ons, models, assets and packs, and runs `setup`. `--check` only looks; `joedit --version` prints `joEdit X.Y.Z`. A joEdit that another program
+**Updating:** `joedit update` gets the newest release, checks it against the release's checksums, keeps your add-ons, models, assets and packs, and runs `setup`. `--check` only looks; `joedit --version` prints `joEdit X.Y.Z`. A joEdit that another program
 installed at one version has a `managed-by.json` beside it, and `update` then names that program's own update command.
 
 ## Windows, Linux and macOS
@@ -39,7 +39,7 @@ Everything works the same on all three; `doctor` gives each fix for this system.
 - **Windows:** `.\joedit ...` in PowerShell, `joedit ...` in cmd. Paths with `C:\`, spaces or quotes are fine, and so are JSON files saved with a byte-order mark. Packs need `uv` (`winget install astral-sh.uv`) and use an NVIDIA GPU
   through CUDA when there is one. On GPUs under 20 GB, `picture generate` uses 4-bit weights (made from the full model in its first run) and keeps only the part at work on the GPU; about 5 GB waits in main memory. `song` uses ACE-Step's settings for the GPU's memory (what waits in main memory, which
   language model) and runs its language model on PyTorch. Both report `seconds` and `vramGb` (peak GPU memory). Blender and Chrome or Edge are found in their usual folders.
-- **Linux:** films, looks, effects and `parallax` need a Vulkan driver and no display, so they run on a server too. Without a graphics card, Mesa's software driver draws the same pictures, slowly (`apt install mesa-vulkan-drivers`).
+- **Linux:** the picture of a film, looks, effects and `parallax` need a Vulkan driver and no display, so they run on a server too. Without a graphics card, Mesa's software driver draws the same pictures, slowly (`apt install mesa-vulkan-drivers`).
 - **Which chip does what:** films, looks and effects are drawn on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can, and the processor when they can't;
   `JOEDIT_AI_CPU=1` keeps the first five on the processor. The other models run on the processor.
 
