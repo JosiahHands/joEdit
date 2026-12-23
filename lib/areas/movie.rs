@@ -2533,8 +2533,8 @@ impl<'a> Stage<'a> {
 
 // ---------- A part of the film ----------
 
-// Compose part n of the film and encode it.
-fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, output: &str, ctx: &Ctx) -> Result<()> {
+// Compose part n of the film and encode it. ahead: how many frames are on their way back from the graphics chip at once.
+fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, output: &str, ahead: usize, ctx: &Ctx) -> Result<()> {
     let frames = plan.part(n);
     let count = frames.end - frames.start;
     let (done, to_encode) = mpsc::sync_channel::<Vec<u8>>(3);
@@ -2545,8 +2545,7 @@ fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, outpu
         let failed = &failed;
         let encoder = threads.spawn(move || write_frames(&args, count, to_encode, spare_out, failed));
         let drawn = (|| -> Result<()> {
-            // One frame on its way is enough: several parts draw at once, and more would only hold more memory.
-            let mut reader = Reader::new(ctx.width, ctx.height, &Format::video(ctx.codec.packing(), Colour::VIDEO), 1)?;
+            let mut reader = Reader::new(ctx.width, ctx.height, &Format::video(ctx.codec.packing(), Colour::VIDEO), ahead)?;
             let film_length = plan.total as f64 / ctx.fps;
             let mut stages: HashMap<usize, Stage> = HashMap::new();
             let mut crossings: HashMap<usize, Crossing> = HashMap::new();
@@ -2652,8 +2651,12 @@ fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &Cap
     if cached > 0 {
         job_progress(&format!("movie: {cached}/{count} scenes ready"));
     }
+    // Parts made together keep the chip busy with one frame each. One on its own waits for the chip less with three, and
+    // more than it needs would only hold memory.
+    let at_once = parts_at_once().min(wanted.len());
+    let ahead = if at_once > 1 { 1 } else { 3 };
     std::thread::scope(|scope| -> Result<()> {
-        for _ in 0..parts_at_once().min(wanted.len()) {
+        for _ in 0..at_once {
             // A big stack, like the main thread's: text is laid out here.
             std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, || {
                 while let Some((n, file)) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -2662,7 +2665,7 @@ fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &Cap
                     }
                     // Encoded under a temporary name first, so an interrupted render leaves no broken file in the cache.
                     let partial = ctx.temp_file(&format!("part-{n}.{}", ctx.codec.extension()));
-                    let made = render_part(movie, *n, plan, words, &partial, ctx).and_then(|()| move_file(&partial, file));
+                    let made = render_part(movie, *n, plan, words, &partial, ahead, ctx).and_then(|()| move_file(&partial, file));
                     if let Err(error) = made {
                         // The first scene that failed is the one to tell about.
                         let mut trouble = trouble.lock().unwrap_or_else(PoisonError::into_inner);
