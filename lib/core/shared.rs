@@ -400,7 +400,7 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
     let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
     all.extend(bt709(args));
-    run_with("ffmpeg", &all, &[], cwd).map(|_| ())
+    run_with("ffmpeg", &reading_alpha(&all), &[], cwd).map(|_| ())
 }
 
 const VIDEO_FILES: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
@@ -467,23 +467,49 @@ pub fn bt709<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     args
 }
 
-// HDR inputs found by probing, remembered per file (and its size and time), so a command that runs ffmpeg many
-// times probes each input once.
-static HDR_FILES: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+/// ffmpeg arguments that also read the transparency of VP8 and VP9 files (see `Stream::alpha_decoder`): the decoder
+/// that can is named in front of each input that needs it. `ffmpeg` and `read_frames` do this themselves; a command
+/// that starts FFMPEG on its own goes through here.
+pub fn reading_alpha<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for (at, arg) in args.iter().map(AsRef::as_ref).enumerate() {
+        if arg == "-i"
+            && let Some(input) = args.get(at + 1).map(AsRef::as_ref).filter(|input| has_extension(input, &["webm", "mkv"]))
+            && let Some(decoder) = video_facts(input).alpha_decoder
+        {
+            all.extend(strings!["-c:v", decoder]);
+        }
+        all.push(arg.to_string());
+    }
+    all
+}
+
+// What ffmpeg has to be told about an input, found by probing and remembered per file (and its size and time), so a
+// command that runs ffmpeg many times probes each input once.
+#[derive(Debug, Clone, Copy, Default)]
+struct VideoFacts {
+    hdr: bool,
+    alpha_decoder: Option<&'static str>,
+}
+static VIDEO_FACTS: LazyLock<Mutex<HashMap<String, VideoFacts>>> = LazyLock::new(Default::default);
 
 /// True if a file's (first) video is HDR (see `Stream::is_hdr`). Pictures, sounds and unreadable files are not.
 pub fn is_hdr_file(path: &str) -> bool {
-    let Ok(meta) = fs::metadata(path) else { return false };
+    video_facts(path).hdr
+}
+
+fn video_facts(path: &str) -> VideoFacts {
+    let Ok(meta) = fs::metadata(path) else { return VideoFacts::default() };
     if !meta.is_file() || has_extension(path, &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "txt", "json", "srt", "vtt", "ass", "cube"]) {
-        return false;
+        return VideoFacts::default();
     }
     let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
     let key = format!("{path}|{}|{modified}", meta.len());
-    if let Some(found) = HDR_FILES.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(found) = VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return *found;
     }
-    let found = probe(path).ok().and_then(|p| p.video().map(Stream::is_hdr)).unwrap_or(false);
-    HDR_FILES.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found);
+    let found = probe(path).ok().and_then(|p| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder() })).unwrap_or_default();
+    VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found);
     found
 }
 
@@ -909,6 +935,22 @@ impl Stream {
         rate > 0.0 && average > 0.0 && (rate - average).abs() / rate > 0.01
     }
 
+    /// True if the picture has see-through parts (or can have them): yuva420p, rgba, gbrap, ya8 ...
+    pub fn has_alpha(&self) -> bool {
+        let format = self.pix_fmt.as_deref().unwrap_or("");
+        ["yuva", "gbrap", "ya", "rgba", "bgra", "argb", "abgr"].iter().any(|start| format.starts_with(start))
+    }
+
+    /// The decoder that reads this video's transparency, when ffmpeg's own does not: VP8 and VP9 keep it beside the
+    /// picture, and only libvpx reads that.
+    pub fn alpha_decoder(&self) -> Option<&'static str> {
+        match self.codec_name.as_str() {
+            "vp8" if self.has_alpha() => Some("libvpx"),
+            "vp9" if self.has_alpha() => Some("libvpx-vp9"),
+            _ => None,
+        }
+    }
+
     /// True for HDR video (PQ or HLG light): it needs `HDR_TO_SDR` before anything shows it as SDR.
     pub fn is_hdr(&self) -> bool {
         matches!(self.color_transfer.as_deref(), Some("smpte2084" | "arib-std-b67"))
@@ -947,10 +989,13 @@ pub fn probe(input: &str) -> Result<Probe> {
             .unwrap_or(0);
         let sideways = rotation.abs() % 180 == 90;
         let (width, height) = (s["width"].as_u64().unwrap_or(0) as u32, s["height"].as_u64().unwrap_or(0) as u32);
+        // See-through VP8 and VP9: ffprobe says yuv420p, and only the file's alpha_mode tells (see alpha_decoder).
+        let beside = s["tags"].as_object().is_some_and(|tags| tags.iter().any(|(name, value)| name.eq_ignore_ascii_case("alpha_mode") && value == "1"));
+        let pix_fmt = text(&s["pix_fmt"]).map(|format| if beside && format.starts_with("yuv4") { format.replacen("yuv", "yuva", 1) } else { format });
         streams.push(Stream {
             index: s["index"].as_u64().unwrap_or(0) as u32,
             codec_name: text(&s["codec_name"]).unwrap_or_default(),
-            pix_fmt: if codec_type == "video" { text(&s["pix_fmt"]) } else { None },
+            pix_fmt: pix_fmt.filter(|_| codec_type == "video"),
             width: if sideways { height } else { width },
             height: if sideways { width } else { height },
             rotation,
@@ -1077,7 +1122,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     args.extend(strings!["-f", "rawvideo", "-"]);
     let (messages, stderr) = Messages::new()?;
     let mut command = Process::new(FFMPEG.as_str());
-    command.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
+    command.args(reading_alpha(&args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
     let mut child = spawn_safely(&mut command).map_err(|error| not_installed("ffmpeg", error))?;
     let stdout = child.stdout.take().context("ffmpeg gave no output")?;
     let limit = options.count.filter(|c| *c != 0).map(u64::from);
@@ -3584,7 +3629,7 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
 /// What must be accepted before a model with licence conditions is installed: (name, the conditions in short).
 /// `joedit install <name>` prints them and stops until --accept-licence is given; the acceptance is kept in
 /// .models/licences.json.
-const LICENCE_CONDITIONS: &[(&str, &str)] = &[(
+pub const LICENCE_CONDITIONS: &[(&str, &str)] = &[(
     "stable-audio",
     "Stable Audio 3 is under the Stability AI Community License (https://stability.ai/license). In short: \
      commercial use is free while you and your affiliates earn under US$1M a year (above that you need an enterprise licence); \
@@ -3593,11 +3638,9 @@ const LICENCE_CONDITIONS: &[(&str, &str)] = &[(
      The sfx model (Apache-2.0) does the same job without conditions, slower.",
 )];
 
-// Stop until the conditions of a model were accepted (now, or in an earlier install).
-fn check_licence(name: &str, accepted: bool) -> Result<()> {
-    let Some((_, conditions)) = LICENCE_CONDITIONS.iter().find(|(n, _)| *n == name) else { return Ok(()) };
-    let file = MODELS.join("licences.json");
-    let mut record = if file.exists() { read_json(&path_string(&file))? } else { json!({}) };
+/// Stop until the conditions of a model were accepted: now, or earlier (written in the `file`).
+pub fn check_licence(name: &str, conditions: &str, accepted: bool, file: &Path) -> Result<()> {
+    let mut record = if file.exists() { read_json(&path_string(file))? } else { json!({}) };
     if !record[name].is_null() {
         return Ok(());
     }
@@ -3605,7 +3648,9 @@ fn check_licence(name: &str, accepted: bool) -> Result<()> {
         bail!("{conditions}\nTo accept these conditions and install it: {CLI} install {name} --accept-licence");
     }
     record[name] = json!({ "accepted": iso_now(), "conditions": conditions });
-    fs::create_dir_all(&*MODELS)?;
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
     write_json_file(file, &record)
 }
 
@@ -3673,10 +3718,14 @@ fn download_once(url: &str, part: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Add a model to .models/ (the only step that goes online), and the add-on it runs on (onnxruntime or audio).
-pub fn install_model(name: &str) -> Result<Answer> {
+// Add a model to .models/ (the only step that goes online), and the add-on it runs on (onnxruntime or audio).
+// Nothing is downloaded before the model's licence conditions, if it has some, are accepted.
+fn install_model(name: &str, accept_licence: bool) -> Result<Answer> {
     let folder = model_folder(name)?;
     let model = &AI_MODELS[name];
+    if let Some((_, conditions)) = LICENCE_CONDITIONS.iter().find(|(n, _)| *n == name) {
+        check_licence(name, conditions, accept_licence, &MODELS.join("licences.json"))?;
+    }
     if model.engine == "audio" {
         audio_engine_here()?;
     }
@@ -3684,7 +3733,7 @@ pub fn install_model(name: &str) -> Result<Answer> {
         install_add_on(model.engine)?;
     }
     if let Some(with) = model.with {
-        install_model(with)?;
+        install_model(with, false)?; // its own conditions are asked on their own
     }
     for file in &model.files {
         let target = folder.join(file);
@@ -4135,12 +4184,11 @@ pub fn unzip(zip: &Path, folder: &Path) -> Result<()> {
 /// Install an add-on, an AI model, an asset or a pack by name.
 /// accept_licence: the user accepts the conditions of a model that has some (see LICENCE_CONDITIONS).
 pub fn install(name: &str, extra: &str, accept_licence: bool) -> Result<Answer> {
-    check_licence(name, accept_licence)?;
     if ADD_ONS.iter().any(|a| a.name == name) {
         return install_add_on(name);
     }
     if AI_MODELS.contains_key(name) {
-        return install_model(name);
+        return install_model(name, accept_licence);
     }
     if ASSET_LIST.iter().any(|a| a.name == name) {
         return install_asset(name);
@@ -4179,6 +4227,8 @@ pub struct AddOn {
     /// What needs it, for the one-line message when it is missing: "Live previews need the raylib add-on: ...".
     pub needed_by: &'static str,
     pub license: &'static str,
+    /// There is a build for this system.
+    pub supported: fn() -> bool,
     /// It is in libs/<name> and can be used.
     pub found: fn() -> bool,
     /// It is there and exactly the one this program pins (else setup brings it up to date).
@@ -4196,6 +4246,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "FFmpeg 8 (ffmpeg and ffprobe): video, sound, look, listen, movie and check, almost everything",
         needed_by: "Video and sound",
         license: "GPL-3.0-or-later (jellyfin-ffmpeg)",
+        supported: || true,
         found: || ["ffmpeg", "ffprobe"].iter().all(|name| LIBS.join("ffmpeg").join(exe_name(name)).exists()),
         current: || ffmpeg_ready(&LIBS.join("ffmpeg"), std::env::consts::OS, std::env::consts::ARCH),
         wanted: || true,
@@ -4206,6 +4257,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "ONNX Runtime 1.31 (Microsoft): runs the AI models (speech to text, voices, cutout, depth, search by meaning ...); added with any model",
         needed_by: "AI models",
         license: "MIT",
+        supported: || true,
         found: || onnxruntime_file().exists(),
         current: || {
             let (folder, os, arch) = (LIBS.join("onnxruntime"), std::env::consts::OS, std::env::consts::ARCH);
@@ -4220,6 +4272,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "audio.cpp 0.9.9: runs the sound effect, expressive voice and talking photo models on the GPU; added with any of them",
         needed_by: "Generated sounds, the expressive voice and talking photos",
         license: "Apache-2.0",
+        supported: || audiocpp_build(std::env::consts::OS, std::env::consts::ARCH).is_some(),
         found: || LIBS.join("audio").join(exe_name("audiocpp_cli")).exists(),
         current: || audiocpp_ready(&LIBS.join("audio"), std::env::consts::OS, std::env::consts::ARCH),
         wanted: || AI_MODELS.iter().any(|(name, model)| model.engine == "audio" && is_model_installed(name)),
@@ -4233,6 +4286,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "raylib 6.2: the window of the live preview (fx preview), for a person to watch",
         needed_by: "Live previews",
         license: "zlib",
+        supported: || true,
         found: || LIBS.join("raylib").join(raylib_library(platform(), arch())).exists(),
         current: || add_on_matches("raylib", &LIBS.join("raylib")),
         wanted: || false,
@@ -4243,6 +4297,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "Three.js: real-time 3D in HTML pages (graphics render and still, movie scenes with \"html\")",
         needed_by: "3D in HTML pages",
         license: "MIT",
+        supported: || true,
         found: || LIBS.join("three").join("three.module.js").exists(),
         current: || add_on_matches("three", &LIBS.join("three")),
         wanted: || false,
@@ -4265,11 +4320,11 @@ pub fn require_add_on(name: &str) -> Result<PathBuf> {
     Ok(LIBS.join(name))
 }
 
-/// Every add-on: { name, does, license, installed, current }.
+/// Every add-on: { name, does, license, supported (there is a build for this system), installed, current }.
 pub fn list_add_ons() -> Vec<Value> {
     ADD_ONS
         .iter()
-        .map(|a| json!({ "name": a.name, "does": a.does, "license": a.license, "installed": (a.found)(), "current": (a.current)() }))
+        .map(|a| json!({ "name": a.name, "does": a.does, "license": a.license, "supported": (a.supported)(), "installed": (a.found)(), "current": (a.current)() }))
         .collect()
 }
 
@@ -4390,6 +4445,9 @@ pub fn install_add_on(name: &str) -> Result<Answer> {
     if (add_on.current)() {
         return answer(json!({ "addOn": name, "installed": true, "note": "already installed" }));
     }
+    if !(add_on.supported)() {
+        bail!("There is no {name} add-on for this system ({} {}). It is only needed for: {}.", std::env::consts::OS, std::env::consts::ARCH, add_on.needed_by.to_lowercase());
+    }
     if is_source_checkout() {
         bail!("This is a source checkout: lib/libs/{name} comes with the source (ffmpeg and onnxruntime: `cargo build --release` fetches them). It is never downloaded here.");
     }
@@ -4456,6 +4514,8 @@ pub fn setup_folder() -> Result<Answer> {
         let found = (add_on.found)();
         let state = if (add_on.current)() {
             "ready"
+        } else if !(add_on.supported)() {
+            "not made for this system"
         } else if !found && !(add_on.wanted)() {
             "not installed"
         } else if is_source_checkout() {

@@ -204,11 +204,14 @@ class StepReport:
 
 
 def model_size(width, height):
-    """The size the model draws at: blocks of 16 pixels, at least 256 on the short side and at most MOST_PIXELS in all.
-    The shape stays the same, so joEdit only resizes and trims it to the exact size asked for."""
+    """The size the model draws at: blocks of 16 pixels, at least 256 on the short side and at most MOST_PIXELS in all
+    (give or take the last block). The shape stays the same, so joEdit only resizes and trims it to the exact size asked
+    for; a strip too long for both is made shorter, and joEdit trims more."""
+    longest = MOST_PIXELS / 256**2  # how many times the short side the long one can be
+    width, height = min(width, height * longest), min(height, width * longest)
     scale = max(1.0, 256 / min(width, height))
     scale = min(scale, (MOST_PIXELS / (width * height)) ** 0.5)
-    return [max(256, -(-round(side * scale) // 16) * 16) for side in (width, height)]
+    return [-(-round(side * scale) // 16) * 16 for side in (width, height)]
 
 
 def fitted(path, pixels):

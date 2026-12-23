@@ -9,6 +9,8 @@
 # Only one model at a time is in memory when RAM is tight. The VAE works in tiles below 22 GB.
 import gc
 import os
+import shutil
+import time
 
 import numpy
 import torch
@@ -17,19 +19,32 @@ MAX_SIZE = {"full": (1280, 704), "gpu": (960, 544), "offload": (832, 480), "smal
 DISTILLED = "{0}_noise_260412/wan2.2_i2v_A14b_{0}_noise_lightx2v_4step_720p_260412-Q5_K_S.gguf"
 
 
-def saved_4bit(part):
-    """Where the 4-bit copy of a model part is kept (made the first time the "small" plan runs)."""
-    home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
-    return os.path.join(home, "fastwan-4bit", part)
-
-
 def in_4bit(kind, config, source, part, **options):
-    """A model in 4-bit numbers: made from the full one the first time, then read from the saved copy."""
-    if not os.path.exists(saved_4bit(part)):
+    """A model in 4-bit numbers: made from the full one the first time the "small" plan runs, then read from the saved copy.
+    The copy's name says what it was made of: the model's revision (the name of its folder) and the kind of 4-bit numbers."""
+    home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
+    folder = os.path.join(home, "fastwan-4bit")
+    name = f"{part}-nf4-bfloat16-{os.path.basename(os.path.normpath(source))[:12]}"
+    saved, unfinished = os.path.join(folder, name), os.path.join(folder, "unfinished")
+    if not os.path.exists(saved):
+        shutil.rmtree(unfinished, ignore_errors=True)
         config = config(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
-        kind.from_pretrained(source, subfolder=part, quantization_config=config, **options).save_pretrained(saved_4bit(part))
+        kind.from_pretrained(source, subfolder=part, quantization_config=config, **options).save_pretrained(unfinished)
         gc.collect()
-    return kind.from_pretrained(saved_4bit(part), **options)
+        rename(unfinished, saved)  # only a whole copy gets the name
+        for old in os.listdir(folder):  # copies of an earlier revision, and joEdit 3's, which were named after the part alone
+            if old != name and (old == part or old.startswith(f"{part}-")):
+                shutil.rmtree(os.path.join(folder, old), ignore_errors=True)
+    return kind.from_pretrained(saved, **options)
+
+
+def rename(old, new):
+    for _ in range(50):  # Windows refuses while a virus scanner is still reading the new files
+        try:
+            return os.rename(old, new)
+        except PermissionError:
+            time.sleep(0.2)
+    os.rename(old, new)
 
 
 def packed_weights(file):

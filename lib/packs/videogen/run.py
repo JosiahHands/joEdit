@@ -119,9 +119,28 @@ def load():
         import wan_torch as engines
     # On a Mac the text model is a repo of its own; the full FastWan repo has it inside.
     places = {"wan-5b": folder_of(MODELS["wan-5b"][0]), "text": folder_of(MODELS["wan-5b"][-1]), "tiny": TINY_FILE}
-    if is_installed("wan-14b"):
-        places["wan-14b"], places["distilled"] = (folder_of(source) for source in MODELS["wan-14b"])
     return {"engine": engines.Engine(places), "words": {}}
+
+
+def find_14b(places):
+    """Add the 14B model's folders once it is installed. Every job looks: it can be installed while a worker runs."""
+    if "wan-14b" not in places and is_installed("wan-14b"):
+        places["wan-14b"], places["distilled"] = (folder_of(source) for source in MODELS["wan-14b"])
+
+
+KEPT_PROMPTS = 24  # 8 MB each; the longest clip has 12
+
+
+def read_prompts(engine, known, prompts, progress):
+    """The numbers of every prompt, into known: read now, or kept from an earlier job (the ones used last are kept)."""
+    for prompt in dict.fromkeys(prompts):  # (all before the video model starts, so the text model is loaded once at most)
+        words = known.pop(prompt, None)
+        if words is None:
+            progress(phase="reading the prompt")
+            words = engine.words(prompt)
+        known[prompt] = words
+    for old in list(known)[:-KEPT_PROMPTS]:
+        del known[old]
 
 
 # ---------- How a clip is made ----------
@@ -189,12 +208,16 @@ DRAFT = {"wan-5b": (832, 480), "wan-14b": (512, 288)}
 
 
 def render_size(most, width, height):
-    """The size to render: the one asked for, made smaller (same shape) when it is bigger than this computer renders well.
-    The models work in blocks of 32 pixels."""
+    """The size to render: the shape asked for, with at least 256 pixels on the short side and no more pixels in all than
+    this computer renders well, in blocks of 32 (as the models work). A strip too long for both is made shorter: joEdit
+    enlarges what comes out until it fills the size asked for, and trims the rest."""
     if not width or not height:
         width, height = most
-    scale = min(1.0, math.sqrt(most[0] * most[1] / (width * height)))
-    return max(256, round(width * scale / 32) * 32), max(256, round(height * scale / 32) * 32)
+    pixels = most[0] * most[1]
+    longest = pixels / 256**2  # how many times the short side the long one can be
+    width, height = min(width, height * longest), min(height, width * longest)
+    scale = min(max(1.0, 256 / min(width, height)), math.sqrt(pixels / (width * height)))
+    return round(width * scale / 32) * 32, round(height * scale / 32) * 32
 
 
 def picture(path, width, height):
@@ -216,6 +239,7 @@ def make(models, args, progress):
     seed = args.seed if args.seed >= 0 else random.randint(0, 2**31 - 1)
     if not 0.5 <= args.seconds <= 60:
         raise SystemExit("--seconds is 0.5 to 60.")
+    find_14b(engine.places)
     model = args.model
     if model == "auto":
         model = "wan-14b" if args.image and "wan-14b" in engine.places else "wan-5b"
@@ -232,10 +256,7 @@ def make(models, args, progress):
     pieces = math.ceil(args.seconds / PIECE_SECONDS - 1e-9)
     frames = max(1, round(args.seconds / pieces * fps / 4)) * 4 + 1  # the models make 4n + 1 frames
     prompts = [prompts[min(k, len(prompts) - 1)] for k in range(pieces)]
-    for prompt in dict.fromkeys(prompts):  # (every prompt first, so the text model is loaded once at most)
-        if prompt not in models["words"]:
-            progress(phase="reading the prompt")
-            models["words"][prompt] = engine.words(prompt)
+    read_prompts(engine, models["words"], prompts, progress)
 
     os.makedirs(args.folder, exist_ok=True)
     start = picture(args.image, width, height) if args.image else None

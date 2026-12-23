@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use joedit::core::shared::{
-    ASSETS, VERSION, add_on_matches, arch, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
+    ASSETS, VERSION, add_on_matches, arch, audiocpp_build, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
     sha256_of, unpack_archive, unpack_asset_zip,
 };
 use std::fs;
@@ -796,19 +796,9 @@ fn a_cancelled_pack_job_leaves_no_temporary_files_or_answers() {
 
 #[test]
 fn the_image_pack_keeps_small_pictures_whole_and_stops_at_the_next_step_when_cancelled() {
-    // Tried, not only looked for: on Windows, python3.exe can be a shortcut to the Microsoft Store that runs nothing.
-    let runs = |program: &&str| std::process::Command::new(program).args(["-c", "print(1)"]).output().is_ok_and(|o| o.status.success());
-    let system = ["python3", "python"].into_iter().find(runs).map(String::from);
-    let Some(python) = any_python().or(system) else { return skip("no Python") };
-    // run.py's own helpers, without its AI libraries (they load only when a picture is made).
     let script = format!(
-        r#"import importlib.util, os, sys
-sys.argv = ["run.py"]
-spec = importlib.util.spec_from_file_location("image_run", {run})
-run = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(run)
-import joedit_pack
-print("sizes", run.model_size(200, 136), run.model_size(1024, 1024), run.model_size(1000, 250))
+        r#"print("sizes", run.model_size(200, 136), run.model_size(1024, 1024), run.model_size(1000, 250), run.model_size(3840, 2160))
+print("strips", run.model_size(8192, 64), run.model_size(64, 4096))
 steps = run.StepReport()
 cancel = {cancel}
 open(cancel, "w").close()
@@ -819,15 +809,145 @@ try:
 except joedit_pack.Cancelled:
     print("stopped at step", steps.done)
 "#,
-        run = quoted(&path(&lib().join("packs").join("image").join("run.py"))),
         cancel = quoted(&file("image-step.cancel")),
     );
-    fs::write(file("image-helpers.py"), script).unwrap();
-    let output = std::process::Command::new(&python).arg(file("image-helpers.py")).output().unwrap();
-    let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    let Some(said) = pack_helpers("image", &script) else { return };
     // 200x136 keeps its shape (scaled by the same factor on both sides), instead of a 256x256 square cropped to 47%.
-    assert!(said.contains("sizes [384, 256] [1024, 1024] [1024, 256]"), "{said}");
+    assert!(said.contains("sizes [384, 256] [1024, 1024] [1024, 256] [1936, 1088]"), "{said}");
+    // A strip is drawn as long as the most pixels allow (1920x1088 in all), not 11568x256.
+    assert!(said.contains("strips [8160, 256] [256, 8160]"), "{said}");
     assert!(said.contains("stopped at step 1"), "{said}");
+}
+
+#[test]
+fn the_videogen_pack_keeps_to_its_pixels_sees_new_models_and_lets_go_of_old_prompts_and_files() {
+    let script = r#"budget = lambda most, width, height: "%dx%d" % run.render_size(most, width, height)
+print("sizes", budget((1280, 704), 1280, 720), budget((832, 480), 720, 1280), budget((832, 480), 0, 0), budget((1280, 704), 256, 272))
+print("strips", budget((1280, 704), 8192, 64), budget((832, 480), 64, 8192), budget((512, 288), 1920, 800))
+
+# The 14B model is installed while the worker runs: the next job has it.
+places = {"wan-5b": "here"}
+def missing(source):
+    raise FileNotFoundError(source)
+run.folder_of = missing
+run.find_14b(places)
+print("before", sorted(places))
+run.folder_of = lambda source: source[0]
+run.find_14b(places)
+print("after", sorted(places), places["distilled"] == run.DISTILLED_14B[0])
+
+class Reader:
+    read = []
+    def words(self, prompt):
+        self.read.append(prompt)
+        return prompt.upper()
+known, engine, quiet = {}, Reader(), lambda **_: None
+for n in range(40):
+    run.read_prompts(engine, known, ["always", f"prompt {n}"], quiet)
+print("prompts", len(known), known["always"], engine.read.count("always"), len(engine.read))
+
+# A model file closes when nobody holds it.
+import gc, json, struct, wan_mlx
+with open(FILE, "wb") as file:
+    head = json.dumps({"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}).encode()
+    file.write(struct.pack("<Q", len(head)) + head + struct.pack("<2f", 1, 2))
+weights = wan_mlx.Weights(FILE)
+if hasattr(os, "preadv"):
+    assert struct.unpack("<2f", weights.raw("a")) == (1, 2)
+number = weights.file.fileno()
+del weights
+gc.collect()
+try:
+    os.fstat(number)
+    print("left open")
+except OSError:
+    print("closed")
+"#;
+    // numpy, MLX and PyTorch are stand-ins: none of this calculates anything.
+    let script = format!("from unittest.mock import MagicMock\nfor name in ('numpy', 'mlx', 'mlx.core'):\n    sys.modules[name] = MagicMock()\nFILE = {}\n{script}", quoted(&file("tiny.safetensors")));
+    let Some(said) = pack_helpers("videogen", &script) else { return };
+    assert!(said.contains("sizes 1280x704 480x832 832x480 256x256"), "{said}");
+    assert!(said.contains("strips 3520x256 256x1568 576x256"), "{said}"); // (never more pixels than 1280x704, 832x480 and 512x288)
+    assert!(said.contains("before ['wan-5b']"), "{said}");
+    assert!(said.contains("after ['distilled', 'wan-14b', 'wan-5b'] True"), "{said}");
+    assert!(said.contains("prompts 24 ALWAYS 1 41"), "{said}"); // (the prompt every job uses is read once and kept)
+    assert!(said.contains("closed"), "{said}");
+}
+
+#[test]
+fn the_videogen_packs_4bit_copy_is_whole_and_of_this_revision() {
+    // A stand-in model: "loading" says which folder it came from, and saving can stop half way.
+    let script = r#"from unittest.mock import MagicMock
+sys.modules["numpy"] = sys.modules["torch"] = MagicMock()
+import shutil, wan_torch
+shutil.rmtree(HOME, ignore_errors=True)
+os.environ["HF_HOME"] = HOME
+copies = os.path.join(HOME, "fastwan-4bit")
+
+class Model:
+    stop = False
+    def __init__(self, made_of):
+        self.made_of = made_of
+    @classmethod
+    def from_pretrained(cls, folder, subfolder=None, **options):
+        if subfolder:
+            return cls(os.path.basename(folder))
+        with open(os.path.join(folder, "weights")) as file:
+            return cls(file.read())
+    def save_pretrained(self, folder):
+        os.makedirs(folder)
+        with open(os.path.join(folder, "weights"), "w") as file:
+            file.write("half" if self.stop else self.made_of)
+        if self.stop:
+            raise KeyboardInterrupt
+
+get = lambda revision: wan_torch.in_4bit(Model, MagicMock(), os.path.join(HOME, "snapshots", revision), "transformer").made_of
+Model("joEdit 3").save_pretrained(os.path.join(copies, "transformer"))
+Model("words").save_pretrained(os.path.join(copies, "text_encoder-nf4-bfloat16-one"))
+Model.stop = True
+try:
+    get("one")
+except KeyboardInterrupt:
+    print("stopped half way")
+Model.stop = False
+print("whole:", get("one"))
+print("again:", get("one"), "new revision:", get("two"))
+print("kept:", sorted(os.listdir(copies)))
+"#;
+    let script = format!("HOME = {}\n{script}", quoted(&file("4bit")));
+    let Some(said) = pack_helpers("videogen", &script) else { return };
+    assert!(said.contains("stopped half way") && said.contains("whole: one"), "{said}");
+    assert!(said.contains("again: one new revision: two"), "{said}");
+    assert!(said.contains("kept: ['text_encoder-nf4-bfloat16-one', 'transformer-nf4-bfloat16-two']"), "{said}");
+}
+
+// Run a script with a pack's run.py loaded as `run`, without the pack's AI libraries (they load only when it works), so
+// any Python will do. Answers what it printed, or None (the test is skipped) when there is no Python.
+fn pack_helpers(pack: &str, script: &str) -> Option<String> {
+    // Tried, not only looked for: on Windows, python3.exe can be a shortcut to the Microsoft Store that runs nothing.
+    let runs = |program: &&str| std::process::Command::new(program).args(["-c", "print(1)"]).output().is_ok_and(|o| o.status.success());
+    let system = ["python3", "python"].into_iter().find(runs).map(String::from);
+    let Some(python) = any_python().or(system) else {
+        skip("no Python");
+        return None;
+    };
+    let folder = lib().join("packs").join(pack);
+    let start = format!(
+        r#"import importlib.util, os, sys
+sys.argv = ["run.py"]
+sys.path.insert(0, {folder})
+spec = importlib.util.spec_from_file_location("pack_run", {run})
+run = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(run)
+import joedit_pack
+"#,
+        folder = quoted(&path(&folder)),
+        run = quoted(&path(&folder.join("run.py"))),
+    );
+    let name = file(&format!("{pack}-helpers-{}.py", script.len()));
+    fs::write(&name, start + script).unwrap();
+    let output = std::process::Command::new(&python).arg(&name).output().unwrap();
+    Some(String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
 }
 
 #[test]
@@ -946,13 +1066,22 @@ fn before_setup_a_release_folder_says_to_run_it_and_missing_add_ons_name_their_i
 #[test]
 fn a_source_checkout_has_every_add_on_and_never_downloads_one() {
     // lib/libs holds them (vendored, and the FFmpeg build.rs fetched): installed and the pinned ones.
+    // audio.cpp has no build for Linux arm64: there the add-on says so, and nothing offers to install it.
     let packs = ok_json(&["packs"]);
+    let here = |name: &str| name != "audio" || audiocpp_build(std::env::consts::OS, std::env::consts::ARCH).is_some();
     for add_on in packs["addOns"].as_array().unwrap() {
+        let name = add_on["name"].as_str().unwrap();
+        assert_eq!(add_on["supported"], here(name), "{add_on}");
+        if !here(name) {
+            assert!(cli(&["install", name]).stderr.contains("for this system"));
+            continue;
+        }
         assert_eq!((add_on["installed"].as_bool(), add_on["current"].as_bool()), (Some(true), Some(true)), "{add_on}");
     }
     assert!(ok(&["install", "three"]).contains("already installed"));
     let report = ok_json(&["setup"]);
-    assert!(report["addOns"].as_array().unwrap().iter().all(|a| a["state"] == "ready"), "{report}");
+    let state = |name: &str| if here(name) { "ready" } else { "not made for this system" };
+    assert!(report["addOns"].as_array().unwrap().iter().all(|a| a["state"] == state(a["name"].as_str().unwrap())), "{report}");
 }
 
 #[test]

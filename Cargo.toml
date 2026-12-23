@@ -28,6 +28,7 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sysinfo = "0.39.6"
 
 [dev-dependencies]
+half = "2.7.1" # 16-bit floats, to read gpu frames (the same version as lib/Cargo.toml)
 image = "0.25.10"
 # Colour profiles and drawing, to make test pictures (the same versions as lib/Cargo.toml).
 moxcms = "0.8.1"
