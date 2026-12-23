@@ -1,7 +1,7 @@
 //! Film: the director. It takes an agent from one sentence to a finished, reviewed film.
 //! The agent writes film.json (the idea, the look, the shots); joEdit writes state.json (prompts, seeds, takes, picks,
 //! times). `check` finds faults in the plan, `stills` and `shoot` make what is missing, `pick` approves a take, `render`
-//! compiles film.json to the engine's movie.json and renders it, `review` measures the result, `status` says what is next.
+//! compiles film.json to a movie for the movie engine (.joedit-movie.json) and renders it, `review` measures the result, `status` says what is next.
 //! Every command works with no AI model installed: a shot can be footage, a picture, a drawing (canvas), a 3D scene or
 //! a color, and a shot with no picture yet is a storyboard card that review reports.
 //! CLI:     joedit film <command> ...
@@ -396,7 +396,9 @@ pub struct Made {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Rendered {
+    pub id: String, // of this render: a review belongs to one, and its plan is kept in .joedit-cache/plan-<id>.json
     pub file: String,
+    pub stamp: String, // the file's size and time when it was written
     pub draft: bool,
     pub plan: String,
     pub length: f64,
@@ -526,6 +528,13 @@ fn level_of(code: &str) -> &'static str {
 fn fault(code: &str, shot: Option<&str>, evidence: impl Into<String>, fix: impl Into<String>) -> Fault {
     debug_assert!(FAULTS.iter().any(|(name, _, _)| *name == code), "{code} is not in FAULTS");
     Fault { code: code.into(), level: level_of(code).into(), shot: shot.map(str::to_string), at: None, path: None, evidence: evidence.into(), fix: fix.into() }
+}
+
+impl Rendered {
+    // The file is there, and is the one this render wrote.
+    fn is_whole(&self) -> bool {
+        !self.stamp.is_empty() && self.stamp == stamp_of(&self.file)
+    }
 }
 
 impl Fault {
@@ -807,15 +816,19 @@ impl Project {
 
     // What a render is made from: the plan and what each shot shows.
     fn plan_key(&self) -> String {
-        let takes: Vec<Value> = self.film.shots.iter().map(|s| json!([self.shown(&s.id, false).map(|t| &t.0.file), self.shown(&s.id, true).map(|t| &t.0.file)])).collect();
+        let shown = |shot: &Shot, clip: bool| self.shown(&shot.id, clip).map(|(take, _)| self.named(&take.file));
+        let takes: Vec<Value> = self.film.shots.iter().map(|s| json!([shown(s, false), shown(s, true)])).collect();
         // A drawing, a picture or a sound that was edited makes another film too.
         let mut files: Vec<String> = Vec::new();
         for name in names_of_files(&self.raw) {
-            if let Ok(stats) = fs::metadata(self.path(&name)) {
-                files.push(format!("{name}:{}:{}", stats.len(), modified_ms(&stats)));
-            }
+            files.push(format!("{name}:{}", stamp_of(&self.path(&name))));
         }
         fingerprint(&json!([self.raw, takes, files]))
+    }
+
+    // The plan as it was when a film was rendered.
+    fn rendered_plan(&self, id: &str) -> String {
+        self.path(&format!(".joedit-cache/plan-{id}.json"))
     }
 }
 
@@ -2169,7 +2182,7 @@ fn make_folder(file: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------- Compiling film.json to movie.json ----------
+// ---------- Compiling film.json to a movie ----------
 
 // What the GPU can do for this render (fx, 3D camera moves on stills), found out before any text is drawn.
 #[derive(Clone, Copy)]
@@ -2268,7 +2281,7 @@ impl Project {
         if let Some(captions) = film.captions.as_ref().filter(|c| **c != json!(false) && !c.is_null()) {
             let words = self.caption_words(time)?;
             if !words.is_empty() {
-                let file = "sound/words.json";
+                let file = ".joedit-cache/words.json";
                 make_folder(&self.path(file))?;
                 write_json_file(self.path(file), &json!({ "words": words }))?;
                 // Plain captions in the film's type, just inside the safe area.
@@ -2363,6 +2376,7 @@ impl Project {
                 let evidence = if stale { "the shot, or its still, changed after this clip was made".to_string() } else { format!("the clip is {} s and the shot needs {} s: its last frame is held", round(take.duration), round(need)) };
                 faults.push(fault("take-out-of-date", Some(&shot.id), evidence, format!("{CLI} film shoot {} {}", quoted(&self.folder), shot.id)));
             }
+            faults.extend(faults_in_film(shot, slot, take, from));
             return Ok(if matches!(shot.source(), Source::Scene3d(_)) { "3d" } else { "clip" });
         }
         if let Source::Continue(other) = shot.source()
@@ -2379,6 +2393,7 @@ impl Project {
             if unchosen {
                 faults.push(not_chosen(&self.folder, shot, "still", take));
             }
+            faults.extend(faults_in_film(shot, slot, take, 0.0));
             if take.recipe != "given" && take.recipe != self.still_recipe(shot) && shot.source() == Source::Generated {
                 faults.push(fault("take-out-of-date", Some(&shot.id), "the shot changed after this still was made", format!("{CLI} film stills {} {}", quoted(&self.folder), shot.id)));
             }
@@ -2429,7 +2444,7 @@ impl Project {
             return Ok(name);
         }
         self.write_brand(&self.film)?;
-        let file = self.path(".last-frame.json"); // beside film.json, so its paths start there too
+        let file = self.path(&format!(".joedit-last-{}.json", random_id(6))); // beside film.json, so its paths start there too
         let movie = json!({ "size": format!("{}x{}", time.width, time.height), "fps": time.fps, "brand": ".joedit-cache/brand.json", "scenes": [alone] });
         write_json_file(&file, &movie)?;
         let made = with_temp_dir(|temp| {
@@ -2444,6 +2459,42 @@ impl Project {
         made?;
         Ok(name)
     }
+}
+
+// What a take's own review found that must not be delivered, where the film shows it. What the film leaves out of the
+// clip (its first `from` seconds, and its end) is gone with its faults. Black is left to the film's review, which
+// measures it in the same way in the film itself.
+fn faults_in_film(shot: &Shot, slot: &Slot, take: &Take, from: f64) -> Vec<Fault> {
+    let shown = [from, from + slot.length() + slot.under];
+    let mut found = Vec::new();
+    for fault in take.faults.iter().filter_map(|fault| serde_json::from_value::<Fault>(fault.clone()).ok()).filter(|f| f.level == "P0" && f.code != "black") {
+        let [begin, end] = when(&fault).unwrap_or(shown);
+        let seen = [begin.max(shown[0]), end.min(shown[1])];
+        let visible = if end > begin { seen[1] - seen[0] >= 0.4f64.min(shown[1] - shown[0]) } else { begin > shown[0] + 0.02 && begin < shown[1] - 0.02 };
+        let meant = fault.code == "frozen" && shot.hold.is_some_and(|hold| hold + 0.1 >= seen[1] - seen[0]);
+        if visible && !meant {
+            let [begin, end] = seen.map(|time| round(slot.start + time - from));
+            let part = if take.duration > 0.0 { format!(" (for a part of it: \"video\": \"{}\", with `from` and `to`)", take.file) } else { String::new() };
+            found.push(Fault { shot: Some(shot.id.clone()), at: Some(if end > begin { json!([begin, end]) } else { json!(begin) }), evidence: format!("in {}: {}", take.file, fault.evidence), fix: format!("{}{part}", fault.fix), ..fault });
+        }
+    }
+    found
+}
+
+// When a fault is: [start, end], the same twice for a moment.
+fn when(fault: &Fault) -> Option<[f64; 2]> {
+    let at = fault.at.as_ref()?;
+    match at.as_array() {
+        Some(times) => Some([times.first()?.as_f64()?, times.last()?.as_f64()?]),
+        None => at.as_f64().map(|time| [time, time]),
+    }
+}
+
+// The film's review found what the take's own review had found already (it calls a cut inside a take unplanned).
+fn is_same(known: &Fault, found: &Fault) -> bool {
+    let name = |code: &str| if code == "unplanned-cut" { "unasked-cut".to_string() } else { code.to_string() };
+    let near = |(a, b): ([f64; 2], [f64; 2])| a[0] <= b[1] + 0.2 && b[0] <= a[1] + 0.2;
+    known.shot == found.shot && ["unasked-cut", "frozen"].contains(&known.code.as_str()) && known.code == name(&found.code) && when(known).zip(when(found)).is_none_or(near)
 }
 
 fn not_chosen(folder: &str, shot: &Shot, kind: &str, take: &Take) -> Fault {
@@ -2502,6 +2553,8 @@ fn story_card(film: &Film, shot: &Shot, slot: &Slot, n: usize, width: u32, heigh
 
 // ---------- render ----------
 
+const MOVIE_FILE: &str = ".joedit-movie.json"; // film.json compiled for the movie engine
+
 /// Render the film as it stands: clips, else stills with a camera move, else cards. Works at every stage.
 pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Result<Answer> {
     let mut project = Project::open(folder)?;
@@ -2526,11 +2579,19 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
     faults.extend(silent);
     let compiled = project.compile(&time, tracks, gpu, engines, draft)?;
     faults.extend(compiled.faults);
-    let movie_file = project.path("movie.json");
+    // Before the long part: what is changed while it renders is not in the film.
+    let (id, key) = (random_id(8), project.plan_key());
+    // A name of its own (a movie.json here is the agent's), beside film.json, so its paths start there too.
+    let movie_file = project.path(MOVIE_FILE);
     fs::write(&movie_file, json_pretty(&compiled.movie))?;
 
     let output = if output.is_empty() { project.path(if draft { "draft.mp4" } else { "film.mp4" }) } else { path_string(std::path::absolute(output)?) };
     make_folder(&output)?;
+    if let Ok(real) = dunce::canonicalize(&output)
+        && let Some(name) = names_of_files(&compiled.movie).into_iter().find(|name| dunce::canonicalize(project.path(name)).is_ok_and(|used| used == real))
+    {
+        bail!("The film is made of {name}: give the film another name.");
+    }
     // Written aside: a failed render never replaces the last good film.
     let aside = path_string(Path::new(&output).with_file_name(format!(".joedit-{}.{}", random_id(6), extension(&output))));
     let rendered = movie::render_movie(&movie_file, &aside, &movie::RenderOptions { draft, ..Default::default() });
@@ -2545,9 +2606,13 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
 
     let placed: Vec<Placed> = project.film.shots.iter().zip(&time.slots).zip(&compiled.pictures).map(|((shot, slot), picture)| Placed { id: shot.id.clone(), start: round_to(slot.start, 4), end: round_to(slot.end, 4), picture: picture.clone() }).collect();
     let (faults, _) = without_allowed(&project.film, faults);
-    let key = project.plan_key();
-    let record = Rendered { file: output.clone(), draft, plan: key, length: round(time.length), shots: placed, faults: faults.clone(), at: iso_now(), review: None };
+    let record = Rendered { id, stamp: stamp_of(&output), file: output.clone(), draft, plan: key, length: round(time.length), shots: placed, faults: faults.clone(), at: iso_now(), review: None };
+    write_json_file(project.rendered_plan(&record.id), &project.raw)?;
+    let last = project.state.render.as_ref().map(|render| project.rendered_plan(&render.id));
     project.change(|state| state.render = Some(record))?;
+    if let Some(last) = last {
+        let _ = fs::remove_file(last);
+    }
 
     let mut kinds: IndexMap<&str, usize> = IndexMap::new();
     for picture in &compiled.pictures {
@@ -3292,9 +3357,12 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
         bail!("There is no film to review yet. Render it: {CLI} film render {} --draft", quoted(&project.folder));
     };
     // The same render reviewed again keeps its round.
-    let round = render.review.unwrap_or_else(|| project.state.reviews.iter().map(|r| r.round).max().unwrap_or(0) + 1);
+    let reviewed = stamp_of(&render.file);
+    let whole = render.is_whole();
+    let round = render.review.filter(|_| whole).unwrap_or_else(|| project.state.reviews.iter().map(|r| r.round).max().unwrap_or(0) + 1);
     let place = project.path(&format!("review/round-{round}"));
     fs::create_dir_all(&place)?;
+    let plan = read_json(&project.rendered_plan(&render.id)).ok().or_else(|| (render.plan == project.plan_key()).then(|| project.raw.clone()));
     let shots: Vec<ReviewShot> = render
         .shots
         .iter()
@@ -3313,14 +3381,17 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
     let mut faults = render.faults.clone();
     for value in measured["faults"].as_array().into_iter().flatten() {
         let found: Fault = serde_json::from_value(value.clone()).context("The reviewer answered with a fault film does not understand")?;
-        // A card that stands still is one fault (card-in-film), not two.
-        if !(found.code == "frozen" && found.shot.as_deref().is_some_and(is_card)) {
+        // A card that stands still is one fault (card-in-film), not two; and so is what a take's own review found.
+        let card = found.code == "frozen" && found.shot.as_deref().is_some_and(is_card);
+        if !card && !render.faults.iter().any(|known| is_same(known, &found)) {
             faults.push(found);
         }
     }
     let (events, missed) = events_seen(&project, &render)?;
     faults.extend(missed);
-    if render.plan == project.plan_key() {
+    if !whole {
+        faults.push(fault("film-out-of-date", None, "the file was changed after joEdit rendered it", format!("{CLI} film render {}{}", quoted(&project.folder), if render.draft { " --draft" } else { "" })));
+    } else if render.plan == project.plan_key() {
         // What the plan gets wrong is wrong in the film too. A missing engine shows as a card.
         faults.extend(plan_faults(&project, engines).into_iter().filter(|f| f.level == "P0" && f.code != "engine-missing"));
     } else {
@@ -3331,27 +3402,46 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
     let mut unseen: Vec<Value> = measured["unseen"].as_array().cloned().unwrap_or_default();
     unseen.push(json!("whether the story lands, and whether each picture shows its `see`"));
     let findings = file_in(&place, "findings.json");
+    // A render that finished meanwhile was not looked at: nothing is written about it.
+    let moved = |state: &State| state.render.as_ref().is_none_or(|now| now.id != render.id) || stamp_of(&render.file) != reviewed;
+    let again = || anyhow!("The film was rendered again during this review, so nothing was recorded. Review the new one: {CLI} film review {}", quoted(folder));
+    if moved(&read_state(&project.base)?) {
+        return Err(again());
+    }
     // What the agent wrote into this round stays.
     let yours = read_json(&findings).ok().map(|old| old["yours"].clone()).filter(Value::is_array).unwrap_or_else(|| json!([]));
     let see: IndexMap<&str, &str> = shots.iter().map(|s| (s.id.as_str(), s.see.as_str())).collect();
     write_json_file(&findings, &json!({ "round": round, "film": render.file, "idea": film.idea, "faults": faults, "events": events, "allowed": allowed, "unseen": unseen, "see": see, "questions": QUESTIONS, "yours": yours }))?;
-    // This round's plan and film are kept, so a worse one can be undone.
-    fs::copy(project.path("film.json"), file_in(&place, "film.json"))?;
-    let kept = file_in(&place, &format!("film.{}", extension(&render.file)));
-    let _ = fs::remove_file(&kept);
-    if fs::hard_link(&render.file, &kept).is_err() {
-        fs::copy(&render.file, &kept)?;
+    // This round's plan (as it was rendered) and film are kept as files of their own, so a worse one can be undone.
+    if let Some(plan) = &plan {
+        fs::write(file_in(&place, "film.json"), json_pretty(plan))?;
     }
+    let mut kept = file_in(&place, &format!("film.{}", extension(&render.file)));
+    let real = |file: &str| dunce::canonicalize(file).ok();
+    if real(&kept).is_some_and(|kept| Some(kept) == real(&render.file)) {
+        kept = file_in(&place, &format!("film-kept.{}", extension(&render.file))); // it was rendered into this folder
+    }
+    let aside = format!("{kept}.part");
+    fs::copy(&render.file, &aside)?;
+    fs::rename(&aside, &kept).with_context(|| format!("Could not write {kept}"))?;
 
     let this = Reviewed { round, draft: render.draft, folder: format!("review/round-{round}"), p0: count(&faults, "P0"), p1: count(&faults, "P1"), p2: count(&faults, "P2") };
     let before = project.state.reviews.iter().rev().find(|r| r.round < round).cloned();
+    let mut late = false;
     project.change(|state| {
+        late = moved(state);
+        if late {
+            return;
+        }
         state.reviews.retain(|r| r.round != round);
         state.reviews.push(this.clone());
-        if let Some(last) = &mut state.render {
+        if let Some(last) = state.render.as_mut().filter(|_| whole) {
             last.review = Some(round);
         }
     })?;
+    if late {
+        return Err(again());
+    }
 
     let mut out = answer(json!({ "round": round, "film": render.file, "draft": render.draft, "look": measured["pictures"], "counts": counts(&faults), "faults": faults }))?;
     if !events.is_empty() {
@@ -3360,7 +3450,7 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
     if let Some(before) = before {
         let worse = (this.p0, this.p1) > (before.p0, before.p1);
         let mut compared = json!({ "round": before.round, "counts": { "P0": before.p0, "P1": before.p1, "P2": before.p2 }, "worse": worse });
-        if worse {
+        if worse && Path::new(&project.path(&format!("{}/film.json", before.folder))).is_file() {
             compared["goBack"] = json!(format!("copy {}/film.json over film.json if that cut was better", project.path(&before.folder)));
         }
         out.insert("before".into(), compared);
@@ -3502,8 +3592,8 @@ pub fn status(folder: &str, engines: &Engines) -> Result<Answer> {
         .collect();
     let mut out = answer(json!({ "idea": film.idea, "length": round(time.length), "shots": shots, "plan": counts(&faults) }))?;
     if let Some(render) = &project.state.render {
-        let there = Path::new(&render.file).is_file();
-        out.insert("render".into(), json!({ "file": render.file, "draft": render.draft, "current": there && render.plan == project.plan_key(), "reviewed": render.review.is_some(), "at": render.at }));
+        let whole = render.is_whole();
+        out.insert("render".into(), json!({ "file": render.file, "draft": render.draft, "current": whole && render.plan == project.plan_key(), "reviewed": whole && render.review.is_some(), "at": render.at }));
     }
     if !project.state.reviews.is_empty() {
         out.insert("reviews".into(), json!(project.state.reviews));
@@ -3628,8 +3718,7 @@ fn next_step(project: &Project, engines: &Engines) -> String {
     }
     // 3. A rough cut from the stills, looked at, before any clip: it tests the story for little.
     let state = &project.state;
-    let render = state.render.as_ref().filter(|r| Path::new(&r.file).is_file());
-    let current = render.filter(|r| r.plan == project.plan_key());
+    let current = state.render.as_ref().filter(|r| r.is_whole() && r.plan == project.plan_key());
     if current.is_some_and(|r| r.review.is_none()) {
         return command(&format!("review {folder}"));
     }
