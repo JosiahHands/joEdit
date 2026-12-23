@@ -3654,6 +3654,9 @@ static ONNX: std::sync::OnceLock<ort::environment::Environment> = std::sync::Onc
 /// It is not part of the program: its library is loaded from libs/onnxruntime (`joedit install onnxruntime`;
 /// in a source checkout build.rs puts it there).
 pub fn onnx_environment() -> Result<ort::environment::Environment> {
+    // One thread starts it: ONNX Runtime refuses a second start.
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(environment) = ONNX.get() {
         return Ok(environment.clone());
     }
