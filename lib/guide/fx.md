@@ -4,7 +4,7 @@
 ```
 list                                        every effect, particle and transition, with its settings
 apply <picture|video> <out> --effect bloom,grain|my.glsl [--set "bloom.strength=1.5,blur.radius=0@0>24@1.5"] [--amount 1] [--lut look.cube] [--duration 5]
-transition <first> <second> <out> --name cross-zoom|whip-left|cube|... [--duration 1] [--set "k=v"]
+transition <first> <second> <out> --name cross-zoom|whip-left|cube|...|my.glsl [--duration 1] [--set "k=v"]
 gallery <out.png> [--kind effects|transitions] [--input picture|video]   every effect or transition in one picture, to choose from
 preview <picture|video> [--effect crt] [--set] [--amount] [--lut] [--seconds N]   a live window for a person to watch (Esc closes; `install raylib`)
 ```
@@ -18,6 +18,7 @@ preview <picture|video> [--effect crt] [--set] [--amount] [--lut] [--seconds N] 
   A `uniform float size = 0.3;` in it is a setting: `--set "size=0.5"`, or with keys. Colours there are as you see them on screen; for glows, blurs and exposure write `vec4 effectInLight(vec2 uv)` and read with `lightAt(uv)`, where light adds up as it does in a lens.
 - Effects work in 16-bit float light, so a chain of them does not band or clip on the way, and they need no window, display or add-on (Metal, Vulkan or DirectX 12).
 - Transitions: 74, from gl-transitions (`cube`, `cross-zoom`, `dreamy`, `ripple`, `swirl`, `burn`, `doorway`, `page-curl` …) and joEdit's own (`whip-left/right/up/down`, `zoom`, `flash`, `blur`, `spin`, `light-leak`, `glitch`). `gallery --kind transitions` shows each at a quarter, half and three quarters of the way. The sound crossfades too; the answer's `length` is the made clip's real length.
+- Your own transition is a `.glsl` file with `vec4 transition(vec2 p)` (p 0..1, bottom-left is 0,0): `getFromColor(p)`, `getToColor(p)`, `progress` (0..1, already eased) and `ratio`; settings as `uniform float soft = 0.1;`, set with `--set "soft=0.2"`. Two clips that start from the same framing, and a shape that grows from one into the other, make a reveal no model can time: ground that dries, a room that lights up, a season that changes. Give both clips the shot's length and `--duration` the same, and the answer is one shot of that length.
 
 **A look of your own**
 ```

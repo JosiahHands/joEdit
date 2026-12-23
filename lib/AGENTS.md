@@ -148,7 +148,7 @@ A 16 second ad, from the one sentence "make an ad for my bakery that opens at 5a
 | `line`, `lead`, `tail` | what is said, or `{"says", "by": "baker", "style", "file": "take.wav"}`; seconds the sound starts before the picture (J-cut) or runs on after it (L-cut) |
 | `cues` | sounds, timed from the start of the shot: `{"sound": "words or a file", "at": 0.3, "volume": 1}` |
 | `events` | what must happen, checked in the finished film: `{"id": "off", "at": 1.2, "expect": "darker"}` (or brighter, changes, moves, still, sound; `region` for a part of the frame). A cue can sound `"at": "off+0.1"` |
-| `text` | words on screen: `{"words", "place", "at", "duration", "size", "weight", "color"}`, or a list of them |
+| `text` | words on screen: `{"words", "place", "at", "duration", "size", "weight", "color"}`, or a list of them. `place` is `lower third`, `upper third`, `center`, `left`, `top right` ..., or `[x, y]`, the top left corner as parts of the frame, to stack a big line over a small one |
 | `cut` | how we enter: `cut` (default), `on action`, `match`, `dissolve`, `push`, `whip`, `dip`, or any transition as `{"type", "duration"}` |
 | `duration`, `hold` | seconds; stillness you mean, before a payoff (so the checks know it is on purpose). A `line` can lengthen a shot |
 | `prompt` | used exactly as written, in place of the prompt joEdit builds: `"..."` for the still, or `{"still", "clip"}`. Words after `Sound:` at the end of `clip` become the shot's own sound |
@@ -164,7 +164,7 @@ Two shots that need no AI model, footage and a drawing:
 Times inside a shot count from its own start, so nothing slips when an earlier shot changes length. Cues and ambience
 take a sound file or a sound design script in place of words. `voice` takes `engine`, `name`, `speed` and, for the expressive voice, `style`
 (`"close, low, half a smile"`). Music takes `{"file": "song.mp3"}` or `{"score": "score.json"}`, and its
-`out` and `back` name the shots where it stops and returns. For the whole film: `"captions": true`, `look.lut` (a `.cube`), `look.grain`, `fps`.
+`in`, `out` and `back` name the shots where it starts (from its first note), stops and returns. For the whole film: `"captions": true`, `look.lut` (a `.cube`), `look.grain`, `fps`.
 
 ## Taste, as numbers
 Starting points from working editors, not laws. Break any of them on purpose.

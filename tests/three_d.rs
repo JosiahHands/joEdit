@@ -77,6 +77,12 @@ fn a_broken_scene_script_reports_its_own_line() {
     assert!(result.stderr.contains("Unknown shape 'pyramid'"), "{}", result.stderr);
 }
 
+// The picture's corner has this color, to the two levels in 255 that Cycles' denoiser may round it by at the edges.
+fn corner_is(picture: &str, color: [u8; 3]) {
+    let found = image::open(picture).unwrap().to_rgb8().get_pixel(2, 2).0;
+    assert!(found.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 2), "{found:?} is not {color:?}");
+}
+
 #[test]
 fn title_colors_are_exact_and_follow_the_brand() {
     if !has_blender() {
@@ -84,10 +90,10 @@ fn title_colors_are_exact_and_follow_the_brand() {
     }
     // White is white (not 197 grey), and the brand's background is exactly its color, like in 2D graphics.
     ok(&["3d", "title", &file("white3d.png"), "--text", "HI", "--background=#FFFFFF", "--width", "160", "--height", "90"]);
-    assert_eq!(pixel(&file("white3d.png"), 2, 2), "srgb(255,255,255)");
+    corner_is(&file("white3d.png"), [255, 255, 255]);
     fs::write(file("brand3d.json"), r##"{"colors": {"background": "#101820", "primary": "#FF5A36", "text": "#F2E9DC"}, "fonts": {"heading": "Bebas Neue", "body": "Inter"}}"##).unwrap();
     ok(&["3d", "title", &file("brand3d.png"), "--text", "HI", "--brand", &file("brand3d.json"), "--width", "160", "--height", "90"]);
-    assert_eq!(pixel(&file("brand3d.png"), 2, 2), "srgb(16,24,32)");
+    corner_is(&file("brand3d.png"), [16, 24, 32]);
 }
 
 #[test]
@@ -101,8 +107,8 @@ fn title_fonts_by_name_and_long_subtitles_fit() {
     assert!(region_diff(&file("bebas1.png"), &file("bebas2.png"), "160x90+0+0") < 0.01);
     let unknown = cli(&["3d", "title", &file("x.png"), "--text", "HI", "--font", "Comic Sansz"]);
     assert!(unknown.code == 1 && unknown.stderr.contains("Unknown font"), "{}", unknown.stderr);
-    let chinese = cli(&["3d", "title", &file("x.png"), "--text", "你好"]);
-    assert!(chinese.code == 1 && chinese.stderr.contains("no letters"), "{}", chinese.stderr);
+    let emoji = cli(&["3d", "title", &file("x.png"), "--text", "Hi 🎉"]);
+    assert!(emoji.code == 1 && emoji.stderr.contains("no letters"), "{}", emoji.stderr);
     // A long subtitle is made smaller to fit: the frame's left and right edges look the same as with none.
     let long = "Built for every day, in every kind of weather, by people who care about the details";
     ok(&["3d", "title", &file("sub-none.png"), "--text", "AERO", "--width", "320", "--height", "180"]);
@@ -121,7 +127,7 @@ fn render_checks_its_settings_and_scripts_use_font_names() {
     ok(&["3d", "render", &file("words3d.py"), &file("words3d.png"), "--width", "160", "--height", "90", "--draft"]);
     fs::write(file("badfont.py"), "text3d(\"HI\", font=\"Nope Sans\")\n").unwrap();
     let bad = cli(&["3d", "render", &file("badfont.py"), &file("x.png"), "--width", "160", "--height", "90", "--draft"]);
-    assert!(bad.code == 1 && bad.stderr.contains("Unknown font 'Nope Sans'"), "{}", bad.stderr);
+    assert!(bad.code == 1 && bad.stderr.contains("Unknown font \"Nope Sans\""), "{}", bad.stderr);
     let jpg = cli(&["3d", "render", &file("words3d.py"), &file("x.jpg"), "--transparent"]);
     assert!(jpg.code == 1 && jpg.stderr.contains("--transparent"), "{}", jpg.stderr);
     assert_eq!(cli(&["3d", "render", &file("words3d.py"), &file("x.png"), "--width", "0"]).code, 1);
@@ -186,29 +192,193 @@ fn a_white_backdrop_keeps_a_white_model_visible() {
     let faces = ["f 1 2 3 4", "f 5 8 7 6", "f 1 5 6 2", "f 2 6 7 3", "f 3 7 8 4", "f 4 8 5 1"];
     fs::write(file("cube.obj"), [&cube[..], &faces[..]].concat().join("\n")).unwrap();
     ok(&["3d", "turntable", &file("cube.obj"), &file("white-cube.png"), "--background", "#FFFFFF", "--width", "320", "--height", "180"]);
-    assert_eq!(pixel(&file("white-cube.png"), 2, 2), "srgb(255,255,255)"); // the backdrop is exactly white
+    corner_is(&file("white-cube.png"), [255, 255, 255]); // the backdrop is exactly white
     let middle = mean(&file("white-cube.png"), Some("100x100+110+50"));
     assert!(middle < 0.9, "the white cube disappears into the white backdrop (brightness {middle})");
     assert!(mean(&file("white-cube.png"), Some("20x170+0+5")) > 0.97, "the backdrop is not white at the sides");
 }
 
+// How wide and tall an outline is, and how much ink it holds (holes and all: the shoelace sum).
+fn measure(lines: &[Vec<[f32; 2]>]) -> (f32, f32, f32) {
+    let span = |i: usize| {
+        let all = || lines.iter().flatten().map(|p| p[i]);
+        all().fold(f32::MIN, f32::max) - all().fold(f32::MAX, f32::min)
+    };
+    let area = |line: &Vec<[f32; 2]>| (0..line.len()).map(|i| (line[i], line[(i + 1) % line.len()])).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f32>() / 2.0;
+    (span(0), span(1), lines.iter().map(area).sum::<f32>().abs())
+}
+
 #[test]
-fn right_to_left_and_joined_scripts_are_refused_with_a_way_that_works() {
-    // Blender's 3D text does no shaping: Arabic would come out unjoined and backwards, so it is refused before
-    // Blender starts, pointing at the 2D title (not at another font, which would not help).
-    for text in ["مرحبا بكم", "שלום", "नमस्ते", "สวัสดี"] {
-        assert!(three_d::unshaped_script(text).is_some(), "{text}");
-        let refused = cli(&["3d", "title", &file("x.png"), "--text", text]);
-        let error = refused.stderr.lines().next().unwrap_or("");
-        assert!(refused.code == 1 && error.contains("graphics title") && !error.contains("--font"), "{}", refused.stderr);
+fn letters_have_weights_and_every_script() {
+    let thin = measure(&three_d::letter_outlines("SOLENNE", "Montserrat", 200).unwrap());
+    let bold = measure(&three_d::letter_outlines("SOLENNE", "Montserrat", 800).unwrap());
+    assert!(bold.2 > 2.0 * thin.2, "weight 800 has {} ink, weight 200 {}", bold.2, thin.2);
+    // A second line makes it taller, and it stays centered on 0, 0.
+    let two = three_d::letter_outlines("SO\nLENNE", "Montserrat", 700).unwrap();
+    assert!(measure(&two).1 > 1.5 * bold.1);
+    let highest = two.iter().flatten().map(|p| p[1]).fold(f32::MIN, f32::max);
+    near(f64::from(highest), f64::from(measure(&two).1) / 2.0, 0.001);
+    // Arabic letters join (fewer outlines than letters), when this computer has a font for them.
+    if let Ok(joined) = three_d::letter_outlines("سسسس", "Inter", 700) {
+        assert_eq!(joined.len(), 1, "four joined letters are one outline");
     }
-    for text in ["HELLO", "Grüße", "Привет", "你好", "こんにちは", "Ελληνικά"] {
-        assert_eq!(three_d::unshaped_script(text), None, "{text}");
-    }
+    assert!(three_d::letter_outlines("🎉", "Inter", 700).unwrap_err().to_string().contains("no letters"));
+    assert!(three_d::letter_outlines("Hi", "Comic Sansz", 700).unwrap_err().to_string().contains("Unknown font"));
+}
+
+#[test]
+fn an_orbit_ends_where_it_says_and_a_whole_turn_loops() {
     if !has_blender() {
         return skip("Blender not found");
     }
-    fs::write(file("arabic3d.py"), "text3d(\"مرحبا\")\n").unwrap();
-    let script = cli(&["3d", "render", &file("arabic3d.py"), &file("x.png"), "--width", "160", "--height", "90", "--draft"]);
-    assert!(script.code == 1 && script.stderr.contains("graphics title"), "{}", script.stderr);
+    // 3.2 never keyed the last frame, so an orbit stopped short of its end.
+    fs::write(
+        file("orbit.py"),
+        r#"shape("cube")
+import math
+def angle(cam, frame):
+    bpy.context.scene.frame_set(frame)
+    bpy.context.view_layer.update()
+    at = cam.matrix_world.translation
+    return round(math.degrees(math.atan2(at.y, at.x))) % 360
+part = orbit_camera(turns=0.25, start=-90)
+print(angle(part, 1), angle(part, FRAMES))
+whole = orbit_camera(turns=1, start=0)
+print(angle(whole, 1), angle(whole, FRAMES), round(360 - 360 / FRAMES))
+"#,
+    )
+    .unwrap();
+    let result = ok_json(&["3d", "render", &file("orbit.py"), &file("orbit.png"), "--duration", "1", "--width", "64", "--height", "36", "--draft"]);
+    assert_eq!(result["printed"], serde_json::json!(["270 0", "0 348 348"]));
+}
+
+#[test]
+fn passes_are_written_beside_the_picture_and_line_up_with_it() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    fs::write(
+        file("passes.py"),
+        "near = shape(\"cube\", size=1, location=(-1, -1, 0.5))\nfar = shape(\"cube\", size=1, location=(1.2, 2, 0.5))\nground()\nsubject(near)\ncamera((0, -7, 1.2), (0, 0, 0.5))\n",
+    )
+    .unwrap();
+    let size = ["--width", "320", "--height", "180", "--samples", "8"];
+    let (scene, picture, moving) = (file("passes.py"), file("passes.png"), file("moving.mp4"));
+    let result = ok_json(&[&["3d", "render", &scene, &picture, "--passes", "clay,depth,normal,mask"][..], &size].concat());
+    for pass in ["clay", "depth", "normal", "mask"] {
+        let made = file(&format!("passes-{pass}.png"));
+        assert_eq!(result["passes"][pass], made);
+        let info = picture::info(&made).unwrap();
+        assert_eq!((info.width, info.height), (320, 180), "{pass}");
+    }
+    // The near cube is the subject (white in the mask, the far one black), and nearer is whiter in the depth.
+    let (front, behind) = (Some("20x20+105+90"), Some("16x16+200+72"));
+    assert!(mean(&file("passes-mask.png"), front) > 0.98 && mean(&file("passes-mask.png"), behind) < 0.02);
+    assert!(mean(&file("passes-depth.png"), front) > mean(&file("passes-depth.png"), behind) + 0.1);
+    let camera: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("passes-camera.json")).unwrap()).unwrap();
+    assert_eq!((&camera["width"], camera["frames"].as_array().unwrap().len()), (&serde_json::json!(320), 1));
+    // A video gets a video of each pass, as long as itself.
+    ok_json(&[&["3d", "render", &scene, &moving, "--passes", "depth", "--duration", "0.2"][..], &size].concat());
+    near(video::info(&file("moving-depth.mp4")).unwrap().duration, 0.2, 0.02);
+    let bad = cli(&["3d", "render", &file("passes.py"), &file("x.png"), "--passes", "dept"]);
+    assert!(bad.code == 1 && bad.stderr.contains("Passes: clay, depth"), "{}", bad.stderr);
+}
+
+#[test]
+fn check_reports_what_looks_wrong_and_stays_quiet_when_nothing_is() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    let small = ["--duration", "0.2", "--width", "160", "--height", "90", "--samples", "4"];
+    let check = |name: &str, script: &str| {
+        let (scene, sheet) = (file(&format!("{name}.py")), file(&format!("{name}.png")));
+        fs::write(&scene, script).unwrap();
+        let result = ok_json(&[&["3d", "check", &scene, &sheet][..], &small].concat());
+        assert!(Path::new(&file(&format!("{name}-frame.png"))).exists());
+        assert!(result["secondsToRenderAll"].as_f64().unwrap() > 0.0);
+        let codes: Vec<String> = result["scene"]["faults"].as_array().unwrap().iter().map(|f| f["code"].as_str().unwrap().to_string()).collect();
+        codes
+    };
+    let mug = "mug = lathe([(0, 0), (0.04, 0), (0.04, 0), (0.04, 0.1)], surface(\"ceramic\"), wall=0.004)\ntable = shape(\"cube\", size=(1, 0.6, 0.04), location=(0, 0, 0.7))\nground()\n";
+    let four = "legs = [shape(\"cube\", size=(0.04, 0.04, 0.68), location=(x, y, 0.34)) for x in (-0.45, 0.45) for y in (-0.25, 0.25)]\n";
+    let codes = check("standing", &format!("{mug}{four}place(mug, on=table, at=(0.1, 0))\nshoot([mug, table])\nrig(\"soft_product\")\n"));
+    assert!(codes.is_empty(), "a mug on a table is fine, but: {codes:?}");
+    let codes = check("floating", &format!("{mug}{four}mug.location = (0, 0, 0.9)\nshoot(table)\n"));
+    assert_eq!(codes, ["floating"]);
+    let codes = check("away", "shape(\"cube\", location=(0, 0, 0.5))\nground()\ncamera((0, -5, 1), (0, -20, 1))\n");
+    assert_eq!(codes, ["behind-camera"]);
+}
+
+#[test]
+fn every_rig_and_every_surface_works_and_mistakes_name_the_choices() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    let script = "balls = [shape(\"sphere\", size=0.1, location=(0.12 * (i % 8), 0, 0.05 + 0.12 * (i // 8)), material=surface(name)) for i, name in enumerate(SURFACES)]\nfor name in RIGS:\n    rig(name)\nfor move in MOVES:\n    shoot(move=move)\nprint(len(SURFACES) > 30, len(RIGS))\n";
+    fs::write(file("all3d.py"), script).unwrap();
+    let small = ["--duration", "0.2", "--width", "160", "--height", "90", "--samples", "4"];
+    let (scene, picture) = (file("all3d.py"), file("all3d.png"));
+    let result = ok_json(&[&["3d", "render", &scene, &picture][..], &small].concat());
+    assert_eq!(result["printed"], serde_json::json!(["True 13"]));
+    for (line, says) in [("rig(\"disco\")", "dark_product"), ("shape(\"cube\", material=surface(\"plush\"))", "velvet"), ("asset(\"chair_that_is_not\")", "3d assets"), ("shape(\"cube\")\nshoot(move=\"zoom\")", "push_in")] {
+        fs::write(file("wrong3d.py"), format!("shape(\"sphere\")\n{line}\n")).unwrap();
+        let wrong = cli(&["3d", "render", &file("wrong3d.py"), &file("x.png")]);
+        assert!(wrong.code == 1 && wrong.stderr.contains(says), "{line}: {}", wrong.stderr);
+    }
+}
+
+#[test]
+fn the_asset_catalogue_is_pinned_and_searchable() {
+    let mut starters = 0;
+    for (name, asset) in joedit::core::shared::CATALOGUE_3D.iter() {
+        assert!(["model", "texture", "hdri", "person", "motion"].contains(&asset.kind.as_str()), "{name}");
+        assert!(!asset.files.is_empty(), "{name}");
+        for (path, address, bytes, sha256) in &asset.files {
+            assert!(sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit()) && *bytes > 0, "{name}: {path}");
+            assert!((address.starts_with("ph:") || address.starts_with("rb:")) && !path.contains("..") && !path.starts_with('/'), "{name}: {path}");
+        }
+        starters += usize::from(asset.starter);
+    }
+    assert!(starters > 20);
+    let chairs = ok_json(&["3d", "assets", "arm", "chair"]);
+    let names: Vec<&str> = chairs["assets"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"modern_arm_chair_01"), "{names:?}");
+    assert_eq!(ok_json(&["3d", "assets", "xylophone"])["found"], 0);
+    let unknown = cli(&["install", "3d:not_a_thing"]);
+    assert!(unknown.code == 1 && unknown.stderr.contains("not_a_thing"), "{}", unknown.stderr);
+}
+
+#[test]
+fn people_walk_where_they_face_and_sit_on_chairs() {
+    let needed = ["man_suit", "walk", "sit", "modern_arm_chair_01"];
+    if !has_blender() || needed.iter().any(|name| !joedit::core::shared::folder_3d(name).join(".installed").exists()) {
+        return skip("Blender or the 3D assets (joedit install 3d) not found");
+    }
+    let script = r#"
+def hips(person_, frame):
+    bpy.context.scene.frame_set(frame)
+    arm = next(o for o in person_.children_recursive if o.type == "ARMATURE")
+    return arm.matrix_world @ arm.pose.bones["Bip01 Pelvis"].head
+walker = person("man_suit", "walk", location=(5, 0, 0), facing=90)
+a, b = hips(walker, 1), hips(walker, FRAMES)
+print(1.0 < b.x - a.x < 1.8, abs(b.y - a.y) < 0.1)
+chair = place(asset("modern_arm_chair_01"), turn=90)
+sitter = place(person("man_suit", "sit"), on=chair)
+seat = hips(sitter, 1)
+print(0.45 < seat.z < 0.75, abs(seat.y) < 0.15)
+shoot([chair, sitter])
+"#;
+    fs::write(file("people.py"), script).unwrap();
+    let result = ok_json(&["3d", "render", &file("people.py"), &file("people.png"), "--duration", "1", "--width", "160", "--height", "90", "--draft"]);
+    assert_eq!(result["printed"], serde_json::json!(["True True", "True True"]));
+    assert_eq!(result["assets"].as_array().unwrap().len(), 4);
+    // The pose pass draws a face on the one looking at the camera, the right way up, and none on the back of a head.
+    let two = "person(\"man_suit\", \"idle\", location=(-0.6, 0, 0))\nperson(\"man_suit\", \"idle\", location=(0.6, 0, 0), facing=180)\ncamera((0, -5, 1.4), (0, 0, 1.2))\n";
+    fs::write(file("faces.py"), two).unwrap();
+    ok(&["3d", "render", &file("faces.py"), &file("faces.png"), "--passes", "pose", "--width", "640", "--height", "360", "--samples", "4"]);
+    let pose = image::open(file("faces-pose.png")).unwrap().to_rgb8();
+    let find = |color: [u8; 3]| -> Vec<(u32, u32)> { pose.enumerate_pixels().filter(|(_, _, p)| p.0 == color).map(|(x, y, _)| (x, y)).collect() };
+    let (nose, eye) = (find([255, 0, 0]), find([170, 0, 255]));
+    assert!(!nose.is_empty() && !eye.is_empty() && nose.iter().chain(&eye).all(|(x, _)| *x < 320), "{nose:?} {eye:?}");
+    assert!(nose.iter().map(|p| p.1).max() > eye.iter().map(|p| p.1).max(), "the nose is under the eyes");
 }

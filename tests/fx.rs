@@ -144,6 +144,13 @@ fn transitions_refuse_no_length_and_report_the_real_length() {
     if !fx_files() {
         return;
     }
+    // The agent's own: the second clip comes in from the left, up to `edge`.
+    fs::write(file("own-wipe.glsl"), "uniform float edge = 1.0;\nvec4 transition(vec2 p) {\n  return p.x < edge * progress ? getToColor(p) : getFromColor(p);\n}\n").unwrap();
+    let own = |set: &str| cli(&["fx", "transition", &file("fx-a.mp4"), &file("fx-b.mp4"), &file("fx-own.mp4"), "--name", &file("own-wipe.glsl"), "--duration", "1", "--set", set]);
+    assert_eq!(own("edge=0.5").code, 0);
+    assert!(own("nope=1").stderr.contains("Its settings: edge"));
+    fs::write(file("own-wipe.glsl"), "vec4 effect(vec2 uv) { return pixel(uv); }").unwrap();
+    assert!(own("").stderr.contains("vec4 transition(vec2 p)"));
     let zero = cli(&["fx", "transition", &file("fx-a.mp4"), &file("fx-b.mp4"), &file("x.mp4"), "--name", "fade", "--duration", "0"]);
     assert!(zero.code == 1 && zero.stderr.contains("more than 0"), "{}", zero.stderr);
     let result = ok_json(&["fx", "transition", &file("fx-still.png"), &file("fx-a.mp4"), &file("fx-still-a.mp4"), "--name", "cube", "--duration", "0.5"]);

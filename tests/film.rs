@@ -425,6 +425,21 @@ fn stills_wait_for_the_place_and_follow_the_plan() {
 }
 
 #[test]
+fn a_still_starts_with_its_camera() {
+    let mut film = bakery();
+    film["shots"][0]["angle"] = json!("overhead");
+    film["shots"][0]["cast"] = json!(["baker"]);
+    film["cast"] = json!({ "baker": "a woman in her fifties, navy apron" });
+    let folder = film_folder("film-camera", &film);
+    film::stills(&folder, &["slap".into()], 1, &studio()).unwrap();
+    let take = &state(&folder)["shots"]["slap"]["stills"][0];
+    let prompt = take["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with("Aerial top-down photograph"), "a picture model follows the start of a prompt best: {prompt}");
+    assert!(prompt.find("navy apron") < prompt.find("35mm film photograph"), "the medium comes last: {prompt}");
+    assert_eq!(take["refs"], json!([]), "a portrait from the front would pull an overhead camera down");
+}
+
+#[test]
 fn clips_come_from_approved_stills_and_last_longer_than_their_shots() {
     let mut film = bakery();
     film["shots"][2]["cut"] = json!("dissolve");
@@ -453,6 +468,50 @@ fn clips_come_from_approved_stills_and_last_longer_than_their_shots() {
     assert_eq!(again["made"][0]["shot"], "fire");
     // The new clip is the one to look at, though the old one is still approved.
     assert_eq!(value(film::status(&folder, &engines).unwrap())["shots"][1]["picture"], "still-2 approved, clip-2 to choose");
+}
+
+#[test]
+fn a_clip_picked_while_another_is_made_keeps_its_own_number() {
+    let engines = Engines {
+        video: |output, options| {
+            move_bar(output, options);
+            // The agent approves a clip of its own before this one is done.
+            let folder = Path::new(output).parent().unwrap().parent().unwrap().to_str().unwrap();
+            let own = at(folder, "own.mp4");
+            move_bar(&own, options);
+            film::pick(folder, "slap", &own, "better", &studio()).map(|_| Answer::new())
+        },
+        ..studio()
+    };
+    let folder = film_folder("film-race", &bakery());
+    film::stills(&folder, &["slap".into()], 1, &engines).unwrap();
+    film::pick(&folder, "slap", "still-1", "it shows what it must", &engines).unwrap();
+    film::shoot(&folder, &["slap".into()], 1, &engines).unwrap();
+    let shot = &state(&folder)["shots"]["slap"];
+    let mut takes: Vec<_> = shot["clips"].as_array().unwrap().iter().map(|take| take["take"].as_u64().unwrap()).collect();
+    takes.sort();
+    assert_eq!((takes, shot["clip"]["take"].as_u64()), (vec![1, 2], Some(2)));
+}
+
+#[test]
+fn only_a_drawn_film_gets_the_drawn_finish() {
+    let engines = Engines {
+        video: |output, options| {
+            move_bar(output, options);
+            fs::write(format!("{output}.finish"), options.upscale.as_deref().unwrap_or("default")).unwrap();
+            Ok(Answer::new())
+        },
+        ..studio()
+    };
+    for (name, medium, finish) in [("photographed", "35mm film photograph, flat grey light", "default"), ("drawn", "ink and watercolour illustration", "fast")] {
+        let mut film = bakery();
+        film["look"]["medium"] = json!(medium);
+        let folder = film_folder(&format!("film-{name}"), &film);
+        film::stills(&folder, &["slap".into()], 1, &engines).unwrap();
+        film::pick(&folder, "slap", "still-1", "it shows what it must", &engines).unwrap();
+        film::shoot(&folder, &["slap".into()], 1, &engines).unwrap();
+        assert_eq!(fs::read_to_string(at(&folder, "clips/slap-1.mp4.finish")).unwrap(), finish, "{medium}");
+    }
 }
 
 #[test]
@@ -726,7 +785,7 @@ fn a_replaced_file_is_not_current_or_reviewed() {
 
 #[test]
 fn a_render_that_ends_during_a_review_is_not_reviewed() {
-    let folder = film_folder("film-race", &two_colors());
+    let folder = film_folder("film-race-pick", &two_colors());
     ok_json(&["film", "render", &folder]);
     let engines = Engines {
         review_cut: |video, _, place| {
@@ -839,6 +898,28 @@ fn a_generated_shot_gets_its_own_sound_from_words() {
     film::pick(&folder, "door", "still-1", "good", &engines).unwrap();
     film::shoot(&folder, &["door".into()], 1, &engines).unwrap();
     assert_eq!(state(&folder)["shots"]["door"]["clips"][0]["prompt"], "The door swings in.");
+}
+
+#[test]
+fn music_comes_in_with_its_shot_and_words_stack_where_they_are_put() {
+    let mut film = bakery();
+    film["sound"] = json!({ "music": { "file": "song.wav", "in": "fire" } });
+    film["shots"][2]["text"] = json!([{ "words": "Miller", "size": 0.2, "place": [0.1, 0.3] }, { "words": "Open from five", "size": 0.08, "place": [0.1, 0.55] }]);
+    let folder = film_folder("film-music-in", &film);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=220:duration=9", &at(&folder, "song.wav")]);
+    assert!(codes(&check(&folder)).iter().all(|code| code != "wrong-value" && code != "unknown-field"));
+    film::render(&folder, "", true, &studio()).unwrap();
+    let movie: Value = serde_json::from_str(&std::fs::read_to_string(at(&folder, ".joedit-movie.json")).unwrap()).unwrap();
+    let music = &movie["audio"][0];
+    near(music["at"].as_f64().unwrap(), 1.2, 0.05);
+    near(music["from"].as_f64().unwrap(), 0.0, 0.001); // on its first note
+    let layers = movie["scenes"][2]["layers"].as_array().unwrap();
+    let left = |n: usize| layers[n]["x"].as_f64().unwrap();
+    assert!(left(0) > 0.1 && left(0) < 0.5 && layers[0]["y"].as_f64() < layers[1]["y"].as_f64(), "{layers:?}");
+    // Words put past the edge are said before anything is rendered.
+    film["shots"][2]["text"] = json!({ "words": "Miller Street Bakery", "place": [0.9, 0.3] });
+    write(&folder, &film);
+    assert!(codes(&check(&folder)).contains(&"wrong-value".into()));
 }
 
 #[test]

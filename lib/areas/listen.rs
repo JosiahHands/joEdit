@@ -1659,7 +1659,7 @@ impl Whisper {
             // ("Thank you.", "you") count as no speech whenever it was not sure there was speech.
             let said = self.decode(&text).trim().to_lowercase();
             let invented = no_speech > 0.3 && HALLUCINATIONS.contains(&said.trim_end_matches(['.', '!', '?', '。', '！', '？']));
-            let hallucinated = (no_speech > 0.4 && avg_logprob < -1.0) || (no_speech > 0.85 && avg_logprob < -0.5) || looping(&text) || invented;
+            let hallucinated = (no_speech > 0.4 && avg_logprob < -1.0) || (no_speech > 0.85 && avg_logprob < -0.5) || looping(&text) || invented || !said.chars().any(char::is_alphanumeric);
             if hallucinated {
                 let seconds = |frame: usize| (frame * self.hop) as f64 / 16000.0;
                 let stretch = [seconds(seek), seconds((seek + advance).min(audio_frames))];
@@ -2370,6 +2370,43 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
     }
     let window = window.unwrap_or((duration / 600.0).max(2.0));
     let mut heard = hear_windows(input, heard_end, window, &quiet, clap)?;
+    // The words. A close or breathy voice is easily "music" or "water" to the sounds model, and speech-to-text stays
+    // quiet on music and noise, so what it hears decides what is speech. Only a long sound without speech is spared.
+    let mut transcript = Value::Null;
+    if !is_model_installed("whisper") {
+        missing.push("whisper");
+    } else if level.lufs < -40.0 {
+        transcript = json!({ "skipped": format!("too quiet for speech ({} LUFS)", level.lufs) });
+    } else if clap && duration > 600.0 && !heard.iter().any(|p| p.kind == "speech" || p.label == "singing") {
+        transcript = json!({ "skipped": format!("no speech or singing heard (sounds model). If there is some: {CLI} listen transcribe") });
+    } else {
+        let words_file = file_in(&folder, "words.json");
+        let said = transcribe(input, &words_file, "base", "")?;
+        let file = read_json(&words_file)?;
+        let words: Vec<(f64, f64)> = file["words"].as_array().into_iter().flatten().filter_map(|w| Some((w["start"].as_f64()?, w["end"].as_f64()?))).collect();
+        // A word that lasts longer than a second was stretched over the noise or silence before it.
+        let words: Vec<(f64, f64)> = words.into_iter().filter(|(start, end)| end - start <= 1.0).collect();
+        if words.len() > 1 {
+            for piece in heard.iter_mut().filter(|p| clap && p.kind != "speech" && !["singing", "a song with drums and instruments"].contains(&p.label)) {
+                let spoken: f64 = words.iter().map(|(start, end)| (end.min(piece.end) - start.max(piece.start)).max(0.0)).sum();
+                if spoken >= (piece.end - piece.start) * 0.25 {
+                    (piece.kind, piece.label) = ("speech", "speech");
+                }
+            }
+        }
+        if said.words > 0 {
+            let segments: Vec<Value> = file["segments"].as_array().into_iter().flatten().take(400).cloned().collect();
+            transcript = json!({ "language": said.language, "words": said.words, "segments": segments, "file": words_file });
+            if let Some(note) = said.note {
+                transcript["note"] = json!(note);
+            }
+            if said.words == 1 {
+                transcript["note"] = json!("Only one word: over music or noise it may be the speech model hearing things.");
+            }
+        } else {
+            transcript = json!({ "skipped": "nobody speaks (speech model)" });
+        }
+    }
     if heard_end < duration {
         heard.push(Stretch { start: round(heard_end), end: round(duration), kind: "silence", label: "" });
     }
@@ -2397,28 +2434,8 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
     out["sounds"] = json!(runs);
     let shares: Map<String, Value> = kinds.iter().zip(&seconds).map(|(kind, s)| (kind.to_string(), json!(if duration > 0.0 { round_to(s / duration, 2) } else { 0.0 }))).collect();
     out["shares"] = json!(shares);
-    // The words, only where there can be speech (speech-to-text "hears" words in hum and music).
-    if !is_model_installed("whisper") {
-        missing.push("whisper");
-    } else {
-        let speech: f64 = if clap { heard.iter().filter(|p| p.kind == "speech" || p.label == "singing").map(|p| p.end - p.start).sum() } else { duration };
-        out["transcript"] = if level.lufs < -40.0 {
-            json!({ "skipped": format!("too quiet for speech ({} LUFS)", level.lufs) })
-        } else if speech == 0.0 {
-            json!({ "skipped": "no speech or singing heard (sounds model)" })
-        } else {
-            let words_file = file_in(&folder, "words.json");
-            let said = transcribe(input, &words_file, "base", "")?;
-            let segments: Vec<Value> = read_json(&words_file)?["segments"].as_array().into_iter().flatten().take(400).cloned().collect();
-            let mut transcript = json!({ "language": said.language, "words": said.words, "segments": segments, "file": words_file });
-            if let Some(note) = said.note {
-                transcript["note"] = json!(note);
-            }
-            if said.words == 1 {
-                transcript["note"] = json!("Only one word: over music or noise it may be the speech model hearing things.");
-            }
-            transcript
-        };
+    if !transcript.is_null() {
+        out["transcript"] = transcript;
     }
     if !missing.is_empty() {
         out["notUsed"] = json!(format!("AI models not installed (their parts are left out): {}. Add with: {CLI} install <name>", missing.join(", ")));
