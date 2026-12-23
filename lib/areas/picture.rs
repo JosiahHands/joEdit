@@ -1,11 +1,12 @@
 //! Picture editing: resize, crop, rotate, flip, colors, blur, text, fit, compose (layers of pictures, text and
-//! shapes), batch, animate (Ken Burns), AI generate (image pack), upscale (upscaler asset), cutout and depth
-//! (ONNX models) and parallax (a GPU shader via fx). Pictures are `image::RgbaImage`s (see shared.rs);
-//! drawing (text, design layers, rotation, blur) is Skia.
+//! shapes), batch, animate (Ken Burns), AI generate and edit (image pack, with reference pictures and depth maps),
+//! upscale (image pack's SeedVR2, or the upscaler asset), cutout and depth (ONNX models) and parallax (on the graphics
+//! chip, core/gpu.rs). Pictures are `image::RgbaImage`s (see shared.rs); drawing (text, design layers, rotation, blur) is Skia.
 //! CLI:     joedit picture <command> <input> <output> [--flags]
 //! Library: picture::resize, picture::fit, picture::compose ...
 
-use crate::areas::{fx, video};
+use crate::areas::video;
+use crate::core::gpu::{self, Picture, Shader};
 use crate::core::shared::*;
 use image::imageops::{self, FilterType};
 use image::RgbaImage;
@@ -1061,6 +1062,21 @@ pub struct Frames {
     pub frames: u32,
 }
 
+/// How far a picture's camera move is zoomed in, and where the view is across and down the room it has (0 = left or
+/// top, 1 = right or bottom). `time` goes from 0 to 1; the move starts and ends gently.
+pub fn move_at(motion: &str, amount: f64, time: f64) -> (f64, f64, f64) {
+    let p = 0.5 - 0.5 * (std::f64::consts::PI * time).cos();
+    match motion {
+        "zoom-in" => (1.0 + amount * p, 0.5, 0.5),
+        "zoom-out" => (1.0 + amount * (1.0 - p), 0.5, 0.5),
+        "pan-left" => (1.0 + amount, 1.0 - p, 0.5),
+        "pan-right" => (1.0 + amount, p, 0.5),
+        "pan-up" => (1.0 + amount, 0.5, 1.0 - p),
+        "pan-down" => (1.0 + amount, 0.5, p),
+        _ => (1.0, 0.5, 0.5), // none
+    }
+}
+
 /// Turn a still picture into a video with a slow camera move (the "Ken Burns" effect); movie's picture scenes are
 /// made with it too. amount: how far it zooms or pans (0.15 = 15%). The picture is cropped to fill width x height.
 /// Every frame is cut from the picture at sub-pixel positions (so the slow move has no 1-pixel steps) and resized by
@@ -1093,18 +1109,7 @@ pub fn animate(input: &str, output: &str, options: &AnimateOptions) -> Result<Fr
     let (fw, fh) = ((w * cover).min(pw), (h * cover).min(ph));
     // One frame: the view at frame n, resized to the frame's size into `pixels` (memory of one frame).
     let frame = |(n, pixels): (u32, Vec<u8>)| -> Result<Vec<u8>> {
-        // p goes from 0 to 1, starting and ending gently (ease in and out).
-        let p = 0.5 - 0.5 * (std::f64::consts::PI * f64::from(n) / f64::from(frames.saturating_sub(1).max(1))).cos();
-        // How far it is zoomed in, and where the view is across and down the room it has (0 = left/top, 1 = right/bottom).
-        let (zoom, across, down) = match motion {
-            "zoom-in" => (1.0 + amount * p, 0.5, 0.5),
-            "zoom-out" => (1.0 + amount * (1.0 - p), 0.5, 0.5),
-            "pan-left" => (closest, 1.0 - p, 0.5),
-            "pan-right" => (closest, p, 0.5),
-            "pan-up" => (closest, 0.5, 1.0 - p),
-            "pan-down" => (closest, 0.5, p),
-            _ => (1.0, 0.5, 0.5), // none
-        };
+        let (zoom, across, down) = move_at(motion, amount, f64::from(n) / f64::from(frames.saturating_sub(1).max(1)));
         let (cw, ch) = (fw / zoom.clamp(1.0, 10.0), fh / zoom.clamp(1.0, 10.0));
         let (left, top) = ((pw - fw) / 2.0 + (fw - cw) * across, (ph - fh) / 2.0 + (fh - ch) * down);
         // The video has no see-through parts, so colors are resized as they are (no work on alpha).
@@ -1133,40 +1138,149 @@ pub fn animate(input: &str, output: &str, options: &AnimateOptions) -> Result<Fr
 
 // ---------- AI: make, enlarge, cut out, measure depth ----------
 
-/// Options for `generate`. Defaults: 1024x1024, 9 steps.
+/// What to draw (generate) or change (edit). Defaults: 1024x1024, the model's own number of steps, a random seed.
 #[derive(Debug, Clone, Default)]
-pub struct GenerateOptions {
+pub struct Generate {
+    pub prompt: String,
+    /// Up to MOST_REFS pictures of what must stay the same (a person, a product, a place, a style). The prompt
+    /// calls them "image 1", "image 2" ... in this order.
+    pub refs: Vec<String>,
+    /// A depth map (near = white) whose composition the picture follows: from `picture depth`, a 3D render or drawn.
+    pub depth: Option<String>,
     pub width: Option<f64>,
     pub height: Option<f64>,
     pub steps: Option<f64>,
     pub seed: Option<f64>,
+    /// "auto" (klein), "klein" or "z-image" (text only; `install image --extra z-image`).
+    pub model: Option<String>,
 }
 
-/// Make a picture from a description (image pack: Z-Image Turbo). Same seed + prompt = same picture.
+/// The most reference pictures one drawing can use.
+pub const MOST_REFS: usize = 3;
+/// The picture models of the image pack.
+pub const PICTURE_MODELS: &[&str] = &["auto", "z-image", "klein"];
+
+// How long the last picture took on this computer, for can_generate.
+fn last_seconds_file() -> std::path::PathBuf {
+    PACK_ENVIRONMENTS.join("image").join("last-seconds")
+}
+
+/// Whether pictures can be made here: { installed, engine, install, secondsPerItem (how long the last one took on this
+/// computer, null before the first), references, depth, models }.
+pub fn can_generate() -> Value {
+    let seconds = std::fs::read_to_string(last_seconds_file()).ok().and_then(|text| text.trim().parse::<f64>().ok());
+    let models: Vec<&str> = ["klein", "z-image"].into_iter().filter(|name| has_pack_model("image", name)).collect();
+    json!({
+        "installed": is_pack_installed("image") && has_pack_model("image", "klein"),
+        "engine": "FLUX.2 klein 4B",
+        "install": format!("{CLI} install image"),
+        "secondsPerItem": seconds,
+        "references": MOST_REFS,
+        "depth": true,
+        "models": models,
+    })
+}
+
+/// Make a picture from a description, with the image pack. References keep a person, product or place the same from
+/// picture to picture, and a depth map sets the composition. The same seed, prompt and references give the same picture.
 /// Answers the pack's result (bench reads seconds, loadSeconds, ramGb, vramGb).
-pub fn generate(output: &str, prompt: &str, options: &GenerateOptions) -> Result<Answer> {
-    if prompt.trim().is_empty() {
+pub fn generate(output: &str, options: &Generate) -> Result<Answer> {
+    if options.prompt.trim().is_empty() {
         bail!("Describe the picture with --prompt, e.g. --prompt \"a lighthouse at dawn, film photo\".");
     }
-    let (width, height) = (options.width.unwrap_or(1024.0), options.height.unwrap_or(1024.0));
+    let size = (options.width.unwrap_or(1024.0), options.height.unwrap_or(1024.0));
+    draw(None, output, options, size)
+}
+
+/// Change a picture by describing the change ("make it night, keep everything else the same"). The result has the
+/// input's size and framing. The prompt calls the input "image 1" and the references "image 2" ...
+/// mask: a black and white picture of the same shape; only its white parts change, the rest stays the input's own pixels.
+pub fn edit(input: &str, output: &str, options: &Generate, mask: Option<&str>) -> Result<Answer> {
+    if options.prompt.trim().is_empty() {
+        bail!("Say what to change with --prompt, e.g. --prompt \"Make it night. Keep everything else the same.\"");
+    }
+    let picture = open_picture(&require_file(input)?)?;
+    let mask = mask.map(|mask| open_picture(&require_file(mask)?)).transpose()?;
+    let size = (f64::from(picture.width()), f64::from(picture.height()));
+    if mask.is_none() {
+        return draw(Some(&picture), output, options, size);
+    }
+    with_temp_dir(|folder| {
+        let edited = file_in(folder, "edited.png");
+        let result = draw(Some(&picture), &edited, options, size)?;
+        save_picture(&keep_outside(&picture, &open_picture(&edited)?, &mask.expect("a mask")), output, 0)?;
+        Ok(result)
+    })
+}
+
+// The edited picture where the mask is white and the original where it is black, with a soft edge between them.
+fn keep_outside(original: &RgbaImage, edited: &RgbaImage, mask: &RgbaImage) -> RgbaImage {
+    let (width, height) = original.dimensions();
+    let mask = image::DynamicImage::ImageRgba8(scale_picture(mask, width, height)).to_luma8();
+    let mask = imageops::blur(&mask, (width.min(height) as f32 / 400.0).max(0.5));
+    RgbaImage::from_fn(width, height, |x, y| {
+        let (old, new, amount) = (original.get_pixel(x, y).0, edited.get_pixel(x, y).0, u32::from(mask.get_pixel(x, y).0[0]));
+        image::Rgba(std::array::from_fn(|c| ((u32::from(new[c]) * amount + u32::from(old[c]) * (255 - amount) + 127) / 255) as u8))
+    })
+}
+
+// Run the image pack for generate (no input) or edit, and save exactly width x height pixels.
+fn draw(input: Option<&RgbaImage>, output: &str, options: &Generate, (width, height): (f64, f64)) -> Result<Answer> {
     for (name, value) in [("width", width), ("height", height)] {
-        if !(64.0..=4096.0).contains(&value) {
+        if input.is_none() && !(64.0..=4096.0).contains(&value) {
             bail!("--{name} must be between 64 and 4096 pixels, got {}.", json_text(&value));
         }
     }
-    let steps = options.steps.unwrap_or(9.0);
-    if !(1.0..=100.0).contains(&steps) {
+    if let Some(steps) = options.steps
+        && !(1.0..=100.0).contains(&steps)
+    {
         bail!("--steps must be between 1 and 100, got {}.", json_text(&steps));
+    }
+    if options.refs.len() > MOST_REFS {
+        bail!("Give at most {MOST_REFS} reference pictures, got {}.", options.refs.len());
+    }
+    let model = options.model.as_deref().unwrap_or("auto");
+    if !PICTURE_MODELS.contains(&model) {
+        bail!("--model must be one of {}, got \"{model}\".", PICTURE_MODELS.join(", "));
+    }
+    if model == "z-image" && (input.is_some() || !options.refs.is_empty() || options.depth.is_some()) {
+        bail!("z-image only draws from words: references, --depth and edit need klein (leave --model out).");
     }
     let (width, height) = (width.round(), height.round());
     with_temp_dir(|folder| {
         let made = file_in(folder, "made.png");
-        let mut args = strings![made, "--prompt", prompt, "--width", width, "--height", height, "--steps", steps];
-        if let Some(seed) = options.seed {
-            args.extend(strings!["--seed", seed]);
+        let mut args = strings![made, "--prompt", options.prompt, "--width", width, "--height", height];
+        // The pack gets every picture as an upright PNG, whatever format it was (HEIC, SVG, a rotated phone photo).
+        let copy = |picture: &RgbaImage, name: &str| -> Result<String> {
+            let path = file_in(folder, name);
+            save_picture(picture, &path, 0)?;
+            Ok(path)
+        };
+        if let Some(picture) = input {
+            args.extend(strings!["--edit", copy(picture, "input.png")?]);
+        }
+        for (n, path) in options.refs.iter().enumerate() {
+            args.extend(strings!["--ref", copy(&open_picture(&require_file(path)?)?, &format!("ref-{n}.png"))?]);
+        }
+        if let Some(path) = &options.depth {
+            // In the picture's own shape: a map of another shape is trimmed like a photo would be, not squashed.
+            let shape = FitOptions { aspect: Some(format!("{width}:{height}")), focus: Some("center".into()), ..Default::default() };
+            args.extend(strings!["--depth", copy(&fit_picture(&open_picture(&require_file(path)?)?, &shape)?.0, "depth.png")?]);
+        }
+        for (name, value) in [("--steps", options.steps), ("--seed", options.seed)] {
+            if let Some(value) = value {
+                args.extend(strings![name, value.round()]);
+            }
+        }
+        if model == "z-image" {
+            args.extend(strings!["--model", model]);
         }
         let mut result = answer(run_pack("image", &args)?)?;
-        // The model draws in blocks of 16 pixels (at least 256): a bit bigger, then cropped to the exact size asked for.
+        if let Some(seconds) = result.get("seconds") {
+            let _ = std::fs::write(last_seconds_file(), seconds.to_string());
+        }
+        // The model draws in blocks of 16 pixels (at least 256 on a side, at most about 2 megapixels in all): resized and
+        // trimmed here to the exact size asked for.
         let picture = open_picture(&made)?;
         let rendered = format!("{}x{}", picture.width(), picture.height());
         let exact = if picture.dimensions() == (width as u32, height as u32) {
@@ -1182,18 +1296,51 @@ pub fn generate(output: &str, prompt: &str, options: &GenerateOptions) -> Result
     })
 }
 
-/// Make a picture bigger with AI-restored detail (upscaler asset, Real-ESRGAN). scale: 2, 3 or 4.
-/// style: "photo" for real-world pictures, "art" for drawings, anime and graphics. Answers { width, height, model }.
-pub fn upscale(input: &str, output: &str, scale: f64, style: &str) -> Result<Answer> {
+/// The engines `upscale` can use.
+pub const UPSCALE_ENGINES: &[&str] = &["auto", "seedvr2", "esrgan"];
+
+/// Make a picture bigger with AI-restored detail. scale: 2, 3 or 4. style: "photo" for real-world pictures, "art" for
+/// drawings, anime and graphics. engine: "seedvr2" (the image pack's restorer, Apple Silicon, the most faithful),
+/// "esrgan" (the upscaler asset, any system) or "auto" (seedvr2 for photos where it is installed, else esrgan).
+/// Answers { width, height, model }.
+pub fn upscale(input: &str, output: &str, scale: f64, style: &str, engine: &str) -> Result<Answer> {
     require_file(input)?;
-    let folder = ASSETS.join("upscaler");
-    let program = folder.join(exe_name("realesrgan-ncnn-vulkan"));
-    if !program.exists() {
-        bail!("Upscaling needs the upscaler. Run: {CLI} install upscaler");
-    }
     if ![2.0, 3.0, 4.0].contains(&scale) {
         bail!("--scale must be 2, 3 or 4.");
     }
+    if !UPSCALE_ENGINES.contains(&engine) {
+        bail!("--engine must be one of {}, got \"{engine}\".", UPSCALE_ENGINES.join(", "));
+    }
+    let esrgan = ASSETS.join("upscaler").join(exe_name("realesrgan-ncnn-vulkan")).exists();
+    if engine == "seedvr2" || (engine == "auto" && has_pack_model("image", "upscale") && (style != "art" || !esrgan)) {
+        return upscale_seedvr2(input, output, scale);
+    }
+    if !esrgan {
+        let best = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { format!(" (or, slower and more faithful: {CLI} install image --extra upscale)") } else { String::new() };
+        bail!("Upscaling needs the upscaler. Run: {CLI} install upscaler{best}");
+    }
+    upscale_esrgan(input, output, scale, style)
+}
+
+// SeedVR2, in the image pack's worker.
+fn upscale_seedvr2(input: &str, output: &str, scale: f64) -> Result<Answer> {
+    let picture = open_picture(input)?;
+    let (width, height) = (f64::from(picture.width()) * scale, f64::from(picture.height()) * scale);
+    with_temp_dir(|temp| {
+        let (source, big) = (file_in(temp, "in.png"), file_in(temp, "big.png"));
+        save_picture(&picture, &source, 0)?;
+        let mut result = answer(run_pack("image", &strings![big, "--upscale", source, "--width", width, "--height", height])?)?;
+        resize(&big, output, width, height)?;
+        result.insert("width".into(), json!(width));
+        result.insert("height".into(), json!(height));
+        Ok(result)
+    })
+}
+
+// Real-ESRGAN, a program of its own.
+fn upscale_esrgan(input: &str, output: &str, scale: f64, style: &str) -> Result<Answer> {
+    let folder = ASSETS.join("upscaler");
+    let program = folder.join(exe_name("realesrgan-ncnn-vulkan"));
     let model = if style == "art" { "realesrgan-x4plus-anime" } else { "realesrgan-x4plus" };
     // The upright picture as a PNG for the upscaler.
     let picture = open_picture(input)?;
@@ -1361,8 +1508,67 @@ pub struct ParallaxOptions {
     pub depth_map: Option<String>,
 }
 
+/// A 2.5D camera move on the graphics chip: the picture moves by its depth map, near things more than far things.
+/// Films draw their parallax scenes with it too.
+pub struct Parallax {
+    picture: Picture,
+    depth: Picture,
+    cover: [f32; 2],
+    motion: String,
+    amount: f64,
+    size: (u32, u32),
+}
+
+impl Parallax {
+    /// depth_map: near is white, far is black (from `depth`).
+    pub fn new(input: &str, depth_map: &str, motion: &str, amount: f64, width: u32, height: u32) -> Result<Parallax> {
+        if !PARALLAX_MOTIONS.contains(&motion) {
+            bail!("Unknown motion \"{motion}\". Motions: {}", PARALLAX_MOTIONS.join(", "));
+        }
+        let load = |file: &str| -> Result<RgbaImage> { Ok(shrink_inside(open_picture(file)?, Some(2560.0), Some(2560.0))) };
+        let (picture, depth) = (load(input)?, load(depth_map)?);
+        // The depth is a table of numbers, not a colour.
+        let numbers = gpu::Format { colour: gpu::Colour { curve: gpu::Curve::Linear, ..gpu::Colour::SRGB }, ..gpu::Format::RGBA };
+        // "cover": show the middle of the picture at the frame's shape.
+        let frame_shape = width as f32 / height as f32;
+        let shape = picture.width() as f32 / picture.height() as f32;
+        let cover = if frame_shape > shape { [1.0, shape / frame_shape] } else { [frame_shape / shape, 1.0] };
+        // As sharp as the closest view needs, no bigger: a bigger one would shimmer.
+        let fit = (width as f32 / cover[0] * 1.25 / picture.width() as f32).min(1.0);
+        let small = |side: u32| ((side as f32 * fit).round() as u32).max(1);
+        let image = Picture::from_frame(picture.as_raw(), picture.width(), picture.height(), &gpu::Format::RGBA)?;
+        Ok(Parallax {
+            cover,
+            picture: image.resized(small(picture.width()), small(picture.height()))?,
+            depth: Picture::from_frame(depth.as_raw(), depth.width(), depth.height(), &numbers)?,
+            motion: motion.to_string(),
+            amount,
+            size: (width, height),
+        })
+    }
+
+    /// The picture at `time` (0 to 1) through the move.
+    pub fn at(&self, time: f64) -> Result<Picture> {
+        let numbers = [("offset", "vec2"), ("cover", "vec2"), ("zoom", "float"), ("focus", "float")];
+        let shader = Shader::wgsl("parallax", PARALLAX_SHADER, &["image", "depth"], &numbers)?;
+        let (t, amount) = (time.clamp(0.0, 1.0), self.amount);
+        let ease = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
+        let (mut ox, mut oy, mut zoom, mut focus) = (0.0, 0.0, 0.06 * amount, 0.5); // a little zoom hides the picture's edges
+        match self.motion.as_str() {
+            "dolly" => (zoom, focus) = (0.06 * amount + 0.16 * amount * ease, 0.2),
+            "orbit" => (ox, oy) = (0.03 * amount * (std::f64::consts::TAU * t).sin(), 0.015 * amount * (std::f64::consts::TAU * t).cos()),
+            "pan-left" => ox = 0.035 * amount * (1.0 - 2.0 * ease),
+            "pan-right" => ox = -0.035 * amount * (1.0 - 2.0 * ease),
+            "rise" => oy = 0.03 * amount * (1.0 - 2.0 * ease),
+            _ => oy = -0.03 * amount * (1.0 - 2.0 * ease), // fall
+        }
+        let numbers: [(&str, &[f32]); 4] = [("offset", &[ox as f32, oy as f32]), ("cover", &self.cover), ("zoom", &[zoom as f32]), ("focus", &[focus as f32])];
+        shader.draw(self.size.0, self.size.1, &[&self.picture, &self.depth], &numbers)
+    }
+}
+
 /// 2.5D camera move: the picture is split into layers by its depth map and the "camera" moves, so near things
-/// move more than far things. Rendered on the GPU (fx::shader_frame, raylib). Answers { frames, motion }.
+/// move more than far things. Rendered on the GPU (Parallax). Answers { frames, motion }.
 pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<Answer> {
     require_file(input)?;
     let (duration, amount) = (options.duration.unwrap_or(5.0), options.amount.unwrap_or(1.0));
@@ -1382,39 +1588,18 @@ pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<
                 map
             }
         };
-        // The picture and its depth map on the GPU (at most 2560 px), drawn by the parallax shader for every frame.
-        let load = |file: &str| -> Result<RgbaImage> { Ok(shrink_inside(open_picture(file)?, Some(2560.0), Some(2560.0))) };
-        let picture = load(input)?;
-        let depth_picture = load(&map)?; // grey: the shader reads its red
-        // "cover": show the middle of the picture at the frame's shape.
-        let frame_shape = f64::from(width) / f64::from(height);
-        let picture_shape = f64::from(picture.width()) / f64::from(picture.height());
-        let cover = if frame_shape > picture_shape { vec![1.0, picture_shape / frame_shape] } else { vec![frame_shape / picture_shape, 1.0] };
-        let textures = [
-            ("image", fx::Pixels { pixels: picture.as_raw(), width: picture.width(), height: picture.height() }),
-            ("depth", fx::Pixels { pixels: depth_picture.as_raw(), width: depth_picture.width(), height: depth_picture.height() }),
-        ];
+        let scene = Parallax::new(input, &map, motion, amount, width, height)?;
         let mut writer = write_video(output, &VideoOptions { width, height, fps, ..Default::default() })?;
+        let mut reader = gpu::Reader::new(width, height, &gpu::Format::RGBA, 2)?;
         let frames = js_round(duration * fps).max(1.0) as u32;
         for n in 0..frames {
-            let t = (f64::from(n) / fps / duration).min(1.0);
-            let ease = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
-            let (mut ox, mut oy, mut zoom, mut focus) = (0.0, 0.0, 0.06 * amount, 0.5); // a little zoom hides the picture's edges
-            match motion {
-                "dolly" => (zoom, focus) = (0.06 * amount + 0.16 * amount * ease, 0.2),
-                "orbit" => (ox, oy) = (0.03 * amount * (std::f64::consts::TAU * t).sin(), 0.015 * amount * (std::f64::consts::TAU * t).cos()),
-                "pan-left" => ox = 0.035 * amount * (1.0 - 2.0 * ease),
-                "pan-right" => ox = -0.035 * amount * (1.0 - 2.0 * ease),
-                "rise" => oy = 0.03 * amount * (1.0 - 2.0 * ease),
-                _ => oy = -0.03 * amount * (1.0 - 2.0 * ease), // fall
+            if let Some(done) = reader.read(&scene.at(f64::from(n) / fps / duration)?)? {
+                writer.write(&done)?;
+                reader.recycle(done);
             }
-            let uniforms = fx::Uniforms::from([
-                ("offset".to_string(), fx::UniformValue::List(vec![ox, oy])),
-                ("cover".to_string(), fx::UniformValue::List(cover.clone())),
-                ("zoom".to_string(), fx::UniformValue::Number(zoom)),
-                ("focus".to_string(), fx::UniformValue::Number(focus)),
-            ]);
-            writer.write(&fx::shader_frame(PARALLAX_SHADER, width, height, &uniforms, &textures)?)?;
+        }
+        while let Some(done) = reader.last()? {
+            writer.write(&done)?;
         }
         writer.finish()?;
         let mut result = json!({ "frames": frames, "motion": motion });
@@ -1425,73 +1610,41 @@ pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<
     })
 }
 
-// For every pixel, find which part of the picture lands there after the camera moves
-// (a few refinement steps), so near and far parts move by different amounts.
-const PARALLAX_SHADER: &str = "#version 330
-out vec4 finalColor;
-uniform sampler2D image;
-uniform sampler2D depth;
-uniform vec2 resolution;
-uniform vec2 offset;
-uniform vec2 cover;
-uniform float zoom;
-uniform float focus;
-void main() {
-  vec2 uv = gl_FragCoord.xy / resolution;
-  vec2 screen = 0.5 + (uv - 0.5) * cover;       // fill the frame, keeping the picture's shape
-  vec2 s = screen;
-  for (int k = 0; k < 8; k++) {
-    float d = texture(depth, s).r;               // 1 = near, 0 = far
-    float z = 1.0 + zoom * (0.25 + 0.75 * d);    // near things grow more when the camera moves in
-    s = 0.5 + (screen - 0.5) / z - offset * (d - focus);
+// For every pixel, find which part of the picture lands there after the camera moves (a few refinement steps), so near
+// and far parts move by different amounts.
+const PARALLAX_SHADER: &str = "fn shade(uv: vec2f) -> vec4f {
+  let screen = 0.5 + (uv - 0.5) * n.cover; // fill the frame, keeping the picture's shape
+  var s = screen;
+  for (var k = 0; k < 8; k++) {
+    let d = see(depth, s).r;                       // 1 = near, 0 = far
+    let z = 1.0 + n.zoom * (0.25 + 0.75 * d);      // near things grow more when the camera moves in
+    s = 0.5 + (screen - 0.5) / z - n.offset * (d - n.focus);
   }
-  finalColor = vec4(texture(image, clamp(s, 0.001, 0.999)).rgb, 1.0);
+  return vec4f(see(image, clamp(s, vec2f(0.001), vec2f(0.999))).rgb, 1.0);
 }";
 
 /// Color grade a picture with the same looks as video (see video::grade). strength 0..1 mixes it with the original.
 /// See-through parts stay see-through, and any picture joEdit reads works (SVG, HEIC, phone photos turned upright).
 pub fn grade(input: &str, output: &str, look: &str, strength: f64) -> Result<()> {
+    let look = video::LookSpec::Name(look.to_string()).look()?;
     if strength <= 0.0 {
-        video::grade_graph(look, 1.0, "0:v", "out", "")?; // still refuse an unknown look
         return convert(input, output, 0);
     }
-    through_ffmpeg(input, output, None, |from, to| video::grade(from, to, look, strength))
+    with_look(input, output, &video::Look { strength: strength.min(1.0), ..look }, None)
 }
 
 /// Film effects on a picture (see video::effects). See-through parts stay see-through; letterbox bars are solid black.
 pub fn effects(input: &str, output: &str, chosen: &video::Effects) -> Result<()> {
-    video::effects_graph(chosen, "0:v", "out", "")?; // refuse "no effect given" before any work
-    through_ffmpeg(input, output, chosen.letterbox.filter(|l| *l > 0.0), |from, to| video::effects(from, to, chosen))
+    chosen.check()?;
+    with_look(input, output, &video::Look::default().with_effects(chosen), chosen.frame())
 }
 
-// Run an ffmpeg picture edit (which keeps only color) on the picture's colors, then put its alpha back.
-// letterbox: the bars' shape, so they come back as solid black.
-fn through_ffmpeg(input: &str, output: &str, letterbox: Option<f64>, edit: impl Fn(&str, &str) -> Result<()>) -> Result<()> {
+fn with_look(input: &str, output: &str, look: &video::Look, letterbox: Option<f64>) -> Result<()> {
     let picture = open_picture(input)?;
     let (width, height) = picture.dimensions();
-    with_temp_dir(|folder| {
-        let (source, made) = (file_in(folder, "in.png"), file_in(folder, "out.png"));
-        let mut opaque = picture.clone();
-        opaque.pixels_mut().for_each(|p| p.0[3] = 255);
-        save_picture(&opaque, &source, 0)?;
-        edit(&source, &made)?;
-        let mut done = open_picture(&made)?;
-        if done.dimensions() != (width, height) {
-            bail!("The edit changed the picture's size.");
-        }
-        for (pixel, original) in done.pixels_mut().zip(picture.pixels()) {
-            pixel.0[3] = original.0[3];
-        }
-        if let Some(ratio) = letterbox {
-            let bar = ((f64::from(height) - f64::from(width) / ratio) / 2.0).max(0.0) as u32;
-            for y in (0..bar.min(height)).chain(height.saturating_sub(bar)..height) {
-                for x in 0..width {
-                    done.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
-                }
-            }
-        }
-        save_picture(&done, output, 0)
-    })
+    let light = Picture::from_frame(picture.as_raw(), width, height, &gpu::Format::RGBA)?;
+    let done = video::letterboxed(look.prepare(1.0)?.draw(&light, 0)?, letterbox)?.to_frame(&gpu::Format::RGBA)?;
+    save_picture(&RgbaImage::from_raw(width, height, done).context("The graphics chip gave a picture of the wrong size.")?, output, 0)
 }
 
 /// Change format based on the output file extension (e.g. .png -> .jpg, .webp, .avif). quality 1..100 (0 = the format's default).
@@ -1500,6 +1653,20 @@ pub fn convert(input: &str, output: &str, quality: u32) -> Result<()> {
 }
 
 // ---------- Commands ----------
+
+// The flags generate and edit share.
+fn generate_flags(a: &Args) -> Result<Generate> {
+    Ok(Generate {
+        prompt: a.flag("prompt").unwrap_or("").to_string(),
+        refs: ["ref", "ref2", "ref3"].iter().filter_map(|name| a.flag_string(name)).collect(),
+        depth: a.flag_string("depth"),
+        width: a.number("width")?,
+        height: a.number("height")?,
+        steps: a.number("steps")?,
+        seed: a.number("seed")?,
+        model: a.flag_string("model"),
+    })
+}
 
 pub fn commands() -> Commands {
     Commands::from([
@@ -1629,27 +1796,40 @@ pub fn commands() -> Commands {
         (
             "generate",
             Command::new(
-                r#"generate <output.png> --prompt "what to show, style, light" [--width 1024] [--height 1024] [--seed N] [--steps 9]  (needs: install image)"#,
+                format!(
+                    r#"generate <output.png> --prompt "what to show, style, light" [--ref a.png] [--ref2 b.png] [--ref3 c.png] [--depth map.png] [--width 1024] [--height 1024] [--steps 4] [--seed N] [--model {}]  (--ref: a person, product or place to keep the same, "image 1" in the prompt; needs: install image)"#,
+                    PICTURE_MODELS.join("|")
+                ),
                 |a| {
                     if a.arg(0).is_empty() {
                         bail!("Missing output path.");
                     }
-                    let options = GenerateOptions {
-                        width: Some(optional_number_flag(a, "width", 1024.0)?),
-                        height: Some(optional_number_flag(a, "height", 1024.0)?),
-                        steps: Some(optional_number_flag(a, "steps", 9.0)?),
-                        seed: a.number("seed")?,
-                    };
-                    generate(a.arg(0), a.flag("prompt").unwrap_or(""), &options)
+                    generate(a.arg(0), &generate_flags(a)?)
+                },
+            ),
+        ),
+        (
+            "edit",
+            Command::new(
+                r#"edit <input> <output.png> --prompt "what to change" [--ref a.png] [--ref2 b.png] [--ref3 c.png] [--mask white-changes.png] [--steps 4] [--seed N]  (keeps the size and framing; the input is "image 1" in the prompt, --ref "image 2"; needs: install image)"#,
+                |a| {
+                    let (input, output) = in_out(a)?;
+                    edit(&input, &output, &generate_flags(a)?, a.flag("mask"))
                 },
             ),
         ),
         (
             "upscale",
-            Command::new("upscale <input> <output> [--scale 2|3|4] [--style photo|art]  (needs: install upscaler)", |a| {
-                let (input, output) = in_out(a)?;
-                upscale(&input, &output, optional_number_flag(a, "scale", 4.0)?, a.flag("style").unwrap_or("photo"))
-            }),
+            Command::new(
+                format!(
+                    "upscale <input> <output> [--scale 2|3|4] [--style photo|art] [--engine {}]  (needs: install upscaler, or on Apple Silicon the better install image --extra upscale)",
+                    UPSCALE_ENGINES.join("|")
+                ),
+                |a| {
+                    let (input, output) = in_out(a)?;
+                    upscale(&input, &output, optional_number_flag(a, "scale", 4.0)?, a.flag("style").unwrap_or("photo"), a.flag("engine").unwrap_or("auto"))
+                },
+            ),
         ),
         (
             "cutout",
@@ -1690,7 +1870,7 @@ pub fn commands() -> Commands {
         // Looks and effects are shared with video (ffmpeg works on single pictures too).
         (
             "grade",
-            Command::new("grade <input> <output> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid [--strength 0..1]", |a| {
+            Command::new("grade <input> <output> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid|film-print|film-night|film-portrait|film-slide|film-silver|film-faded|look.cube [--strength 0..1]", |a| {
                 let (input, output) = in_out(a)?;
                 grade(&input, &output, &string_flag(a, "look")?, optional_number_flag(a, "strength", 1.0)?)?;
                 answer(())

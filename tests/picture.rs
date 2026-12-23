@@ -307,8 +307,8 @@ fn depth_makes_a_near_white_far_black_map() {
 
 #[test]
 fn parallax_moves_near_parts_more_than_far_parts() {
-    if !has_raylib() {
-        return skip("no GPU raylib can start (raylib missing, or no display)");
+    if !has_gpu() {
+        return skip("no graphics chip");
     }
     setup();
     // A hand-made depth map: the top half is near (white), the bottom half far (black).
@@ -378,7 +378,7 @@ fn compose_draws_a_design_from_layers() {
     assert_eq!((result["width"].as_u64(), result["height"].as_u64(), result["layers"].as_u64()), (Some(300), Some(200), Some(3)));
     assert_eq!(pixel(&file("design.png"), 10, 90), "srgb(255,0,0)"); // the picture
     assert_eq!(pixel(&file("design.png"), 250, 10), "srgb(255,255,255)"); // background
-    assert_eq!(pixel(&file("design.png"), 225, 165), "srgb(124,92,255)"); // brand primary color
+    assert_eq!(pixel(&file("design.png"), 225, 165), "srgb(216,54,42)"); // the brand's primary colour
     fs::write(file("bad-design.json"), json!({ "layers": [{ "x": 1 }] }).to_string()).unwrap();
     assert!(cli(&["picture", "compose", &file("bad-design.json"), &file("x.png")]).stderr.contains("needs an image, a text or a color"));
 }
@@ -729,6 +729,108 @@ fn generate_gives_exactly_the_size_asked_for() {
     assert_eq!((result["width"].as_f64(), result["height"].as_f64()), (Some(300.0), Some(270.0)));
     assert!(result["rendered"].is_string(), "{result}");
     assert_eq!(cli(&["picture", "generate", &file("x.png"), "--prompt", "a cup", "--width", "10"]).code, 1);
+}
+
+// The error of a command that must be refused.
+fn refused(args: &[&str]) -> String {
+    let run = cli(args);
+    assert_eq!(run.code, 1, "{args:?}: {}", run.stdout);
+    run.stdout + &run.stderr
+}
+
+#[test]
+fn generate_and_edit_refuse_what_they_cannot_draw_before_starting_a_model() {
+    setup();
+    let (input, out) = (file("in.png"), file("never.png"));
+    let said = refused(&["picture", "generate", &out, "--prompt", "a cup", "--model", "dall-e"]);
+    assert!(said.contains("auto, z-image, klein"), "{said}");
+    let said = refused(&["picture", "generate", &out, "--prompt", "a cup", "--model", "z-image", "--ref", &input]);
+    assert!(said.contains("need klein"), "{said}");
+    let said = refused(&["picture", "generate", &out, "--prompt", "a cup", "--ref", &file("no-such.png")]);
+    assert!(said.contains("no-such.png"), "{said}");
+    let said = refused(&["picture", "edit", &input, &out]);
+    assert!(said.contains("Say what to change"), "{said}");
+    let four = picture::Generate { prompt: "a cup".into(), refs: vec![input.clone(); 4], ..Default::default() };
+    assert!(picture::generate(&out, &four).unwrap_err().to_string().contains("at most 3"));
+    let said = refused(&["picture", "upscale", &input, &out, "--engine", "magic"]);
+    assert!(said.contains("auto, seedvr2, esrgan"), "{said}");
+}
+
+#[test]
+fn can_generate_says_how_to_install_the_picture_models() {
+    let can = picture::can_generate();
+    assert!(can["installed"].is_boolean() && can["engine"].is_string(), "{can}");
+    assert!(can["install"].as_str().unwrap().ends_with("install image"), "{can}");
+    assert!(can["secondsPerItem"].is_null() || can["secondsPerItem"].is_number(), "{can}");
+}
+
+#[test]
+fn a_masked_edit_keeps_every_pixel_outside_the_mask() {
+    let home = fake_home("picture-edit");
+    if fake_image_pack(&home).is_none() {
+        return skip("no uv");
+    }
+    // The stand-in pack answers a red picture whatever it is asked.
+    paint(&file("blue.png"), 400, 200, |x, _| [0, 0, (x / 2) as u8, 255]);
+    paint(&file("right.png"), 400, 200, |x, _| if x >= 200 { WHITE } else { [0, 0, 0, 255] });
+    let run = |args: &[&str]| {
+        let run = cli_in(&home, &home, args, &[]);
+        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+        fs::read_to_string(home.join("asked-with.txt")).unwrap()
+    };
+    let asked = run(&["picture", "edit", &file("blue.png"), &file("half.png"), "--prompt", "make it red", "--mask", &file("right.png"), "--ref", &file("right.png")]);
+    assert_eq!(asked, "ref:1 edit:1 depth:0");
+    assert_eq!(info(&file("half.png")), picture_info(400, 200, "PNG"));
+    assert_eq!(rgba(&file("half.png"), Some("180x200+0+0")), rgba(&file("blue.png"), Some("180x200+0+0")));
+    assert_eq!(pixel(&file("half.png"), 300, 100), "srgb(255,0,0)");
+    // Without a mask the whole picture is the model's, at the input's size.
+    run(&["picture", "edit", &file("blue.png"), &file("whole.png"), "--prompt", "make it red"]);
+    assert_eq!((pixel(&file("whole.png"), 5, 5).as_str(), info(&file("whole.png")).width), ("srgb(255,0,0)", 400));
+    let asked = run(&["picture", "generate", &file("three.png"), "--prompt", "x", "--ref", &file("blue.png"), "--ref2", &file("right.png"), "--depth", &file("right.png"), "--width", "64", "--height", "64"]);
+    assert_eq!(asked, "ref:2 edit:0 depth:1");
+    cli_in(&home, &home, &["jobs", "stop"], &[]);
+}
+
+// Real drawing with the installed klein model.
+fn has_klein() -> bool {
+    has_pack("image") && picture::can_generate()["installed"] == true
+}
+
+#[test]
+fn a_depth_map_and_a_reference_shape_the_picture() {
+    if !has_klein() {
+        return skip("image pack not installed");
+    }
+    setup();
+    // A near ball on the left of a far wall, and its color. (A reference that shows one plain thing in the middle of nothing
+    // can win from the depth map: the model then keeps that thing where it was.)
+    paint(&file("ball-red.png"), 320, 240, |_, _| [220, 30, 30, 255]);
+    paint(&file("ball-depth.png"), 512, 320, |x, y| if in_circle(x, y, 130.0, 160.0, 90.0) { [230, 230, 230, 255] } else { [20, 20, 20, 255] });
+    let result = ok_json(&[
+        "picture", "generate", &file("ball.png"), "--prompt", "A glossy ball in the color of image 1 floats in front of a plain white wall. Studio photograph.",
+        "--ref", &file("ball-red.png"), "--depth", &file("ball-depth.png"), "--width", "512", "--height", "320", "--seed", "1",
+    ]);
+    assert_eq!((result["model"].as_str(), result["steps"].as_f64()), (Some("klein"), Some(4.0)), "{result}");
+    let redness = |region: &str| {
+        let pixels = rgba(&file("ball.png"), Some(region));
+        pixels.chunks(4).map(|p| f64::from(p[0]) - f64::from(p[1])).sum::<f64>() / (pixels.len() / 4) as f64
+    };
+    assert!(redness("60x60+100+130") > 80.0, "no red ball where the depth map has it: {}", redness("60x60+100+130"));
+    assert!(redness("60x60+400+130") < 30.0, "red where the wall is: {}", redness("60x60+400+130"));
+}
+
+#[test]
+fn edit_changes_what_it_is_told_to_at_the_same_size() {
+    if !has_klein() {
+        return skip("image pack not installed");
+    }
+    setup();
+    let result = ok_json(&["picture", "edit", &subject(), &file("blue-ball.png"), "--prompt", "Make the red ball blue. Keep its place, its size and the white background the same.", "--seed", "1"]);
+    assert_eq!((result["width"].as_f64(), result["height"].as_f64()), (Some(320.0), Some(240.0)));
+    let middle = rgba(&file("blue-ball.png"), Some("1x1+160+120"));
+    let corner = rgba(&file("blue-ball.png"), Some("1x1+10+10"));
+    assert!(middle[2] > middle[0], "{middle:?}");
+    assert!(corner[..3].iter().all(|c| *c > 200), "{corner:?}");
 }
 
 #[test]

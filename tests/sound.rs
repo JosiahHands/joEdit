@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use joedit::areas::sound;
-use joedit::core::shared::{FFMPEG, probe};
+use joedit::core::shared::{AI_MODELS, FFMPEG, LICENCE_CONDITIONS, check_licence, probe};
 use std::fs;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -280,6 +280,17 @@ fn timeline_places_loops_and_pans_clips_from_json() {
     assert!(level(&file("timeline.wav"), 6.5, 1.0, "anull") > -40.0, "loop stopped");
     let side = |pan: &str| level(&file("timeline.wav"), 3.2, 1.0, &format!("pan=mono|c0={pan},highpass=f=300"));
     assert!(side("c0") - side("c1") > 20.0, "pan did not move the tone left");
+}
+
+#[test]
+fn a_looped_voice_keeps_the_ambience_down_each_time_it_speaks() {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=1000:duration=0.5", &file("loop-voice.wav")]);
+    let clips = serde_json::json!([{ "file": "duck-music.wav", "role": "ambience" }, { "file": "loop-voice.wav", "role": "voice", "loop": true }]);
+    let _ = &*DUCK_FILES;
+    fs::write(file("loop-clips.json"), clips.to_string()).unwrap();
+    let result = ok_json(&["sound", "timeline", &file("loop-clips.json"), &file("loop-voice-mix.wav"), "--length", "4"]);
+    assert_eq!(result["speech"].as_array().unwrap().len(), 1, "{result}");
+    near(result["speech"][0][1].as_f64().unwrap(), 4.0, 0.1);
 }
 
 #[test]
@@ -671,4 +682,208 @@ fn design_stops_a_script_that_never_ends() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("endless loop"), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+// ---------- Effects from words (the sfx and stable-audio models) ----------
+
+#[test]
+fn generate_checks_its_flags_and_names_the_install() {
+    let home = fake_home("generate-home");
+    let run = |args: &[&str]| cli_in(&home, &home, &[&["sound", "generate", "hit.wav"], args].concat(), &[]);
+    for (args, words) in [
+        (&["--duration", "3"][..], "--prompt"),
+        (&["--prompt", "a door slams", "--duration", "0"][..], "--duration"),
+        (&["--prompt", "a door slams", "--model", "nonsense"][..], "nonsense"),
+        (&["--prompt", "a door slams"][..], "joedit "), // what to install, or that there is no engine for this system
+    ] {
+        let result = run(args);
+        assert_eq!(result.code, 1, "{args:?}");
+        assert!(result.stderr.contains(words), "{args:?}: {}", result.stderr);
+    }
+    assert!(!home.join("hit.wav").exists());
+    let can = sound::can_generate();
+    assert!(can["install"].as_str().unwrap().starts_with("joedit install "), "{can}");
+}
+
+#[test]
+fn a_model_with_conditions_asks_for_its_licence_first() {
+    let home = fake_home("licence-home");
+    let result = cli_in(&home, &home, &["install", "stable-audio"], &[]);
+    assert_eq!(result.code, 1);
+    assert!(result.stderr.contains("--accept-licence") && result.stderr.contains("Stability"), "{}", result.stderr);
+    assert!(!home.join(".models").join("licences.json").exists());
+}
+
+#[test]
+fn a_loop_of_any_length_is_heard_where_it_plays() {
+    // 2.01 s is no whole number of the 50 ms steps speech is measured in: the 21st time it speaks is at 40.2 s.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=1000:duration=0.5", "-af", "apad=whole_dur=2.01", &file("odd-loop.wav")]);
+    let clips = serde_json::json!([{ "file": "duck-music.wav", "role": "ambience", "loop": true }, { "file": "odd-loop.wav", "role": "voice", "loop": true }]);
+    let _ = &*DUCK_FILES;
+    fs::write(file("odd-loop.json"), clips.to_string()).unwrap();
+    let result = ok_json(&["sound", "timeline", &file("odd-loop.json"), &file("odd-loop-mix.wav"), "--length", "42"]);
+    let speech = result["speech"].as_array().unwrap();
+    assert_eq!(speech.len(), 21, "{result}");
+    near(speech[20][0].as_f64().unwrap(), 40.2, 0.06);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_model_whose_licence_nobody_accepted_is_never_used() {
+    // Its files are here (copied, or left by an older install), but no record says that somebody accepted.
+    let home = fake_home("licence-files-home");
+    fake_audio_engine(&home, "stable-audio", &file("tone.wav"), 2, 2);
+    let generate = || cli_in(&home, &home, &["sound", "generate", "rain.wav", "--prompt", "rain"], &[]);
+    for record in [None, Some("{\"stable-audio\": false}")] {
+        if let Some(record) = record {
+            fs::write(home.join(".models").join("licences.json"), record).unwrap();
+        }
+        let made = generate();
+        assert!(made.code == 1 && made.stderr.contains("install sfx"), "{record:?}: {}{}", made.stdout, made.stderr);
+    }
+}
+
+#[test]
+fn generate_makes_an_effect_from_words() {
+    // The sfx model takes half a minute, so only the quick one runs in tests.
+    if !has_model("stable-audio") {
+        return skip("stable-audio model not installed");
+    }
+    let result = ok_json(&["sound", "generate", &file("door.wav"), "--prompt", "a heavy wooden door slams shut", "--duration", "2", "--seed", "7", "--model", "stable-audio"]);
+    near(duration(&file("door.wav")), 2.0, 0.1);
+    assert_eq!(result["seed"], 7);
+    assert!(result["hit"].as_f64().unwrap() < 2.0);
+}
+
+#[test]
+fn a_licence_with_conditions_is_asked_once_and_remembered() {
+    // With a stand-in: a test never accepts a real licence.
+    let record = DIR.join("licence-record").join("licences.json");
+    let ask = |accepted: bool| check_licence("stand-in", "Only for tests.", accepted, &record);
+    let error = ask(false).unwrap_err().to_string();
+    assert!(error.contains("Only for tests.") && error.contains("install stand-in --accept-licence"), "{error}");
+    assert!(!record.exists());
+    ask(true).unwrap();
+    ask(false).unwrap();
+    assert!(check_licence("another", "Other terms.", false, &record).is_err(), "one acceptance is not for every model");
+}
+
+#[test]
+fn every_model_that_is_not_freely_licensed_has_its_conditions_written() {
+    for (name, model) in AI_MODELS.iter() {
+        let free = ["MIT", "Apache-2.0", "BSD", "CC0", "CC-BY-4.0"].iter().any(|licence| model.license.starts_with(licence));
+        let asks = LICENCE_CONDITIONS.iter().any(|(n, _)| n == name);
+        assert!(free != asks, "{name} ({}): free {free}, asks {asks}", model.license);
+    }
+    assert!(LICENCE_CONDITIONS.iter().all(|(name, _)| AI_MODELS.contains_key(name)));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_short_effect_is_cut_at_its_hit_and_levelled_after_the_cut() {
+    // The stand-in model makes a second of sound with a quiet hit at 0.5 s. Asked for 0.2 s, that hit is the sound.
+    let home = fake_home("short-effect-home");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.05*sin(2*PI*800*t)*gte(t,0.5)*exp(-12*(t-0.5))':s=48000:d=1", &file("late-hit.wav")]);
+    fake_audio_engine(&home, "sfx", &file("late-hit.wav"), 2, 2);
+    let run = |name: &str, duration: &str| {
+        let made = cli_in(&home, &home, &["sound", "generate", name, "--prompt", "a tap", "--duration", duration, "--model", "sfx"], &[]);
+        assert_eq!(made.code, 0, "{}", made.stderr);
+        let made: serde_json::Value = serde_json::from_str(made.stdout.trim()).unwrap();
+        (made["hit"].as_f64().unwrap(), home.join(name).to_string_lossy().into_owned())
+    };
+    let (hit, short) = run("short.wav", "0.2");
+    near(duration(&short), 0.2, 0.01);
+    near(sound::peak_db(&short).unwrap(), -3.0, 0.3);
+    near(hit, 0.02, 0.011);
+    // A sound as long as the model made it is not cut: its hit stays where it was.
+    let (hit, whole) = run("whole.wav", "1");
+    near(hit, 0.5, 0.02);
+    near(sound::peak_db(&whole).unwrap(), -3.0, 0.3);
+    // Nothing was cut off its beginning, so it does not fade in.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=800:sample_rate=48000:duration=1", &file("late-hit.wav")]);
+    let (_, steady) = run("steady.wav", "1");
+    near(level(&steady, 0.0, 0.05, "anull"), level(&steady, 0.4, 0.05, "anull"), 1.0);
+}
+
+#[test]
+#[cfg(unix)]
+fn stopping_joedit_stops_the_engine_it_started() {
+    let home = fake_home("stop-engine-home");
+    fake_audio_engine(&home, "sfx", &file("tone.wav"), 2, 2);
+    // It takes a moment to stop, as the real one does.
+    let engine = format!("#!/bin/sh\ntrap 'sleep 0.05; exit 1' TERM\necho $$ >> '{}'\nwhile :; do sleep 0.1; done\n", home.join("engine.pid").display());
+    fs::write(home.join("libs").join("audio").join("audiocpp_cli"), engine).unwrap();
+    let mut joedit = std::process::Command::new(env!("CARGO_BIN_EXE_joedit")).args(["sound", "generate", "x.wav", "--prompt", "a tap"]).env("JOEDIT_HOME", &home).current_dir(&home).spawn().unwrap();
+    let engine = || fs::read_to_string(home.join("engine.pid")).unwrap_or_default().trim().to_string();
+    assert!(wait_until(10.0, || !engine().is_empty()), "the engine never started");
+    // Answers whether there was such a program to send the signal to.
+    let signal = |name: &str, pid: &str| std::process::Command::new("kill").args([name, pid]).stderr(std::process::Stdio::null()).status().unwrap().success();
+    assert!(signal("-TERM", &joedit.id().to_string()));
+    joedit.wait().unwrap();
+    // An engine that was stopped is not one that failed: it is not started again on the processor.
+    assert_eq!(engine().lines().count(), 1, "the engine was started again");
+    assert!(wait_until(3.0, || !signal("-0", &engine())), "the engine runs on without joEdit");
+}
+
+// ---------- A voice stays clear ----------
+
+// How loud one tone is in a sound between two times, in dB (0: a full-scale tone).
+fn tone_level(path: &str, hz: f64, from: f64, to: f64) -> f64 {
+    let sound = sound::decode(path, from, Some(to)).unwrap();
+    let step = 2.0 * std::f64::consts::PI * hz / f64::from(sound::RATE);
+    let part = |wave: fn(f64) -> f64| sound[0].iter().enumerate().map(|(n, v)| f64::from(*v) * wave(step * n as f64)).sum::<f64>() * 2.0 / sound[0].len() as f64;
+    20.0 * part(f64::sin).hypot(part(f64::cos)).max(1e-9).log10()
+}
+
+#[test]
+fn music_and_ambience_go_down_as_far_as_a_voice_needs() {
+    // The voice is a 1000 Hz tone in bursts like syllables (0.15 s of every 0.25), from 1.5 to 4.5 s of the mix.
+    let folder = DIR.join("clear-voice");
+    fs::create_dir_all(&folder).unwrap();
+    let at = |name: &str| folder.join(name).to_string_lossy().into_owned();
+    let tone = |name: &str, sound: &str| run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc='{sound}':s=48000:d=7"), &at(name)]);
+    tone("voice.wav", "0.2*sin(2*PI*1000*t)*lt(mod(t,0.25),0.15)*lt(t,3)");
+    tone("quiet-voice.wav", "0.02*sin(2*PI*1000*t)*lt(mod(t,0.25),0.15)*lt(t,3)");
+    tone("music.wav", "0.4*sin(2*PI*500*t)");
+    tone("sea.wav", "0.4*sin(2*PI*700*t)");
+    tone("far-sea.wav", "0.01*sin(2*PI*700*t)");
+    let mix = |name: &str, voice: &str, music: &str, ambience: &str, duck: Option<f64>| {
+        let clip = |file: &str, role: &str| sound::Clip { file: at(file), role: Some(role.into()), ..Default::default() };
+        let mut clips = vec![sound::Clip { at: Some(1.5), ..clip(voice, "voice") }];
+        clips.extend((!music.is_empty()).then(|| clip(music, "music")));
+        clips.extend((!ambience.is_empty()).then(|| clip(ambience, "ambience")));
+        sound::mix_clips(&clips, &at(name), &sound::MixOptions { length: Some(6.5), duck }).unwrap();
+        at(name)
+    };
+    // A syllable (2.53 to 2.63 s) over a bed, and how far that bed went down from where it starts (0.2 to 1 s), in dB.
+    let over = |mixed: &str, bed: f64| tone_level(mixed, 1000.0, 2.53, 2.63) - tone_level(mixed, bed, 2.0, 4.0);
+    let dip = |mixed: &str, bed: f64| tone_level(mixed, bed, 0.2, 1.0) - tone_level(mixed, bed, 2.0, 4.0);
+    for voice in ["voice.wav", "quiet-voice.wav"] {
+        let mixed = mix("all.wav", voice, "music.wav", "sea.wav", None);
+        assert!(over(&mixed, 500.0) > 17.0 && over(&mixed, 700.0) > 17.0, "{voice}: music {} dB and sea {} dB under it", over(&mixed, 500.0), over(&mixed, 700.0));
+        assert!(over(&mixed, 500.0) < 26.0, "{voice}: the music went down more than it needs");
+    }
+    // Ambience that is far under the voice already stays as it is; music always goes down a little.
+    let mixed = mix("far.wav", "voice.wav", "", "far-sea.wav", None);
+    near(dip(&mixed, 700.0), 0.0, 0.3);
+    // An amount that was asked for is exact.
+    let mixed = mix("exact.wav", "quiet-voice.wav", "music.wav", "", Some(6.0));
+    near(dip(&mixed, 500.0), 6.0, 0.3);
+    near(tone_level(&mixed, 1000.0, 2.53, 2.63), 20.0 * 0.02f64.log10(), 0.3);
+}
+
+#[test]
+fn lengthen_fills_a_long_clip_without_a_gap() {
+    // 5 seconds of noise for a 17 second clip (as `video generate --sound` does with a model's 30 seconds).
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=a=0.3:d=5:r=48000", &file("noise5.wav")]);
+    sound::lengthen(&file("noise5.wav"), &file("noise17.wav"), 17.0).unwrap();
+    near(duration(&file("noise17.wav")), 17.0, 0.01);
+    // As loud in every tenth of a second, seams included.
+    let audio = joedit::areas::listen::mono_samples(&file("noise17.wav"), 16000, 0.0, None).unwrap();
+    let loudness: Vec<f64> = audio[..16000 * 169 / 10].chunks(1600).map(|c| (c.iter().map(|v| f64::from(v * v)).sum::<f64>() / c.len() as f64).sqrt()).collect();
+    let average = loudness.iter().sum::<f64>() / loudness.len() as f64;
+    assert!(loudness.iter().all(|l| (l / average - 1.0).abs() < 0.25), "{loudness:?}");
+    // Shorter than the sound: only cut.
+    sound::lengthen(&file("noise5.wav"), &file("noise3.wav"), 3.0).unwrap();
+    near(duration(&file("noise3.wav")), 3.0, 0.01);
 }

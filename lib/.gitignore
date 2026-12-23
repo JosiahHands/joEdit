@@ -11,3 +11,4 @@ libs/.*
 .joedit-setup
 packs/*/.joedit-recipe
 libs/onnxruntime/
+libs/audio/

@@ -1,10 +1,11 @@
-//! fx: GPU effects, LUTs, the agent's own GLSL, transitions and galleries (raylib in libs/raylib).
+//! fx: GPU effects, LUTs, the agent's own GLSL, transitions and galleries.
 //! Run with: cargo test --test fx
 
 mod common;
 
 use common::*;
 use joedit::areas::fx;
+use joedit::strings;
 use std::fs;
 use std::sync::LazyLock;
 
@@ -19,8 +20,8 @@ static FX_FILES: LazyLock<()> = LazyLock::new(|| {
 });
 
 fn fx_files() -> bool {
-    if !has_raylib() {
-        skip("no GPU raylib can start (raylib missing, or no display)");
+    if !has_gpu() {
+        skip("no graphics chip");
         return false;
     }
     LazyLock::force(&FX_FILES);
@@ -39,23 +40,14 @@ fn near_color(actual: &str, r: i32, g: i32, b: i32) {
 }
 
 #[test]
-fn raylib_is_included_for_every_system_and_missing_driver_functions_are_explained() {
+fn raylib_is_included_for_every_system() {
     for (platform, arch) in [("darwin", "arm64"), ("win32", "x64"), ("linux", "x64"), ("linux", "arm64")] {
         assert!(fx::raylib_file(platform, arch).exists(), "{platform} {arch}");
     }
-    // On Windows the shader functions come from the driver by name; a driver without one says so.
-    for missing in [0isize, 1, 3, -1] {
-        let error = fx::driver_function("glCreateShader", |_| missing as *const std::ffi::c_void).unwrap_err().to_string();
-        assert!(error.contains("graphics driver has no glCreateShader"), "{error}");
-    }
-    assert!(fx::driver_function("glCreateShader", |_| 0x1000 as *const std::ffi::c_void).is_ok());
 }
 
 #[test]
 fn list_names_the_effects_and_about_80_transitions() {
-    if !has_raylib() {
-        return skip("no GPU raylib can start (raylib missing, or no display)");
-    }
     let all = ok_json(&["fx", "list"]);
     let (effects, transitions) = (all["count"]["effects"].as_u64().unwrap(), all["count"]["transitions"].as_u64().unwrap());
     assert!(effects >= 40 && transitions >= 70, "{}", all["count"]);
@@ -152,6 +144,13 @@ fn transitions_refuse_no_length_and_report_the_real_length() {
     if !fx_files() {
         return;
     }
+    // The agent's own: the second clip comes in from the left, up to `edge`.
+    fs::write(file("own-wipe.glsl"), "uniform float edge = 1.0;\nvec4 transition(vec2 p) {\n  return p.x < edge * progress ? getToColor(p) : getFromColor(p);\n}\n").unwrap();
+    let own = |set: &str| cli(&["fx", "transition", &file("fx-a.mp4"), &file("fx-b.mp4"), &file("fx-own.mp4"), "--name", &file("own-wipe.glsl"), "--duration", "1", "--set", set]);
+    assert_eq!(own("edge=0.5").code, 0);
+    assert!(own("nope=1").stderr.contains("Its settings: edge"));
+    fs::write(file("own-wipe.glsl"), "vec4 effect(vec2 uv) { return pixel(uv); }").unwrap();
+    assert!(own("").stderr.contains("vec4 transition(vec2 p)"));
     let zero = cli(&["fx", "transition", &file("fx-a.mp4"), &file("fx-b.mp4"), &file("x.mp4"), "--name", "fade", "--duration", "0"]);
     assert!(zero.code == 1 && zero.stderr.contains("more than 0"), "{}", zero.stderr);
     let result = ok_json(&["fx", "transition", &file("fx-still.png"), &file("fx-a.mp4"), &file("fx-still-a.mp4"), "--name", "cube", "--duration", "0.5"]);
@@ -208,4 +207,145 @@ fn a_clip_goes_through_the_gpu_without_losing_or_reordering_frames() {
         assert!(level < last - 20.0, "frames out of order at {time} s: {level} after {last}");
         last = level;
     }
+}
+
+// Run effects on a small picture of one color; answers the middle pixel.
+fn after(names: &str, set: &str, time: f64, color: [u8; 4]) -> [u8; 4] {
+    let names: Vec<String> = names.split(',').map(String::from).collect();
+    let steps = fx::prepare_effects(&names, &fx::parse_set(set).unwrap(), None).unwrap();
+    let pixels = fx::effect_frame(color.repeat(32 * 32), 32, 32, &steps, fx::Moment { time, ..Default::default() }).unwrap();
+    pixels[(16 * 32 + 16) * 4..][..4].try_into().unwrap()
+}
+
+#[test]
+fn settings_move_between_their_keys() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    let grey = [200, 200, 200, 255];
+    // `amount` goes from the picture to the inverted picture.
+    let at = |time| i32::from(after("invert", "invert.amount=0@1>1@3", time, grey)[0]);
+    assert_eq!((at(0.0), at(1.0), at(3.0), at(9.0)), (200, 200, 55, 55));
+    assert!((at(2.0) - 128).abs() <= 1 && (at(1.5) - 177).abs() <= 1, "{} {}", at(2.0), at(1.5)); // smooth: 0.156 of the way at a quarter
+    let linear = i32::from(after("invert", "amount=0@1>1@3:linear", 1.5, grey)[0]);
+    let hold = i32::from(after("invert", "amount=0@1>1@3:hold", 2.9, grey)[0]);
+    assert!((linear - 164).abs() <= 1 && hold == 200, "{linear} {hold}");
+    // Colors move too, and "duotone.dark" is only for duotone.
+    assert_eq!(after("duotone", "duotone.dark=#000000@0>#FF0000@2,light=#000000@0>#FF0000@2", 2.0, grey), [255, 0, 0, 255]);
+    let mistake = |set: &str| fx::prepare_effects(&["blur".to_string()], &fx::parse_set(set).unwrap(), None).err().unwrap().to_string();
+    assert!(mistake("radius=0@0>5").contains("value@second"), "{}", mistake("radius=0@0>5"));
+    assert!(mistake("radius=0@2>5@1").contains("forward in time"));
+}
+
+#[test]
+fn settings_in_pixels_shrink_in_a_draft_with_their_keys() {
+    let set = fx::parse_set("blur.radius=0@0>24@1.5,strength=2").unwrap();
+    let small = fx::scaled_settings(&["blur".to_string(), "bloom".to_string()], &set, 0.5).unwrap();
+    assert_eq!(small["blur.radius"], "0@0:smooth>12@1.5:smooth");
+    assert_eq!((small["bloom.radius"].as_str(), small["strength"].as_str()), ("8", "2"));
+}
+
+#[test]
+fn a_lut_reads_the_colors_its_domain_says() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    let run = |cube: &str| {
+        fs::write(file("domain.cube"), cube).unwrap();
+        let steps = fx::prepare_effects(&["lut".to_string()], &Default::default(), Some(&file("domain.cube"))).unwrap();
+        fx::effect_frame([200, 100, 50, 255].repeat(16), 4, 4, &steps, Default::default()).unwrap()[..3].to_vec()
+    };
+    // A table that changes nothing for colors 0..2: colors 0..1 lie in its first half.
+    let rows = |most: f64| (0..8).map(|n| format!("{} {} {}\n", most * f64::from(n & 1), most * f64::from(n >> 1 & 1), most * f64::from(n >> 2))).collect::<String>();
+    // Graphics chips round a little differently, so one step off is right too.
+    let is = |found: Vec<u8>, wanted: [u8; 3]| assert!(found.iter().zip(wanted).all(|(a, b)| a.abs_diff(b) <= 1), "{found:?} is not {wanted:?}");
+    is(run(&format!("LUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2\n{}", rows(2.0))), [200, 100, 50]);
+    is(run(&format!("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0 2\n{}", rows(1.0))), [100, 50, 25]);
+    fs::write(file("domain.cube"), format!("LUT_3D_SIZE 2\nDOMAIN_MIN 1 0 0\n{}", rows(1.0))).unwrap();
+    let wrong = fx::prepare_effects(&["lut".to_string()], &Default::default(), Some(&file("domain.cube"))).err().unwrap().to_string();
+    assert!(wrong.contains("DOMAIN_MIN"), "{wrong}");
+}
+
+#[test]
+fn an_agents_glsl_declares_its_own_settings_and_can_work_in_light() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    // A global made from a setting works too.
+    fs::write(file("mine.glsl"), "uniform float strength = 0.5;\nuniform vec3 tone = vec3(1.0, 0.0, 0.0);\nfloat twice = strength * 2.0;\nvec4 effect(vec2 uv) { return vec4(tone * twice, 1.0); }\n").unwrap();
+    assert_eq!(after(&file("mine.glsl"), "", 0.0, [9, 9, 9, 255]), [255, 0, 0, 255]);
+    assert_eq!(after(&file("mine.glsl"), "mine.strength=0@0>0.4@1,tone=#00FF00", 1.0, [9, 9, 9, 255]), [0, 204, 0, 255]);
+    // A quarter of the light of white is 137, not 64.
+    fs::write(file("half.glsl"), "vec4 effectInLight(vec2 uv) { vec4 c = lightAt(uv); return vec4(c.rgb * 0.25, c.a); }\n").unwrap();
+    assert_eq!(after(&file("half.glsl"), "", 0.0, [255, 255, 255, 255]), [137, 137, 137, 255]);
+}
+
+#[test]
+fn every_transition_starts_and_ends_on_its_pictures_and_takes_its_settings() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    let (from, to) = ([40, 90, 160, 255].repeat(64 * 36), [220, 180, 60, 255].repeat(64 * 36));
+    let frame = |name: &str, set: &str, progress: f64| {
+        let shader = fx::prepare_transition(name, &fx::parse_set(set).unwrap()).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let pixels = fx::transition_frame(&shader, &from, &to, 64, 36, progress).unwrap();
+        <[u8; 4]>::try_from(&pixels[(10 * 64 + 40) * 4..][..4]).unwrap()
+    };
+    let near = |a: [u8; 4], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 3);
+    for name in fx::all_transitions().keys() {
+        let (first, last) = (frame(name, "", 0.0), frame(name, "", 1.0));
+        assert!(near(first, &from) && near(last, &to), "{name}: {first:?} {last:?}");
+    }
+    // These three keep their settings behind a note before the semicolon; 3.2 ignored them.
+    assert!(near(frame("fadecolor", "color=#FF0000,colorPhase=0.5", 0.5), &[255, 0, 0, 255]));
+    assert!(frame("burn", "color=#0000FF", 0.5)[2] > frame("burn", "color=#FF0000", 0.5)[2] + 60);
+    assert!(near(frame("pixelize", "squaresMin=4 4,steps=0", 1.0), &to));
+}
+
+#[test]
+fn a_see_through_webm_stays_see_through() {
+    if !fx_files() {
+        return;
+    }
+    // VP9 and VP8 keep transparency beside the picture; ffprobe calls both yuv420p.
+    let alpha = |clip: &str| {
+        let frame = joedit::core::shared::grab_frame(clip, 0.2, None).unwrap().unwrap();
+        frame.pixels[(32 * 64 + 32) * 4..][..4].to_vec()
+    };
+    for (name, encoder) in [("vp9", strings!["-c:v", "libvpx-vp9"]), ("vp8", strings!["-c:v", "libvpx", "-auto-alt-ref", "0"])] {
+        let clip = file(&format!("fx-clear-{name}.webm"));
+        let mut args = strings!["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xE0C020@0.2:s=64x64:r=10:d=0.5,format=yuva420p"];
+        args.extend(encoder);
+        args.extend(strings!["-pix_fmt", "yuva420p", "-b:v", "1M", clip]);
+        run_ffmpeg(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(joedit::core::shared::probe(&clip).unwrap().video().unwrap().pix_fmt.as_deref(), Some("yuva420p"), "{name}");
+        assert!(alpha(&clip)[3].abs_diff(51) <= 2, "{name}: {:?}", alpha(&clip));
+        for output in ["webm", "mov"] {
+            let made = file(&format!("fx-clear-{name}-out.{output}"));
+            ok(&["fx", "apply", &clip, &made, "--effect", "invert"]);
+            let color = alpha(&made);
+            assert!(color[3].abs_diff(51) <= 2 && color[2] > 180 && color[0] < 60, "{name} to {output}: {color:?}");
+        }
+        // As a layer on a video, the video shows through: 80% of dark blue, 20% of yellow.
+        let over = file(&format!("fx-clear-{name}-over.mp4"));
+        ok(&["video", "overlay", &file("fx-a.mp4"), &clip, &over, "--width", "1"]);
+        frame_at(&over, 0.2, &file("fx-over.png"));
+        near_color(&pixel(&file("fx-over.png"), 160, 90), 0x46, 0x5a, 0x6d);
+    }
+}
+
+#[test]
+fn an_agents_whole_shader_reads_and_writes_plain_values() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    // White at half alpha, and a color where the picture covers nothing, come through as they are.
+    let run = |code: &str, picture: &[u8]| {
+        let source = format!("#version 330\nout vec4 finalColor;\nuniform sampler2D photo;\nuniform vec2 resolution;\nvoid main() {{ {code} }}\n");
+        let pictures = [("photo", fx::Pixels { pixels: picture, width: 4, height: 4 })];
+        fx::shader_frame(&source, 4, 4, &Default::default(), &pictures).unwrap()[..4].to_vec()
+    };
+    let hidden = [200, 100, 50, 0].repeat(16);
+    assert_eq!(run("finalColor = vec4(1.0, 1.0, 1.0, 0.5) + texture(photo, vec2(0.5)) * 0.0;", &hidden), [255, 255, 255, 128]);
+    assert_eq!(run("finalColor = texture(photo, gl_FragCoord.xy / resolution);", &hidden), hidden[..4]);
 }

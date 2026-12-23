@@ -454,6 +454,21 @@ fn interpolate_raises_the_frame_rate() {
 }
 
 #[test]
+fn interpolate_keeps_the_whole_clip_to_its_last_frame() {
+    // As the 14B video model makes them: 81 frames at 16 a second, here grey with a white last one.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=gray:size=160x96:rate=16,drawbox=c=white:t=fill:enable='eq(n,80)'",
+        "-frames:v", "81", "-pix_fmt", "yuv420p", &file("sixteen.mp4"),
+    ]);
+    ok_json(&["video", "interpolate", &file("sixteen.mp4"), &file("twentyfour.mp4"), "--fps", "24", "--method", "motion"]);
+    let made = info(&file("twentyfour.mp4"));
+    near(made.duration, 122.0 / 24.0, 0.001); // 81/16 s is 121.5 frames
+    frame_at(&file("twentyfour.mp4"), 5.0, &file("last-frame.png"));
+    let pixels = rgba(&file("last-frame.png"), None);
+    assert!(pixels[0] > 240, "the last frame is lost: {:?}", &pixels[..4]);
+}
+
+#[test]
 fn interpolate_with_ai_keeps_the_length_and_the_sound() {
     if !has_asset("interpolator") {
         return skip("interpolator asset not installed");
@@ -481,24 +496,45 @@ fn upscale_makes_a_video_bigger_with_ai_detail_keeping_its_sound() {
 }
 
 #[test]
+fn generate_says_what_is_wrong_before_any_long_work() {
+    setup();
+    let refused = |extra: &[&str], words: &str| {
+        let mut args = vec!["video", "generate", "never.mp4"];
+        args.extend(extra);
+        let run = cli(&args);
+        assert!(run.code == 1 && run.stderr.contains(words), "{extra:?}: {}", run.stderr);
+    };
+    refused(&[], "--prompt");
+    refused(&["--prompt", "Sound: only a sound"], "Describe the clip");
+    refused(&["--prompt", "a wave", "--upscale", "huge"], "--upscale must be");
+    refused(&["--prompt", "a wave", "--image", "no-such.png"], "no-such.png");
+    refused(&["--prompt", "a wave", "--image", &file("in.mp4"), "--end-image", "no-such.png"], "no-such.png");
+    refused(&["--prompt", "a wave", "--end-image", &file("in.mp4")], "--image first.png");
+    refused(&["--prompt", "a wave", "--sound"], "after \"Sound:\"");
+    let can = joedit::areas::video::can_generate();
+    assert_eq!((can["installed"].as_bool(), can["install"].as_str().map(|i| i.contains("install videogen"))), (Some(has_pack("videogen")), Some(true)));
+}
+
+#[test]
 fn generate_makes_a_clip_from_a_description_on_this_gpu() {
     if !has_pack("videogen") {
         return skip("videogen pack not installed");
     }
     setup();
-    // 256x240 renders as 256x256 (blocks of 32): the file must still be exactly the size asked for, as reported.
+    // 256x272 renders as 256x256 (blocks of 32): the file must still be exactly the size asked for, as reported.
     let result = ok_json(&[
         "video", "generate", &file("gen.mp4"), "--prompt", "waves rolling onto a beach at sunset",
-        "--seconds", "1", "--width", "256", "--height", "240", "--seed", "1",
+        "--seconds", "1", "--width", "256", "--height", "272", "--seed", "1",
     ]);
     assert_eq!(
         [&result["frames"], &result["rendered"]["width"], &result["rendered"]["height"], &result["width"], &result["height"]],
-        [&json!(25), &json!(256), &json!(256), &json!(256), &json!(240)]
+        [&json!(24), &json!(256), &json!(256), &json!(256), &json!(272)]
     );
-    assert!(["full", "gpu", "offload", "small", "mps", "cpu"].contains(&result["memory"].as_str().unwrap_or("")));
+    assert!(["streamed", "full", "gpu", "offload", "small", "cpu"].contains(&result["memory"].as_str().unwrap_or("")));
+    assert_eq!(result["model"], json!("wan-5b")); // without a picture there is one choice
     let made = info(&file("gen.mp4"));
-    assert_eq!((made.width, made.height), (256, 240));
-    near(made.duration, 1.04, 0.05);
+    assert_eq!((made.width, made.height), (256, 272));
+    near(made.duration, 1.0, 0.01);
 }
 
 #[test]
@@ -933,4 +969,39 @@ fn captions_take_layout_flags() {
     frame_at(&file("cap-layout.mp4"), 1.0, &file("cap-l-after.png"));
     assert!(region_diff(&file("cap-l-before.png"), &file("cap-l-after.png"), "320x80+0+0") > 0.03, "no caption at the top");
     assert!(region_diff(&file("cap-l-before.png"), &file("cap-l-after.png"), "320x80+0+160") < 0.03, "caption at the bottom");
+}
+
+#[test]
+fn an_edit_in_place_keeps_every_frame_and_all_the_sound() {
+    setup();
+    let clip = file("uneven.mp4");
+    // Picture and sound of different lengths, both ways round.
+    for (picture, sound) in [("4", "0.5"), ("1", "3")] {
+        for edit in [&["effects", "--vignette", "0.5"][..], &["grade", "--look", "warm"], &["effects", "--letterbox", "2.39"]] {
+            run_ffmpeg(&[
+                "-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=red:s=64x64:r=24:d={picture}"), "-f", "lavfi", "-i", &format!("sine=d={sound}"), "-pix_fmt", "yuv420p", &clip,
+            ]);
+            ok(&["video", edit[0], &clip, &clip, edit[1], edit[2]]);
+            let made = probe(&clip).unwrap();
+            near(made.video().unwrap().duration.unwrap(), picture.parse().unwrap(), 0.001);
+            near(made.audio().unwrap().duration.unwrap(), sound.parse().unwrap(), 0.05);
+        }
+    }
+}
+
+#[test]
+fn footage_with_an_odd_changing_frame_rate_gets_a_usual_one() {
+    setup();
+    // Frames 1 ms to 37 ms apart: the file states 2000 frames a second, and has about 46.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=r=1000:s=64x64:d=1", "-vf", "select='eq(mod(n,37),0)+eq(mod(n,53),0)'",
+        "-fps_mode", "vfr", "-enc_time_base", "1/1000", "-pix_fmt", "yuv420p", &file("odd-rate.mp4"),
+    ]);
+    assert!(info(&file("odd-rate.mp4")).fps > 500.0);
+    ok(&["video", "grade", &file("odd-rate.mp4"), &file("odd-rate-out.mp4"), "--look", "warm"]);
+    ok(&["fx", "transition", &file("odd-rate.mp4"), &file("odd-rate.mp4"), &file("odd-rate-join.mp4"), "--name", "fade", "--duration", "0.3"]);
+    for made in ["odd-rate-out.mp4", "odd-rate-join.mp4"] {
+        assert_eq!(info(&file(made)).rate, "48/1", "{made}");
+    }
+    near(info(&file("odd-rate-out.mp4")).duration, 1.0, 0.05);
 }

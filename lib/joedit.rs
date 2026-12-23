@@ -1,12 +1,13 @@
 //! joEdit: one entry point for every tool.
-//! Usage: joedit <area> <command> ...   (areas: picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d)
+//! Usage: joedit <area> <command> ...   (areas: film, picture, video, sound, look, listen, graphics, fx, movie, voice, music, 3d)
 //!        joedit doctor | setup | check <file> | packs | install <add-on, model, asset or pack> | bench | jobs | update
+//!        joedit guide [topic ...]  (the craft and every command, one topic at a time)
 //!        joedit --version  (joEdit X.Y.Z)
 //!        joedit            (lists every command)
-//! This file also holds the top-level commands: doctor, setup, check, bench, jobs and update.
+//! This file also holds the top-level commands: doctor, setup, check, bench, jobs, update and guide.
 //! It is the program, and also the library's `joedit::cli` module (movie render uses `check`).
 
-use joedit::areas::{fx, graphics, listen, look, movie, music, picture, sound, three_d, video, voice};
+use joedit::areas::{film, fx, graphics, listen, look, movie, music, picture, sound, three_d, video, voice};
 use joedit::core::shared::*;
 use std::fs;
 use std::path::Path;
@@ -14,6 +15,7 @@ use std::path::Path;
 // Each area is a group of commands: joedit <area> <command>.
 fn areas() -> Vec<(&'static str, Commands)> {
     vec![
+        ("film", film::commands()),
         ("picture", picture::commands()),
         ("video", video::commands()),
         ("sound", sound::commands()),
@@ -122,7 +124,8 @@ const LIBRARIES: &[(&str, &str)] = &[
     ("ort", "runs AI models on the onnxruntime add-on (libs/onnxruntime): speech to text, voices, cutout, depth, search by meaning"),
     ("tokenizers", "turns text into tokens for the AI models"),
     ("rustysynth", "plays MIDI scores with the instruments SoundFont (music compose)"),
-    ("libloading", "loads the raylib add-on (libs/raylib) for GPU effects, transitions and shaders"),
+    ("wgpu", "the graphics chip (Metal, Vulkan, DirectX 12): GPU effects, particles, transitions and shaders, without a window"),
+    ("libloading", "loads the raylib add-on (libs/raylib) for the live preview window"),
     ("rquickjs", "runs agent-written JavaScript (canvas drawings, sound designs)"),
     ("tungstenite", "talks to Chrome (DevTools protocol) for HTML pages"),
     ("ureq", "downloads for install and update (nothing else goes online)"),
@@ -157,7 +160,9 @@ pub fn doctor() -> Result<Answer> {
         .map(|a| {
             let (found, current) = ((a.found)(), (a.current)());
             let mut entry = json!({ "name": a.name, "found": found, "neededFor": a.does, "optional": true });
-            if !found {
+            if !(a.supported)() {
+                entry["note"] = json!("not made for this system");
+            } else if !found {
                 entry["fix"] = json!(format!("{CLI} install {}", a.name));
             } else if !current && !is_source_checkout() {
                 entry["fix"] = json!(format!("{CLI} setup (brings it up to this version)"));
@@ -353,7 +358,7 @@ pub fn bench(only: &[String], output: &str) -> Result<Answer> {
         Some(match name {
             "image" => (
                 "768x768 picture",
-                picture::generate(&file(&format!("picture-{n}.png")), "a lighthouse on a cliff at dawn, film photo", &picture::GenerateOptions { width: Some(768.0), height: Some(768.0), seed, ..Default::default() }),
+                picture::generate(&file(&format!("picture-{n}.png")), &picture::Generate { prompt: "a lighthouse on a cliff at dawn, film photo".into(), width: Some(768.0), height: Some(768.0), seed, ..Default::default() }),
             ),
             "song" => ("30 s instrumental song", music::song(&file(&format!("song-{n}.wav")), "upbeat indie pop, guitar, drums, bass", &music::SongOptions { duration: Some(30.0), seed, ..Default::default() })),
             "clone" => ("one cloned sentence", {
@@ -371,7 +376,7 @@ pub fn bench(only: &[String], output: &str) -> Result<Answer> {
             }),
             "videogen" => (
                 "5 s clip, 832x480",
-                video::generate(&file(&format!("clip-{n}.mp4")), "waves rolling onto a beach at sunset", &video::GenerateOptions { seconds: Some(5.0), width: Some(832.0), height: Some(480.0), seed, ..Default::default() }),
+                video::generate(&file(&format!("clip-{n}.mp4")), &video::GenerateVideo { prompt: "waves rolling onto a beach at sunset".into(), seconds: Some(5.0), width: Some(832.0), height: Some(480.0), seed, ..Default::default() }),
             ),
             _ => return None,
         })
@@ -488,7 +493,13 @@ fn download_and_swap(latest: &str, zip_name: &str, work: &Path, exe: &Path) -> (
     let prepared = (|| -> Result<_> {
         let zip = work.join("joEdit.zip");
         eprintln!("Downloading joEdit {latest} ({zip_name})");
-        download(&format!("{RELEASES}/latest/download/{zip_name}"), &zip)?;
+        let release = format!("{RELEASES}/download/v{latest}"); // that release, also if a newer one appears meanwhile
+        download(&format!("{release}/{zip_name}"), &zip)?;
+        let sums = work.join("SHA256SUMS");
+        download(&format!("{release}/SHA256SUMS"), &sums)?;
+        if !fs::read_to_string(&sums)?.contains(&format!("{}  {zip_name}", sha256_of(&zip)?)) {
+            bail!("The download of {zip_name} is not the released file (its checksum differs): nothing was changed. Try again.");
+        }
         unzip(&zip, &work.join("new"))?;
         // The zip holds a joEdit/ folder, or (Windows) the files themselves.
         let new = if work.join("new").join("joEdit").is_dir() { work.join("new").join("joEdit") } else { work.join("new") };
@@ -567,6 +578,63 @@ fn swap_in(new: &Path, work: &Path, exe: &Path, incoming: &Path) -> (Result<()>,
     (result, all_back)
 }
 
+// ---------- guide: the craft and every command, one topic at a time ----------
+
+/// The guide's topics, in the order they are listed: (name, text). They are built into the program, so an installed
+/// joEdit always has the guide of its own version. "film" is AGENTS.md, the page agents start from.
+pub const GUIDE: &[(&str, &str)] = &[
+    ("film", include_str!("AGENTS.md")),
+    ("ad", include_str!("guide/ad.md")),
+    ("story", include_str!("guide/story.md")),
+    ("explainer", include_str!("guide/explainer.md")),
+    ("social", include_str!("guide/social.md")),
+    ("music-video", include_str!("guide/music-video.md")),
+    ("product", include_str!("guide/product.md")),
+    ("footage", include_str!("guide/footage.md")),
+    ("camera", include_str!("guide/camera.md")),
+    ("cutting", include_str!("guide/cutting.md")),
+    ("type", include_str!("guide/type.md")),
+    ("colour", include_str!("guide/colour.md")),
+    ("sound", include_str!("guide/sound.md")),
+    ("prompts", include_str!("guide/prompts.md")),
+    ("picture", include_str!("guide/picture.md")),
+    ("video", include_str!("guide/video.md")),
+    ("voice", include_str!("guide/voice.md")),
+    ("music", include_str!("guide/music.md")),
+    ("graphics", include_str!("guide/graphics.md")),
+    ("fx", include_str!("guide/fx.md")),
+    ("3d", include_str!("guide/3d.md")),
+    ("look", include_str!("guide/look.md")),
+    ("listen", include_str!("guide/listen.md")),
+    ("movie", include_str!("guide/movie.md")),
+    ("setup", include_str!("guide/setup.md")),
+];
+
+const GUIDE_USAGE: &str = "guide [topic ...]  → the craft and every command, one topic at a time (alone: the list of topics)";
+
+// Print these topics, or the list of topics. Plain text, not JSON: it is written to be read.
+fn guide(topics: &[String]) -> i32 {
+    let names: Vec<&str> = GUIDE.iter().map(|(name, _)| *name).collect();
+    if let Some(unknown) = topics.iter().find(|topic| !topic.starts_with("--") && !names.contains(&topic.as_str())) {
+        let guess = closest(unknown, &names).map(|g| format!(" Did you mean \"{g}\"?")).unwrap_or_default();
+        eprintln!("There is no guide topic \"{unknown}\".{guess} Topics: {}", names.join(", "));
+        return 1;
+    }
+    let chosen: Vec<&str> = topics.iter().filter_map(|topic| GUIDE.iter().find(|(name, _)| name == topic)).map(|(_, text)| *text).collect();
+    if !chosen.is_empty() {
+        // Reading only the start (`| head`) closes the pipe early: that is fine.
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), chosen.join("\n").as_bytes());
+        return 0;
+    }
+    println!("{CLI} guide <topic ...>\n");
+    for (name, text) in GUIDE {
+        // Each topic opens with "# name: what it is about".
+        let title = text.lines().next().unwrap_or("");
+        println!("  {name:<12} {}", title.split_once(": ").map_or(title, |(_, about)| about));
+    }
+    0
+}
+
 // ---------- the CLI ----------
 
 // Top-level commands: joedit <command>.
@@ -586,7 +654,9 @@ fn tools() -> Commands {
         ),
         (
             "install",
-            Command::new("install <add-on, model, asset or pack> [--extra sft,base,xl]  (--extra: the song pack's bigger models)", |a| install(a.arg(0), a.flag("extra").unwrap_or(""))),
+            Command::new("install <film, or an add-on, model, asset or pack> [--extra z-image,upscale] [--accept-licence]  (film: everything a film needs; --extra: more models of a pack: song has sft,base,xl; image has z-image,upscale; videogen has 14b; --accept-licence: for a model whose licence has conditions, after reading them)", |a| {
+                if a.arg(0) == "film" { film::install_film(&film::Engines::here()) } else { install(a.arg(0), a.flag("extra").unwrap_or(""), a.is_true("accept-licence")) }
+            }),
         ),
         (
             "bench",
@@ -644,6 +714,7 @@ fn help(areas: &[(&str, Commands)], tools: &Commands) {
     for command in tools.values() {
         println!("  {}", command.usage);
     }
+    println!("  {GUIDE_USAGE}");
     println!("  --version  → joEdit {VERSION}");
 }
 
@@ -657,6 +728,9 @@ pub fn run_joedit(argv: &[String]) -> i32 {
         return 0;
     }
     let rest = argv.get(1..).unwrap_or_default();
+    if first == "guide" {
+        return guide(rest);
+    }
     let area = areas.iter().find(|(name, _)| *name == first);
     // The areas that have a command of this name.
     let home = |command: &str| -> Vec<&str> { areas.iter().filter(|(_, commands)| commands.contains_key(command)).map(|(name, _)| *name).collect() };
@@ -682,6 +756,7 @@ pub fn run_joedit(argv: &[String]) -> i32 {
     if !first.is_empty() && first != "help" {
         let mut names: Vec<&str> = areas.iter().map(|(name, _)| *name).collect();
         names.extend(tools.keys().copied());
+        names.push("guide");
         let guess = closest(first, &names).map(|g| format!(" Did you mean \"{g}\"?")).unwrap_or_default();
         eprintln!("Unknown area or command: {first}.{guess}\n");
         code = 1;
@@ -691,6 +766,9 @@ pub fn run_joedit(argv: &[String]) -> i32 {
 }
 
 pub fn main() {
+    // Microsoft's ONNX Runtime sends usage data to Microsoft, keeps a device ID for it, and may wait for the upload
+    // forever as the program ends. joEdit is local only: off, here before any thread starts, and in the packs it runs.
+    unsafe { std::env::set_var("ORT_DISABLE_TELEMETRY", "1") };
     // An update on Windows leaves the old program and its libraries as joedit.old.exe and *.dll.old, and an add-on
     // install the files that were in use as libs/<add-on>/*.old: delete them now that they are not running.
     if cfg!(windows)

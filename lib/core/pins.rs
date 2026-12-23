@@ -141,3 +141,119 @@ pub fn fetch_onnxruntime(folder: &std::path::Path, os: &str, arch: &str) -> Resu
     let note = format!("onnxruntime {ONNXRUNTIME_VERSION} {entry}\n{url}\nbytes {start}+{length}, sha256 {sha256}\nMIT License, Microsoft: https://onnxruntime.ai\n");
     std::fs::write(folder.join("VERSION"), note).map_err(|e| e.to_string())
 }
+
+/// Microsoft's WebGPU plug-in for ONNX Runtime (MIT), which runs AI models on the GPU. 0.5.0 works with 1.24.4 and
+/// newer. Only for Macs so far: the models it is used for were measured there (shared.rs, GPU_MODELS); everywhere
+/// else AI models run on the CPU.
+pub const ONNX_GPU_VERSION: &str = "0.5.0";
+
+/// The plug-in's Python package on PyPI (a zip; no Python is needed) for a system: (where it is, its SHA-256, the
+/// library inside it).
+pub fn onnx_gpu_build(os: &str, arch: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match (os, arch) {
+        ("macos", "aarch64") => (
+            "https://files.pythonhosted.org/packages/2c/c3/e047d38981e7d6f198f92b488e2c9cd12e45c73017ec851996ea69778922/onnxruntime_ep_webgpu-0.5.0-py3-none-macosx_14_0_universal2.whl",
+            "c9a757c7afaf114fde86993420810ff616e2d3046d42ae419bb0c8b9ebcf57fb",
+            "libonnxruntime_providers_webgpu.dylib",
+        ),
+        _ => return None,
+    })
+}
+
+/// True if a folder holds the pinned GPU plug-in of a system, or there is none for it.
+pub fn onnx_gpu_ready(folder: &std::path::Path, os: &str, arch: &str) -> bool {
+    onnx_gpu_build(os, arch).is_none_or(|(_, _, library)| {
+        folder.join(library).exists() && first_line_is(&folder.join("VERSION-GPU"), &format!("onnxruntime-ep-webgpu {ONNX_GPU_VERSION} {library}"))
+    })
+}
+
+/// Put the GPU plug-in (and a VERSION-GPU note) in ONNX Runtime's folder, unless it is already there or this system
+/// has none.
+pub fn fetch_onnx_gpu(folder: &std::path::Path, os: &str, arch: &str) -> Result<(), String> {
+    use std::io::Read;
+    if onnx_gpu_ready(folder, os, arch) {
+        return Ok(());
+    }
+    let Some((url, sha256, library)) = onnx_gpu_build(os, arch) else { return Ok(()) };
+    let failed = |error: String| format!("Downloading ONNX Runtime's GPU plug-in from {url} failed: {error}");
+    let mut package = Vec::new();
+    ureq::get(url).call().map_err(|e| failed(e.to_string()))?.into_body().into_reader().read_to_end(&mut package).map_err(|e| failed(e.to_string()))?;
+    let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&package));
+    if got != sha256 {
+        return Err(failed(format!("wrong checksum (expected {sha256}, got {got})")));
+    }
+    let mut bytes = Vec::new();
+    zip::ZipArchive::new(std::io::Cursor::new(package))
+        .and_then(|mut zip| Ok(zip.by_name(&format!("onnxruntime_ep_webgpu/{library}"))?.read_to_end(&mut bytes)?))
+        .map_err(|e| failed(e.to_string()))?;
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let part = folder.join(format!("{library}.part"));
+    std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, folder.join(library)).map_err(|e| e.to_string())?;
+    let note = format!("onnxruntime-ep-webgpu {ONNX_GPU_VERSION} {library}\n{url}\nsha256 {sha256}\nMIT License, Microsoft: https://onnxruntime.ai\n");
+    std::fs::write(folder.join("VERSION-GPU"), note).map_err(|e| e.to_string())
+}
+
+// ---------- audio.cpp (the audio add-on) ----------
+// The engine of the generative sound models: sound effects, the expressive voice and talking photos. One C++ program
+// (ggml inside, no Python) on Metal, Vulkan or the processor: https://github.com/0xShug0/audio.cpp (Apache-2.0).
+/// The audio.cpp release.
+pub const AUDIOCPP_RELEASE: &str = "0.9.9";
+
+/// audio.cpp's build for a system, with its SHA-256 (from the GitHub release). The Windows and Linux ones carry the
+/// Vulkan GPU driver code and processor code for every x64 chip, and load what the computer has.
+/// There is no Linux arm64 build.
+pub fn audiocpp_build(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
+    Some(match (os, arch) {
+        ("macos", "aarch64") => ("macos-arm64-metal.tar.gz", "bf02f66333e74a22cf30423e9780e4a00f6de9c61ca3236073895c3ef4098e25"),
+        ("macos", "x86_64") => ("macos-x64-cpu.tar.gz", "41bcd24b96cfc76e8e7fbe3622cbae846008826d15da76f737f89adffda185fc"),
+        ("linux", "x86_64") => ("ubuntu-x64-vulkan-portable.tar.gz", "6c01ed5f6a6a6add1d15978ed91f4e229f0f10bbaa7f4a7eb1dd98f7ad8a4564"),
+        ("windows", "x86_64") => ("windows-x64-vulkan-portable.zip", "99e8a05111441e504b9c3df7a4f8c4a3d79abc3fd2c4ea14e50d09e11718295f"),
+        _ => return None,
+    })
+}
+
+/// True if a folder holds the pinned audio.cpp of a system: its program and the build's VERSION stamp.
+pub fn audiocpp_ready(folder: &std::path::Path, os: &str, arch: &str) -> bool {
+    let program = if os == "windows" { "audiocpp_cli.exe" } else { "audiocpp_cli" };
+    audiocpp_build(os, arch).is_some_and(|(asset, _)| folder.join(program).exists() && first_line_is(&folder.join("VERSION"), &format!("audio.cpp {AUDIOCPP_RELEASE} {asset}")))
+}
+
+/// Put audio.cpp (its command-line program, the libraries beside it, its licence and a VERSION note) in a folder,
+/// unless the pinned one is already there.
+pub fn fetch_audiocpp(folder: &std::path::Path, os: &str, arch: &str) -> Result<(), String> {
+    use std::io::Read;
+    let Some((asset, sha256)) = audiocpp_build(os, arch) else {
+        return Err(format!("There is no audio engine (audio.cpp) build for {os} {arch}."));
+    };
+    if audiocpp_ready(folder, os, arch) {
+        return Ok(());
+    }
+    let url = format!("https://github.com/0xShug0/audio.cpp/releases/download/v{AUDIOCPP_RELEASE}/audio-v{AUDIOCPP_RELEASE}-bin-{asset}");
+    let failed = |error: String| format!("Getting the audio engine from {url} failed: {error}");
+    let mut packed = Vec::new();
+    ureq::get(&url).call().map_err(|e| failed(e.to_string()))?.into_body().into_reader().read_to_end(&mut packed).map_err(|e| failed(e.to_string()))?;
+    let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&packed));
+    if got != sha256 {
+        return Err(failed(format!("wrong checksum (expected {sha256}, got {got})")));
+    }
+    // Unpack beside the folder's files, then keep the program and its libraries (not the server and converter
+    // programs, nor the folders of tools and model descriptions, which the program has built in).
+    let unpack = folder.join("unpack");
+    let packed = std::io::Cursor::new(packed);
+    if asset.ends_with(".zip") {
+        zip::ZipArchive::new(packed).and_then(|mut zip| zip.extract(&unpack)).map_err(|e| failed(e.to_string()))?;
+    } else {
+        tar::Archive::new(flate2::read::GzDecoder::new(packed)).unpack(&unpack).map_err(|e| failed(e.to_string()))?;
+    }
+    for entry in std::fs::read_dir(&unpack).map_err(|e| failed(e.to_string()))?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().is_dir() || name.starts_with("audiocpp_server") || name.starts_with("audiocpp_gguf") {
+            continue;
+        }
+        std::fs::rename(entry.path(), folder.join(&name)).map_err(|e| failed(e.to_string()))?;
+    }
+    let _ = std::fs::remove_dir_all(&unpack);
+    let note = format!("audio.cpp {AUDIOCPP_RELEASE} {asset}\n{url}\nsha256 {sha256}\nApache-2.0: https://github.com/0xShug0/audio.cpp\n");
+    std::fs::write(folder.join("VERSION"), note).map_err(|e| e.to_string())
+}

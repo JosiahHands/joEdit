@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   version:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -40,11 +40,12 @@ jobs:
     if: needs.version.outputs.tag != ''
     strategy:
       matrix:
+        # Linux on 24.04, not the newest: a program built there also runs on older systems.
         include:
-          - { os: macos-latest, name: macos-arm64, raylib: libraylib.dylib }
-          - { os: ubuntu-latest, name: linux-x64, raylib: libraylib.so }
-          - { os: ubuntu-24.04-arm, name: linux-arm64, raylib: libraylib-arm64.so }
-          - { os: windows-latest, name: windows-x64, raylib: raylib.dll }
+          - { os: blacksmith-6vcpu-macos-26, name: macos-arm64, raylib: libraylib.dylib }
+          - { os: blacksmith-4vcpu-ubuntu-2404, name: linux-x64, raylib: libraylib.so }
+          - { os: blacksmith-4vcpu-ubuntu-2404-arm, name: linux-arm64, raylib: libraylib-arm64.so }
+          - { os: blacksmith-4vcpu-windows-2025, name: windows-x64, raylib: raylib.dll }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -88,7 +89,7 @@ jobs:
 
   release:
     needs: [version, build]
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

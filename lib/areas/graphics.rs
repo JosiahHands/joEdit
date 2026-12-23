@@ -1611,6 +1611,7 @@ impl Canvas2D {
             match shader {
                 Some(shader) => {
                     paint.set_shader(shader);
+                    paint.set_dither(true); // a slow gradient in 8 bits has no bands
                 }
                 None => {
                     paint.set_color(Color::TRANSPARENT);
@@ -1985,9 +1986,19 @@ pub struct FrameSize {
     pub audio: Option<String>,
 }
 
+/// Where a drawing's frames go: into a file, or one by one to whoever composes them (a film).
+#[derive(Clone, Copy)]
+enum Out<'a> {
+    File(&'a str),
+    Frames(EachFrame<'a>),
+}
+
+/// Takes a drawing's frames one by one: RGBA, premultiplied (gpu's Format::SKIA). Answers whether it wants more.
+pub type EachFrame<'a> = &'a dyn Fn(&[u8]) -> Result<bool>;
+
 // Is this output one picture (not a video)?
-fn is_still(output: &str) -> bool {
-    has_extension(output, &["png", "jpg", "jpeg", "webp"])
+fn is_still(output: Out) -> bool {
+    matches!(output, Out::File(file) if has_extension(file, &["png", "jpg", "jpeg", "webp"]))
 }
 
 /// A .jpg has no transparency: a see-through drawing would be flattened onto white (white text on white).
@@ -1999,11 +2010,11 @@ pub fn check_see_through(output: &str, transparent: bool) -> Result<()> {
 }
 
 // The canvas size: exactly as asked for a picture; a video needs an even width and height.
-fn frame_dimensions(output: &str, size: &FrameSize) -> (u32, u32) {
+fn frame_dimensions(output: Out, size: &FrameSize) -> (u32, u32) {
     if is_still(output) { (size.width.max(1), size.height.max(1)) } else { (even(f64::from(size.width)), even(f64::from(size.height))) }
 }
 
-fn frame_canvas(output: &str, size: &FrameSize) -> Result<Canvas2D> {
+fn frame_canvas(output: Out, size: &FrameSize) -> Result<Canvas2D> {
     let (width, height) = frame_dimensions(output, size);
     Canvas2D::new(width, height)
 }
@@ -2012,13 +2023,27 @@ fn frame_canvas(output: &str, size: &FrameSize) -> Result<Canvas2D> {
 // draw(time) draws one frame on a clear canvas in the starting state.
 // canvas(): the canvas that becomes the picture or video. The video is encoded on another thread while the next
 // frames are drawn.
-fn paint_frames<'a>(output: &str, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'a, Canvas2D>, draw: &mut dyn FnMut(f64) -> Result<()>, still_time: f64) -> Result<Drawn> {
-    check_see_through(output, size.transparent)?;
+fn paint_frames<'a>(output: Out, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'a, Canvas2D>, draw: &mut dyn FnMut(f64) -> Result<()>, still_time: f64) -> Result<Drawn> {
     let mut paint = |time: f64| -> Result<()> {
         canvas().reset();
         draw(time)
     };
-    if is_still(output) {
+    let frames = js_round(size.duration * size.fps).max(1.0) as u32;
+    let output = match output {
+        Out::File(file) => file,
+        Out::Frames(each) => {
+            for n in 0..frames {
+                paint(f64::from(n) / size.fps)?;
+                let more = each(canvas().surface.peek_pixels().and_then(|pixels| pixels.bytes()).context("Could not read the drawing.")?)?;
+                if !more {
+                    return Ok(Drawn { frames: n + 1, ..Default::default() });
+                }
+            }
+            return Ok(Drawn { frames, ..Default::default() });
+        }
+    };
+    check_see_through(output, size.transparent)?;
+    if is_still(Out::File(output)) {
         paint(still_time)?;
         save_canvas(&mut canvas().surface, output, 0)?;
         return Ok(Drawn { frames: 1, ..Default::default() });
@@ -2027,9 +2052,8 @@ fn paint_frames<'a>(output: &str, size: &FrameSize, canvas: &dyn Fn() -> RefMut<
         let canvas = canvas();
         (canvas.width(), canvas.height())
     };
-    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), transparent: size.transparent, draft: false };
+    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), transparent: size.transparent, draft: false };
     let mut writer = write_video(output, &options)?.behind(3);
-    let frames = js_round(size.duration * size.fps).max(1.0) as u32;
     for n in 0..frames {
         paint(f64::from(n) / size.fps)?;
         let pixels = canvas().pixels();
@@ -2128,7 +2152,7 @@ struct Type {
     letter_spacing: f32, // extra pixels between letters
     line_height: f32,    // line spacing, times the size
     tabular: bool,       // every digit as wide as the others (a counting number does not wobble)
-    shadow: bool,        // a soft drop shadow, so text over footage stays readable
+    shadow: bool,        // a wide, soft shadow, so light text over footage stays readable
 }
 
 impl Type {
@@ -2137,16 +2161,27 @@ impl Type {
         Type { font: font.to_string(), size, weight, color, letter_spacing: 0.0, line_height: 1.15, tabular: false, shadow: false }
     }
 
+    // Text over footage: light text gets a shadow, dark text (over something bright) would only look dirty.
+    fn over_footage(self, transparent: bool) -> Type {
+        let light = is_light(self.color);
+        Type { shadow: transparent && light, ..self }
+    }
+
     fn sized(&self, size: f32) -> Type {
         Type { size, ..self.clone() }
     }
+}
+
+fn is_light(color: Color) -> bool {
+    0.3 * f32::from(color.r()) + 0.59 * f32::from(color.g()) + 0.11 * f32::from(color.b()) > 110.0
 }
 
 // Text laid out in `width` pixels (see above), aligned "left", "center" or "right".
 fn lay_out(text: &str, look: &Type, width: f32, align: &str) -> Paragraph {
     use skia_safe::textlayout::{TextAlign, TextDirection, TextShadow};
     let mut style = skia_safe::textlayout::TextStyle::new();
-    style.set_font_families(&[look.font.as_str(), "Inter"]);
+    let family = if look.font == "Inter" && look.size >= 40.0 { INTER_DISPLAY } else { look.font.as_str() };
+    style.set_font_families(&[family, "Inter"]);
     style.set_font_size(look.size);
     style.set_font_style(FontStyle::new(look.weight.into(), skia_safe::font_style::Width::NORMAL, skia_safe::font_style::Slant::Upright));
     style.set_letter_spacing(look.letter_spacing);
@@ -2157,8 +2192,8 @@ fn lay_out(text: &str, look: &Type, width: f32, align: &str) -> Paragraph {
         style.add_font_feature("tnum", 1);
     }
     if look.shadow {
-        let shadow = Color::from_argb((f32::from(look.color.a()) * 0.45) as u8, 0, 0, 0);
-        style.add_shadow(TextShadow::new(shadow, (0.0, look.size * 0.04), f64::from(look.size) * 0.07));
+        let shadow = Color::from_argb((f32::from(look.color.a()) * 0.38) as u8, 0, 0, 0);
+        style.add_shadow(TextShadow::new(shadow, (0.0, look.size * 0.02), f64::from(look.size) * 0.12));
     }
     let mut paragraph_style = ParagraphStyle::new();
     paragraph_style.set_text_style(&style);
@@ -2264,7 +2299,8 @@ pub struct TemplateOptions {
 /// align: "left" | "center" | "right". position: "top" | "center" | "bottom". size: the main text in pixels (made
 /// smaller when it would not fit the frame). animation: title "rise" (default) | "fade" | "pop" | "slide" | "type" |
 /// "none"; lower third "slide" (default) | "fade" | "none". max_lines: the most lines for the main text before it is
-/// made smaller (title 3). color: the text color; accent: the bar's color (both instead of the brand's).
+/// made smaller (title 3). color: the text color, instead of the brand's; accent: a thin rule in this color (no rule
+/// without it).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TemplateLayout {
@@ -2318,7 +2354,6 @@ struct Template {
     brand: Brand,
     layout: TemplateLayout,
     text_color: String,
-    accent: String,
 }
 
 // Fill in template defaults from the options, the layout and the brand kit.
@@ -2333,14 +2368,13 @@ fn template_defaults(o: &TemplateOptions, layout: &TemplateLayout) -> Template {
         fps: o.fps.unwrap_or(30.0),
         transparent: o.transparent,
         text_color: layout.color.clone().unwrap_or_else(|| brand.colors.text.clone()),
-        accent: layout.accent.clone().unwrap_or_else(|| brand.colors.primary.clone()),
         brand,
         layout: layout.clone(),
     }
 }
 
 // Draw a template's frames (on a Skia canvas that starts clear each frame). Warns about fonts that are not installed.
-fn draw_template(output: &str, o: &Template, still_time: f64, draw: impl Fn(&Canvas, f64)) -> Result<Drawn> {
+fn draw_template(output: Out, o: &Template, still_time: f64, draw: impl Fn(&Canvas, f64)) -> Result<Drawn> {
     let size = FrameSize { width: o.width as u32, height: o.height as u32, fps: o.fps, duration: o.duration, transparent: o.transparent, audio: None };
     let ctx = RefCell::new(frame_canvas(output, &size)?);
     let mut drawn = paint_frames(
@@ -2377,29 +2411,31 @@ fn background(canvas: &Canvas, o: &Template) {
     }
 }
 
-// Draw `draw` see-through by `alpha` (and blurred by `blur` pixels), within `bounds`.
-fn faded(canvas: &Canvas, bounds: Rect, alpha: f32, blur: f32, draw: impl FnOnce(&Canvas)) {
-    if alpha >= 0.999 && blur < 0.05 {
+// Draw `draw` see-through by `alpha`, within `bounds`.
+fn faded(canvas: &Canvas, bounds: Rect, alpha: f32, draw: impl FnOnce(&Canvas)) {
+    if alpha >= 0.999 {
         draw(canvas);
         return;
     }
     let mut paint = Paint::default();
     paint.set_alpha_f(alpha.clamp(0.0, 1.0));
-    if blur >= 0.05 {
-        paint.set_image_filter(image_filters::blur((blur, blur), None, None, None));
-    }
-    canvas.save_layer(&SaveLayerRec::default().bounds(&bounds.with_outset((blur * 3.0, blur * 3.0))).paint(&paint));
+    canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&paint));
     draw(canvas);
     canvas.restore();
 }
 
-// A rounded rectangle in a color, see-through by alpha.
-fn fill_round(canvas: &Canvas, rect: Rect, radius: f32, color: &str, alpha: f32) {
+// A rectangle in a color, see-through by alpha.
+fn fill(canvas: &Canvas, rect: Rect, color: &str, alpha: f32) {
     let mut paint = Paint::default();
     paint.set_anti_alias(true);
     paint.set_color(parse_color(color).unwrap_or(Color::WHITE));
     paint.set_alpha_f(paint.alpha_f() * alpha.clamp(0.0, 1.0));
-    canvas.draw_round_rect(rect, radius, radius, &paint);
+    canvas.draw_rect(rect, &paint);
+}
+
+// Which side text keeps to when the layout does not say: where its reading starts.
+fn own_side(text: &str) -> &'static str {
+    if right_to_left(text) { "right" } else { "left" }
 }
 
 // Where a block of `width` sits across the frame for an alignment, with this margin.
@@ -2416,35 +2452,42 @@ struct TitlePlan {
     heading_at: (f32, f32),
     words: Vec<Word>, // each word (CJK: each character), in reading order, relative to heading_at
     stagger: f64,     // seconds between one word and the next
-    bar: Rect,        // the accent bar, grown
-    bar_from: f32,    // where the bar grows from (its x when it has no width)
+    rule: Option<Rect>, // a thin rule in the accent color, grown
+    rule_from: f32,     // where the rule grows from (its x when it has no width)
     subtitle: Option<(Paragraph, (f32, f32))>,
     subtitle_at: f64, // when the subtitle starts to come in
-    bar_at: f64,      // when the bar starts to grow
     still: f64,       // the moment everything is on screen (for a picture)
 }
+
+const TITLE_IN: f64 = 0.6; // how long a title's word takes to come in
+const TITLE_OUT: f64 = 0.35; // and the title to go
 
 fn plan_title(o: &Template, warnings: &mut Vec<String>) -> TitlePlan {
     let unit = unit_of(o);
     let (width, height) = (o.width as f32, o.height as f32);
     let fonts = &o.brand.fonts;
-    let align = o.layout.align.as_deref().unwrap_or("center");
+    let align = o.layout.align.as_deref().unwrap_or(own_side(&o.text));
     let animation = o.layout.animation.as_deref().unwrap_or("rise");
     let margin = if align == "center" { unit * 6.0 } else { unit * 8.0 };
     let text_width = (width - 2.0 * margin).max(unit * 10.0);
     // The subtitle: made smaller first if a long word does not fit on its line.
-    let wanted = o.layout.size.map_or(unit * 7.5, |s| s as f32);
-    let body = Type { letter_spacing: unit * 0.03, line_height: 1.3, shadow: o.transparent, ..Type::new(&fonts.body, (unit * 2.6).min(wanted * 0.5), 400, &o.text_color) };
+    let few_words = o.text.chars().count() <= 24;
+    let wanted = o.layout.size.map_or(unit * if few_words { 9.5 } else { 7.0 }, |s| s as f32);
+    let body = Type { line_height: 1.3, ..Type::new(&fonts.body, (unit * 2.4).min(wanted * 0.5), 400, &o.text_color) }.over_footage(o.transparent);
     let subtitle = o.subtitle.as_deref().map(|text| balanced(text, &body.sized(fit_text(text, &body, text_width, align, 3, height * 0.3, unit * 1.2).1), text_width, align));
-    let subtitle_height = subtitle.as_ref().map_or(0.0, |(p, _)| unit * 2.0 + p.height());
+    let subtitle_height = subtitle.as_ref().map_or(0.0, |(p, _)| unit * 1.4 + p.height());
     // The heading: made smaller until it fits the frame (its longest word on a line, at most max_lines lines, and
     // the whole block in 80% of the height).
-    let (gap, bar_height) = (unit * 2.0, unit * 0.5);
-    let heading_type = Type { letter_spacing: -wanted * 0.01, line_height: 1.08, shadow: o.transparent, ..Type::new(&fonts.heading, wanted, 800, &o.text_color) };
+    let has_rule = o.layout.accent.is_some();
+    let (gap, rule_height) = (unit * 1.8, unit * 0.2);
+    let rule_room = if has_rule { gap + rule_height } else { 0.0 };
+    let heading_type = Type { line_height: 1.05, ..Type::new(&fonts.heading, wanted, 600, &o.text_color) }.over_footage(o.transparent);
     let max_lines = o.layout.max_lines.unwrap_or(3).max(1) as usize;
-    let room = (height * 0.8 - gap - bar_height - subtitle_height).max(unit * 4.0);
+    let room = (height * 0.8 - rule_room - subtitle_height).max(unit * 4.0);
     let (_, size) = fit_text(&o.text, &heading_type, text_width, align, max_lines, room, unit * 1.5);
-    let heading_type = heading_type.sized(size);
+    // Big capitals need air between them, big small letters do not.
+    let capitals = o.text == o.text.to_uppercase() && o.text != o.text.to_lowercase();
+    let heading_type = Type { letter_spacing: size * if capitals { 0.02 } else { -0.02 }, ..heading_type.sized(size) };
     let (heading, heading_offset) = balanced(&o.text, &heading_type, text_width, align);
     if o.layout.size.is_some() && size < wanted - 0.5 {
         warnings.push(format!("The title was made smaller ({} px instead of {}) to fit the frame.", size.round(), wanted.round()));
@@ -2456,7 +2499,7 @@ fn plan_title(o: &Template, warnings: &mut Vec<String>) -> TitlePlan {
             wanted.round()
         ));
     }
-    let block = heading.height() + gap + bar_height + subtitle_height;
+    let block = heading.height() + rule_room + subtitle_height;
     let portrait = is_portrait(o);
     let top = match o.layout.position.as_deref() {
         Some("top") => height * if portrait { 0.12 } else { 0.1 },
@@ -2466,72 +2509,63 @@ fn plan_title(o: &Template, warnings: &mut Vec<String>) -> TitlePlan {
     let words = words_of(&heading, &o.text, &heading_type);
     // Words come in one after another; many words come in faster, so all are in before the title fades out.
     let count = words.len().max(1) as f64;
-    let room_in_time = (o.duration - 0.6 - 0.9 - 0.2).max(0.3);
+    let room_in_time = (o.duration - TITLE_OUT - TITLE_IN - 0.2).max(0.3);
     let stagger = match animation {
         "type" => 0.08f64.min(room_in_time / count),
         "fade" | "none" => 0.0,
-        _ => 0.12f64.min(1.2 / count).min(room_in_time / count),
+        _ => 0.07f64.min(0.8 / count).min(room_in_time / count),
     };
-    let heading_done = stagger * (count - 1.0) + if animation == "type" { 0.0 } else { 0.9 };
-    let (bar_at, subtitle_at) = if animation == "type" { (heading_done, heading_done) } else { (0.35, 0.6) };
-    let bar_width = unit * 12.0;
-    let bar_y = top + heading.height() + gap;
-    let bar_x = aligned_left(align, width, bar_width, margin);
-    let bar_from = match align {
-        "left" => bar_x,
-        "right" => bar_x + bar_width,
-        _ => bar_x + bar_width / 2.0,
+    let heading_done = stagger * (count - 1.0) + if animation == "type" { 0.0 } else { TITLE_IN };
+    let subtitle_at = if animation == "type" { heading_done } else { 0.3 };
+    let rule_width = unit * 7.0;
+    let rule_y = top + heading.height() + gap;
+    let rule_x = aligned_left(align, width, rule_width, margin);
+    let rule_from = match align {
+        "left" => rule_x,
+        "right" => rule_x + rule_width,
+        _ => rule_x + rule_width / 2.0,
     };
-    let still = if animation == "none" { 0.0 } else { 1.6f64.max(heading_done + 0.05).max(subtitle_at + 0.8).min((o.duration - 0.6).max(o.duration / 2.0)) };
+    let still = if animation == "none" { 0.0 } else { 1.6f64.max(heading_done + 0.05).max(subtitle_at + 0.8).min((o.duration - TITLE_OUT).max(o.duration / 2.0)) };
     TitlePlan {
         heading_at: (margin + heading_offset, top),
         words,
         stagger,
-        bar: Rect::from_xywh(bar_x, bar_y, bar_width, bar_height),
-        bar_from,
-        subtitle: subtitle.map(|(p, offset)| (p, (margin + offset, bar_y + bar_height + gap))),
+        subtitle: subtitle.map(|(p, offset)| (p, (margin + offset, top + heading.height() + rule_room + unit * 1.4))),
+        rule: has_rule.then(|| Rect::from_xywh(rule_x, rule_y, rule_width, rule_height)),
+        rule_from,
         subtitle_at,
-        bar_at,
         still,
     }
 }
 
-// Big animated title: the words come in (each a little later), a colored bar grows, the subtitle fades in, then
-// everything fades out. Each word is the heading drawn through that word's box, so the words sit exactly where the
+// Big title: the words come in (each a little later), then the subtitle, and then it all stands still until it goes. Each word is the heading drawn through that word's box, so the words sit exactly where the
 // text layout put them (right-to-left and CJK text too).
 fn draw_title(canvas: &Canvas, t: f64, o: &Template, plan: &TitlePlan) {
     let unit = unit_of(o);
     let animation = o.layout.animation.as_deref().unwrap_or("rise");
     let moving = animation != "none";
     background(canvas, o);
-    let out = if moving { clamp01((t - (o.duration - 0.6).max(0.0)) / 0.6).powi(2) } else { 0.0 };
+    let out = if moving { clamp01((t - (o.duration - TITLE_OUT).max(0.0)) / TITLE_OUT) } else { 0.0 };
     let fade = (1.0 - out) as f32;
-    canvas.save();
-    let (middle_x, middle_y) = (o.width as f32 / 2.0, o.height as f32 / 2.0);
-    canvas.translate((middle_x, middle_y));
-    canvas.scale((1.0 + 0.03 * out as f32, 1.0 + 0.03 * out as f32));
-    canvas.translate((-middle_x, -middle_y));
     let (x, y) = plan.heading_at;
     let leftward = if right_to_left(&o.text) { 1.0 } else { -1.0 };
     for (n, word) in plan.words.iter().enumerate() {
         let delay = n as f64 * plan.stagger;
         let p = match animation {
             "none" => 1.0,
-            "fade" => ease_out(t / 0.8),
+            "fade" => ease_out(t / TITLE_IN),
             "type" => f64::from(u8::from(t >= delay)),
-            _ => ease_out((t - delay) / 0.9),
+            _ => ease_out((t - delay) / TITLE_IN),
         };
         let alpha = fade * if animation == "pop" { clamp01((t - delay) / 0.2) as f32 } else { p as f32 };
         if alpha <= 0.0 {
             continue; // a word that is not in yet is not drawn at all
         }
-        let mut blur = 0.0;
         canvas.save();
         canvas.translate((x, y));
         match animation {
             "rise" => {
-                canvas.translate((0.0, unit * 3.0 * (1.0 - p as f32)));
-                blur = unit * 0.6 * (1.0 - p as f32);
+                canvas.translate((0.0, unit * 1.2 * (1.0 - p as f32)));
             }
             "slide" => {
                 canvas.translate((leftward * unit * 4.0 * (1.0 - p as f32), 0.0));
@@ -2545,112 +2579,112 @@ fn draw_title(canvas: &Canvas, t: f64, o: &Template, plan: &TitlePlan) {
             }
             _ => {}
         }
-        faded(canvas, word.area, alpha, blur, |canvas| word.paragraph.paint(canvas, word.at));
+        faded(canvas, word.area, alpha, |canvas| word.paragraph.paint(canvas, word.at));
         canvas.restore();
     }
-    let grow = if moving { ease_out((t - plan.bar_at) / 0.7) as f32 } else { 1.0 };
-    if grow > 0.0 {
-        let bar = plan.bar;
-        let (left, right) = (plan.bar_from + (bar.left - plan.bar_from) * grow, plan.bar_from + (bar.right - plan.bar_from) * grow);
-        fill_round(canvas, Rect::new(left, bar.top, right, bar.bottom), bar.height() / 2.0, &o.accent, fade);
+    let grow = if moving { ease_out((t - 0.2) / 0.6) as f32 } else { 1.0 };
+    if let (Some(rule), Some(accent)) = (plan.rule, &o.layout.accent)
+        && grow > 0.0
+    {
+        let (left, right) = (plan.rule_from + (rule.left - plan.rule_from) * grow, plan.rule_from + (rule.right - plan.rule_from) * grow);
+        fill(canvas, Rect::new(left, rule.top, right, rule.bottom), accent, fade);
     }
     if let Some((subtitle, (sx, sy))) = &plan.subtitle {
-        let p = if moving { ease_out((t - plan.subtitle_at) / 0.8) as f32 } else { 1.0 };
+        let p = if moving { ease_out((t - plan.subtitle_at) / TITLE_IN) as f32 } else { 1.0 };
         if p > 0.0 {
-            let lift = unit * (1.0 - p);
+            let lift = unit * 0.6 * (1.0 - p);
             let bounds = Rect::from_xywh(*sx, sy + lift, subtitle.max_width(), subtitle.height()).with_outset((unit, unit));
-            faded(canvas, bounds, 0.85 * p * fade, 0.0, |canvas| subtitle.paint(canvas, (*sx, sy + lift)));
+            faded(canvas, bounds, 0.78 * p * fade, |canvas| subtitle.paint(canvas, (*sx, sy + lift)));
         }
     }
-    canvas.restore();
 }
 
-// The lower third, worked out once: the name and role laid out to fit, and the box around them.
+// The lower third, worked out once: the name and role laid out to fit, and where they sit.
 struct LowerThirdPlan {
     name: Paragraph,
     role: Option<Paragraph>,
-    panel: Rect,  // the dark box with the text
-    accent: Rect, // the colored bar at its side
-    pad: (f32, f32),
-    from_right: bool, // the bar is on the right and the box opens leftward (right-to-left names, right alignment)
+    at: (f32, f32),     // the top left of the name
+    role_top: f32,      // the top of the role
+    rule: Option<Rect>, // a thin rule beside the text, in the accent color
 }
 
 fn plan_lower_third(o: &Template) -> LowerThirdPlan {
     let unit = unit_of(o);
     let (width, height) = (o.width as f32, o.height as f32);
     let fonts = &o.brand.fonts;
-    let rtl = right_to_left(&o.text);
-    let align = o.layout.align.as_deref().unwrap_or(if rtl { "right" } else { "left" });
-    let from_right = align == "right";
-    let text_align = if rtl { "right" } else { "left" };
-    let (pad_x, pad_y, accent_width) = (unit * 1.8, unit, unit * 0.6);
-    // The text wraps at 60% of the frame (82% on a phone) and is made smaller when a word does not fit.
-    let text_width = width * if is_portrait(o) { 0.82 } else { 0.6 } - 2.0 * pad_x - accent_width;
-    let name_type = Type { shadow: false, ..Type::new(&fonts.heading, o.layout.size.map_or(unit * 2.6, |s| s as f32), 700, &o.text_color) };
+    let text_align = own_side(&o.text);
+    let align = o.layout.align.as_deref().unwrap_or(text_align);
+    // The text wraps at half of the frame (80% on a phone) and is made smaller when a word does not fit.
+    let text_width = width * if is_portrait(o) { 0.8 } else { 0.5 };
+    let name_type = Type { line_height: 1.1, ..Type::new(&fonts.heading, o.layout.size.map_or(unit * 2.9, |s| s as f32), 600, &o.text_color) }.over_footage(true);
     let (name, name_size) = fit_text(&o.text, &name_type, text_width, text_align, o.layout.max_lines.unwrap_or(2) as usize, height * 0.25, unit * 1.2);
-    let role_type = Type { line_height: 1.25, ..Type::new(&fonts.body, unit * 1.6, 400, &o.brand.colors.accent) };
+    let role_type = Type { line_height: 1.25, ..Type::new(&fonts.body, unit * 1.7, 400, &o.text_color) }.over_footage(true);
     let role = o.subtitle.as_deref().map(|text| fit_text(text, &role_type, text_width, text_align, 2, height * 0.15, unit));
-    // Lay the text out again at its own width, so right-to-left lines line up on the right of the box.
+    // Lay the text out again at its own width, so right-to-left lines line up on the right.
     let content = name.longest_line().max(role.as_ref().map_or(0.0, |(r, _)| r.longest_line())).ceil() + 1.0;
-    let name = lay_out(&o.text, &name_type.sized(name_size), content, text_align);
+    let name_type = Type { letter_spacing: name_size * -0.01, ..name_type.sized(name_size) };
+    let name = lay_out(&o.text, &name_type, content, text_align);
     let role = o.subtitle.as_deref().zip(role).map(|(text, (_, size))| lay_out(text, &role_type.sized(size), content, text_align));
-    let box_width = content + pad_x * 2.0;
-    let box_height = name.height() + role.as_ref().map_or(0.0, |r| unit * 0.3 + r.height()) + pad_y * 2.0;
-    let total = box_width + accent_width;
-    let margin = unit * 5.0;
-    let left = aligned_left(align, width, total, margin);
+    let block = name.height() + role.as_ref().map_or(0.0, |r| unit * 0.35 + r.height());
+    // The rule stands in the margin, so the text keeps its edge.
+    let margin = unit * 6.0;
+    let left = aligned_left(align, width, content, margin);
     let top = match o.layout.position.as_deref() {
         Some("top") => height * 0.12,
-        Some("center") => (height - box_height) / 2.0,
-        _ => height * if is_portrait(o) { 0.7 } else { 0.76 } - box_height,
+        Some("center") => (height - block) / 2.0,
+        _ => height * if is_portrait(o) { 0.7 } else { 0.85 } - block,
     };
-    let (accent, panel) = if from_right {
-        (Rect::from_xywh(left + box_width, top, accent_width, box_height), Rect::from_xywh(left, top, box_width, box_height))
-    } else {
-        (Rect::from_xywh(left, top, accent_width, box_height), Rect::from_xywh(left + accent_width, top, box_width, box_height))
-    };
-    LowerThirdPlan { name, role, panel, accent, pad: (pad_x, pad_y), from_right }
+    let rule_width = unit * 0.2;
+    let rule_x = if align == "right" { left + content + unit * 1.2 } else { left - unit * 1.2 - rule_width };
+    LowerThirdPlan {
+        at: (left, top),
+        role_top: top + name.height() + unit * 0.35,
+        rule: o.layout.accent.is_some().then(|| Rect::from_xywh(rule_x, top, rule_width, block)),
+        name,
+        role,
+    }
 }
 
-// Lower third: a name and a role in a box near the bottom. A colored bar grows, the box slides open from it, and at
-// the end it all slides away.
+// Lower third: a name and a role near the bottom, straight on the picture, which is shaded softly behind them (with no
+// edge to see). They come up from behind their own baselines, and fade away together.
 fn draw_lower_third(canvas: &Canvas, t: f64, o: &Template, plan: &LowerThirdPlan) {
     let unit = unit_of(o);
     let animation = o.layout.animation.as_deref().unwrap_or("slide");
     background(canvas, o);
     let (moving, sliding) = (animation != "none", animation == "slide");
-    let out = if moving { clamp01((t - (o.duration - 0.5).max(0.0)) / 0.5).powi(2) as f32 } else { 0.0 };
-    let fade_in = if animation == "fade" { ease_out(t / 0.5) as f32 } else { 1.0 };
-    let alpha = (1.0 - out) * fade_in;
+    let out = if moving { clamp01((t - (o.duration - 0.3).max(0.0)) / 0.3) as f32 } else { 0.0 };
+    let alpha = (1.0 - out) * if moving { ease_out(t / 0.5) as f32 } else { 1.0 };
     if alpha <= 0.0 {
         return;
     }
-    let away = if plan.from_right { 1.0 } else { -1.0 };
-    canvas.save();
-    canvas.translate((away * unit * 2.0 * out, 0.0));
-    let (panel, accent) = (plan.panel, plan.accent);
-    let everything = Rect::new(panel.left.min(accent.left), panel.top, panel.right.max(accent.right), panel.bottom).with_outset((unit, unit));
-    faded(canvas, everything, alpha, 0.0, |canvas| {
-        let grow = if sliding { ease_out(t / 0.4) as f32 } else { 1.0 };
-        let accent = plan.accent;
-        fill_round(canvas, Rect::new(accent.left, accent.bottom - accent.height() * grow, accent.right, accent.bottom), 0.0, &o.accent, 1.0);
-        let reveal = if sliding { ease_out((t - 0.15) / 0.7) as f32 } else { 1.0 };
-        if reveal <= 0.0 {
-            return;
-        }
-        let panel = plan.panel;
-        let open = if plan.from_right { Rect::new(panel.right - panel.width() * reveal, panel.top, panel.right, panel.bottom) } else { Rect::new(panel.left, panel.top, panel.left + panel.width() * reveal, panel.bottom) };
-        canvas.save();
-        canvas.clip_rect(open, ClipOp::Intersect, true);
-        fill_round(canvas, panel, 0.0, "rgba(10,10,15,0.72)", 1.0);
-        let (x, y) = (panel.left + plan.pad.0, panel.top + plan.pad.1);
-        plan.name.paint(canvas, (x, y));
+    let (left, top) = plan.at;
+    let bottom = plan.role.as_ref().map_or(top + plan.name.height(), |role| plan.role_top + role.height());
+    let text = Rect::new(left, top, left + plan.name.max_width(), bottom);
+    let everything = text.with_outset((unit * 14.0, unit * 14.0));
+    faded(canvas, everything, alpha, |canvas| {
+        let light = is_light(parse_color(&o.text_color).unwrap_or(Color::WHITE));
+        let mut shade = Paint::default();
+        shade.set_color(if light { Color::from_argb(105, 0, 0, 0) } else { Color::from_argb(105, 255, 255, 255) });
+        shade.set_mask_filter(skia_safe::MaskFilter::blur(skia_safe::BlurStyle::Normal, unit * 3.4, false));
+        canvas.draw_rect(text.with_outset((unit * 2.0, unit * 0.8)), &shade);
+        let line = |words: &Paragraph, y: f32, delay: f64| {
+            let p = if sliding { ease_out((t - delay) / 0.55) as f32 } else { 1.0 };
+            canvas.save();
+            if p < 1.0 {
+                canvas.clip_rect(Rect::new(left - unit, y - unit, left + words.max_width() + unit, y + words.height()), ClipOp::Intersect, true);
+            }
+            words.paint(canvas, (left, y + words.height() * (1.0 - p)));
+            canvas.restore();
+        };
+        line(&plan.name, top, 0.0);
         if let Some(role) = &plan.role {
-            role.paint(canvas, (x, y + plan.name.height() + unit * 0.3));
+            line(role, plan.role_top, 0.12);
         }
-        canvas.restore();
+        if let (Some(rule), Some(accent)) = (plan.rule, &o.layout.accent) {
+            let grow = if sliding { ease_out(t / 0.5) as f32 } else { 1.0 };
+            fill(canvas, Rect::new(rule.left, rule.bottom - rule.height() * grow, rule.right, rule.bottom), accent, 1.0);
+        }
     });
-    canvas.restore();
 }
 
 // A number the way en-US writes it, with a fixed count of decimals: 1234.5 → "1,234.5".
@@ -2714,19 +2748,18 @@ fn plan_counter(o: &Template, count: &CounterOptions) -> CounterPlan {
     let unit = unit_of(o);
     let (width, height) = (o.width as f32, o.height as f32);
     let fonts = &o.brand.fonts;
-    let align = o.layout.align.clone().unwrap_or_else(|| "center".to_string());
+    let align = o.layout.align.clone().unwrap_or_else(|| own_side(&o.text).to_string());
     let margin = unit * 8.0;
     let from = count.from.unwrap_or(0.0);
     let decimals = counter_decimals(count);
-    let number = Type { tabular: true, letter_spacing: -unit * 0.1, line_height: 1.0, shadow: o.transparent, ..Type::new(&fonts.heading, o.layout.size.map_or(unit * 11.0, |s| s as f32), 800, &o.text_color) };
+    let number = Type { tabular: true, letter_spacing: -unit * 0.3, line_height: 1.0, ..Type::new(&fonts.heading, o.layout.size.map_or(unit * 13.0, |s| s as f32), 600, &o.text_color) }.over_footage(o.transparent);
     // The widest text it shows (the start or the end) must fit the frame.
     let widest = [from, count.to].map(|v| counter_text(v, decimals, count)).into_iter().max_by_key(|text| text.chars().count()).unwrap_or_default();
     let (laid, size) = fit_text(&widest, &number, width - 2.0 * margin, &align, 1, height * 0.6, unit * 2.0);
     let number = number.sized(size);
     let number_height = laid.height();
-    let label_text = o.text.to_uppercase();
-    let label_type = Type { letter_spacing: unit * 0.5, shadow: o.transparent, ..Type::new(&fonts.body, unit * 2.6, 500, &o.brand.colors.accent) };
-    let label = (!o.text.trim().is_empty()).then(|| fit_text(&label_text, &label_type, width - 2.0 * margin, &align, 2, height * 0.25, unit).0);
+    let label_type = Type { line_height: 1.3, ..Type::new(&fonts.body, unit * 2.4, 400, &o.text_color) }.over_footage(o.transparent);
+    let label = (!o.text.trim().is_empty()).then(|| fit_text(&o.text, &label_type, width - 2.0 * margin, &align, 2, height * 0.25, unit).0);
     let block = number_height + label.as_ref().map_or(0.0, |l| unit * 1.2 + l.height());
     let top = match o.layout.position.as_deref() {
         Some("top") => height * 0.12,
@@ -2752,13 +2785,22 @@ fn draw_counter(canvas: &Canvas, t: f64, o: &Template, count: &CounterOptions, p
         let p = if still { 1.0 } else { ease_out((t - 0.2) / 0.6) as f32 };
         let y = plan.top + plan.number_height + unit * 1.2 + unit * 0.6 * (1.0 - p);
         let bounds = Rect::from_xywh(plan.margin, y, width, label.height()).with_outset((unit, unit));
-        faded(canvas, bounds, p, 0.0, |canvas| label.paint(canvas, (plan.margin, y)));
+        faded(canvas, bounds, 0.78 * p, |canvas| label.paint(canvas, (plan.margin, y)));
     }
 }
 
 /// An animated title card (big text and an optional subtitle), with layout and motion options (align, position,
 /// size, animation, max lines, colors). A picture (.png/.jpg) shows the moment when everything is on screen.
 pub fn title_with(output: &str, options: &TemplateOptions, layout: &TemplateLayout) -> Result<Drawn> {
+    title_to(Out::File(output), options, layout)
+}
+
+/// The title's frames, one by one (a film composes them).
+pub fn title_frames(options: &TemplateOptions, layout: &TemplateLayout, each: EachFrame) -> Result<Drawn> {
+    title_to(Out::Frames(each), options, layout)
+}
+
+fn title_to(output: Out, options: &TemplateOptions, layout: &TemplateLayout) -> Result<Drawn> {
     layout.check(TITLE_ANIMATIONS)?;
     let o = template_defaults(options, layout);
     let mut warnings = Vec::new();
@@ -2771,12 +2813,21 @@ pub fn title_with(output: &str, options: &TemplateOptions, layout: &TemplateLayo
 /// A see-through name and role bar for the lower part of the frame, with layout and motion options (align,
 /// position, size, animation, colors).
 pub fn lower_third_with(output: &str, options: &TemplateOptions, layout: &TemplateLayout) -> Result<Drawn> {
-    layout.check(LOWER_THIRD_ANIMATIONS)?;
-    let mut o = template_defaults(options, layout);
-    o.transparent = true;
     if has_extension(output, &["jpg", "jpeg"]) {
         bail!("A lower third is see-through, and a .jpg cannot be: use .png (a picture) or .mov / .webm (video).");
     }
+    lower_third_to(Out::File(output), options, layout)
+}
+
+/// The lower third's frames, one by one (a film composes them).
+pub fn lower_third_frames(options: &TemplateOptions, layout: &TemplateLayout, each: EachFrame) -> Result<Drawn> {
+    lower_third_to(Out::Frames(each), options, layout)
+}
+
+fn lower_third_to(output: Out, options: &TemplateOptions, layout: &TemplateLayout) -> Result<Drawn> {
+    layout.check(LOWER_THIRD_ANIMATIONS)?;
+    let mut o = template_defaults(options, layout);
+    o.transparent = true;
     let plan = plan_lower_third(&o);
     draw_template(output, &o, 1.6f64.min(o.duration / 2.0), |canvas, t| draw_lower_third(canvas, t, &o, &plan))
 }
@@ -2800,7 +2851,7 @@ pub fn counter_with(output: &str, options: &TemplateOptions, count: &CounterOpti
     }
     let o = template_defaults(options, layout);
     let plan = plan_counter(&o, count);
-    draw_template(output, &o, o.duration * 0.8, |canvas, t| draw_counter(canvas, t, &o, count, &plan))
+    draw_template(Out::File(output), &o, o.duration * 0.8, |canvas, t| draw_counter(canvas, t, &o, count, &plan))
 }
 
 // ---------- Canvas: the agent's own drawing code ----------
@@ -2833,6 +2884,14 @@ pub struct CanvasOptions {
 // functions in `__joedit` (Rust, below). Plus the bits of Node a module may use: node:fs, node:path, node:url and URL.
 // Contexts keep their properties, so reading one gives back what was set.
 const CANVAS_JS: &str = r##"(() => {
+  // The same drawing gives the same frames every time, so a film can draw a part of it again (mulberry32).
+  let seed = 20260101;
+  Math.random = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
   const N = globalThis.__joedit;
   delete globalThis.__joedit;
   // Paths, gradients, patterns and offscreen canvases live in Rust; they are freed when the script drops them.
@@ -3498,6 +3557,15 @@ fn script_error(js: &Ctx<'_>, error: rquickjs::Error, name: &str, source: &str, 
 
 /// Run an agent-written draw module (JavaScript, default export draw(ctx, t, info)) for every frame.
 pub fn canvas(script: &str, output: &str, options: &CanvasOptions) -> Result<Drawn> {
+    canvas_to(script, Out::File(output), options)
+}
+
+/// The drawing's frames, one by one (a film composes them).
+pub fn canvas_frames(script: &str, options: &CanvasOptions, each: EachFrame) -> Result<Drawn> {
+    canvas_to(script, Out::Frames(each), options)
+}
+
+fn canvas_to(script: &str, output: Out, options: &CanvasOptions) -> Result<Drawn> {
     let file = std::path::absolute(require_file(script)?)?;
     let source = fs::read_to_string(&file).with_context(|| format!("Could not read {script}"))?;
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -3805,6 +3873,14 @@ impl CaptionLook {
         }
     }
 
+    // A word's color: its speaker's (in the order they first speak in the video), when there is more than one.
+    fn word_color(&self, word: &CaptionWord) -> &str {
+        match word.speaker.as_deref().filter(|s| !s.is_empty()) {
+            Some(speaker) if self.speakers.len() > 1 => SPEAKER_COLORS[self.speakers.iter().position(|s| s == speaker).unwrap_or(0) % SPEAKER_COLORS.len()],
+            _ => &self.color,
+        }
+    }
+
     // The most characters in one caption: subtitles (minimal) hold two lines of up to 42; the word-by-word styles
     // hold a short phrase (fewer characters on a tall frame).
     fn max_chars(&self, layout: &CaptionLayout) -> usize {
@@ -3897,11 +3973,7 @@ fn draw_caption(ctx: &mut Canvas2D, group: &[CaptionWord], active: Option<usize>
         for (n, &i) in order.iter().enumerate() {
             let on = Some(i) == active;
             let said = active.is_some_and(|a| i < a);
-            let speaker = group[i].speaker.as_deref().filter(|s| !s.is_empty());
-            let mut color = match speaker {
-                Some(speaker) if o.speakers.len() > 1 => SPEAKER_COLORS[o.speakers.iter().position(|s| s == speaker).unwrap_or(0) % SPEAKER_COLORS.len()],
-                _ => o.color.as_str(),
-            };
+            let mut color = o.word_color(&group[i]);
             if (o.style == Karaoke && (on || said)) || (o.style == Bold && on) {
                 color = &o.highlight;
             }
@@ -4061,6 +4133,53 @@ pub fn captions_overlay_with(words: &[CaptionWord], output: &str, options: &Capt
     })
 }
 
+/// Captions drawn for a film as it is composed: a picture only when what is on screen changes.
+pub struct CaptionPainter {
+    captions: Captions,
+    canvas: Canvas2D,
+}
+
+/// What the captions show at a moment.
+pub enum CaptionPicture<'a> {
+    Nothing,
+    Same,
+    /// RGBA, premultiplied (gpu's Format::SKIA).
+    New(&'a [u8]),
+}
+
+impl CaptionPainter {
+    pub fn new(words: &[CaptionWord], options: &CaptionsOverlayOptions, layout: &CaptionLayout) -> Result<CaptionPainter> {
+        Ok(CaptionPainter { captions: plan_captions(words, options, layout)?, canvas: Canvas2D::new(options.width, options.height)? })
+    }
+
+    /// Everything on screen between two moments, with times from the first one: equal for equal pictures. Where the
+    /// captions are and the colors of their words are in it too: other parts of the video decide those.
+    pub fn shown(&self, from: f64, to: f64) -> Value {
+        let look = &self.captions.look;
+        let words = |g: usize| self.captions.groups[g].iter().map(|w| (&w.word, look.word_color(w))).collect::<Vec<_>>();
+        let states = self.captions.states.iter().filter(|s| s.group.is_some() && s.end > from && s.start < to);
+        states.map(|s| json!([round_to(s.start - from, 4), round_to(s.end - from, 4), s.group.map(words), look.position, s.active, s.entrance])).collect()
+    }
+
+    // The number of the state on screen at a moment.
+    fn state_at(&self, time: f64) -> usize {
+        self.captions.states.partition_point(|s| s.end <= time + 1e-6).min(self.captions.states.len() - 1)
+    }
+
+    /// The captions at `time` seconds. `before`: the moment of the picture you have (None: you have none).
+    pub fn at(&mut self, time: f64, before: Option<f64>) -> Result<CaptionPicture<'_>> {
+        let now = self.state_at(time);
+        if self.captions.states[now].group.is_none() {
+            return Ok(CaptionPicture::Nothing);
+        }
+        if before.is_some_and(|before| self.state_at(before) == now) {
+            return Ok(CaptionPicture::Same);
+        }
+        draw_caption_state(&mut self.canvas, &self.captions, &self.captions.states[now])?;
+        Ok(CaptionPicture::New(self.canvas.surface.peek_pixels().and_then(|pixels| pixels.bytes()).context("Could not read the captions.")?))
+    }
+}
+
 /// One picture of the captions at `time` seconds (to check a caption's look before rendering).
 pub fn caption_still(words: &[CaptionWord], output: &str, time: f64, options: &CaptionsOverlayOptions, layout: &CaptionLayout) -> Result<CaptionGroups> {
     let captions = plan_captions(words, options, layout)?;
@@ -4200,7 +4319,7 @@ fn caption_flags(a: &Args) -> Result<CaptionLayout> {
 }
 
 const SIZE: &str = "[--width 1920] [--height 1080] [--fps 30]";
-const LAYOUT: &str = "[--align left|center|right] [--position top|center|bottom] [--size N] [--font \"Bebas Neue\"] [--color \"#fff\"] [--accent \"#7C5CFF\"]";
+const LAYOUT: &str = "[--align left|center|right] [--position top|center|bottom] [--size N] [--font \"Bebas Neue\"] [--color \"#fff\"] [--accent \"#D8362A\" (a thin rule in this color)]";
 
 pub fn commands() -> Commands {
     Commands::from([
@@ -4323,7 +4442,7 @@ pub fn commands() -> Commands {
                         speaker_colors: a.is_true("speakers"),
                     };
                     let layout = caption_flags(a)?;
-                    if is_still(&output) {
+                    if is_still(Out::File(&output)) {
                         return answer(caption_still(&words, &output, optional_number_flag(a, "time", 0.0)?, &options, &layout)?);
                     }
                     if !has_extension(&output, &["mov"]) {

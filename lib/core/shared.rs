@@ -31,6 +31,7 @@ pub use serde::{Deserialize, Serialize};
 pub use serde_json::{Map, Value, json};
 
 use image::RgbaImage;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::de::DeserializeOwned;
 use sha2::Digest;
 use skia_safe::textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextShadow, TypefaceFontProvider};
@@ -320,8 +321,15 @@ static SPAWNING: Mutex<()> = Mutex::new(());
 /// Start a program that has pipes (stdin, stdout or stderr piped), one at a time across all threads (see above).
 /// Every area that starts programs with pipes should use this instead of `Command::spawn`.
 pub fn spawn_safely(command: &mut Process) -> std::io::Result<Child> {
-    let _one_at_a_time = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-    command.spawn()
+    loop {
+        let one_at_a_time = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        if !STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+            return command.spawn();
+        }
+        // joEdit is being stopped (see stop_now): it starts nothing new, or that would run on without it.
+        drop(one_at_a_time);
+        sleep_ms(1000);
+    }
 }
 
 /// `Command::output()` made safe the same way: stdout through a pipe started with `spawn_safely`, stderr to a file.
@@ -400,7 +408,7 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
     let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
     all.extend(bt709(args));
-    run_with("ffmpeg", &all, &[], cwd).map(|_| ())
+    run_with("ffmpeg", &reading_alpha(&all), &[], cwd).map(|_| ())
 }
 
 const VIDEO_FILES: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
@@ -467,23 +475,49 @@ pub fn bt709<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     args
 }
 
-// HDR inputs found by probing, remembered per file (and its size and time), so a command that runs ffmpeg many
-// times probes each input once.
-static HDR_FILES: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+/// ffmpeg arguments that also read the transparency of VP8 and VP9 files (see `Stream::alpha_decoder`): the decoder
+/// that can is named in front of each input that needs it. `ffmpeg` and `read_frames` do this themselves; a command
+/// that starts FFMPEG on its own goes through here.
+pub fn reading_alpha<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for (at, arg) in args.iter().map(AsRef::as_ref).enumerate() {
+        if arg == "-i"
+            && let Some(input) = args.get(at + 1).map(AsRef::as_ref).filter(|input| has_extension(input, &["webm", "mkv"]))
+            && let Some(decoder) = video_facts(input).alpha_decoder
+        {
+            all.extend(strings!["-c:v", decoder]);
+        }
+        all.push(arg.to_string());
+    }
+    all
+}
+
+// What ffmpeg has to be told about an input, found by probing and remembered per file (and its size and time), so a
+// command that runs ffmpeg many times probes each input once.
+#[derive(Debug, Clone, Copy, Default)]
+struct VideoFacts {
+    hdr: bool,
+    alpha_decoder: Option<&'static str>,
+}
+static VIDEO_FACTS: LazyLock<Mutex<HashMap<String, VideoFacts>>> = LazyLock::new(Default::default);
 
 /// True if a file's (first) video is HDR (see `Stream::is_hdr`). Pictures, sounds and unreadable files are not.
 pub fn is_hdr_file(path: &str) -> bool {
-    let Ok(meta) = fs::metadata(path) else { return false };
+    video_facts(path).hdr
+}
+
+fn video_facts(path: &str) -> VideoFacts {
+    let Ok(meta) = fs::metadata(path) else { return VideoFacts::default() };
     if !meta.is_file() || has_extension(path, &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "txt", "json", "srt", "vtt", "ass", "cube"]) {
-        return false;
+        return VideoFacts::default();
     }
     let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
     let key = format!("{path}|{}|{modified}", meta.len());
-    if let Some(found) = HDR_FILES.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(found) = VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return *found;
     }
-    let found = probe(path).ok().and_then(|p| p.video().map(Stream::is_hdr)).unwrap_or(false);
-    HDR_FILES.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found);
+    let found = probe(path).ok().and_then(|p| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder() })).unwrap_or_default();
+    VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found);
     found
 }
 
@@ -634,20 +668,22 @@ pub fn write_json_file(path: impl AsRef<Path>, data: &impl Serialize) -> Result<
         let _ = fs::remove_file(&temporary);
         return Err(anyhow!("Could not write {}: {error}", path.display()));
     }
-    // Windows refuses to replace a file another program is reading at that moment: try again for a second.
+    put_in_place(&temporary, path).map_err(|error| anyhow!("Could not write {}: {error}", path.display()))
+}
+
+// Give a file written under a temporary name its real one. Windows refuses while another program (a virus scanner, say)
+// reads either of them: try again for a second.
+fn put_in_place(temporary: &Path, path: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
-        match fs::rename(&temporary, path) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && tries < 50 => {
-                tries += 1;
-                sleep_ms(20);
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                return Err(anyhow!("Could not write {}: {error}", path.display()));
-            }
+        let Err(error) = fs::rename(temporary, path) else { return Ok(()) };
+        let in_use = error.kind() == std::io::ErrorKind::PermissionDenied || cfg!(windows) && error.raw_os_error() == Some(32);
+        if !in_use || tries == 50 {
+            let _ = fs::remove_file(temporary);
+            return Err(error);
         }
+        tries += 1;
+        sleep_ms(20);
     }
 }
 
@@ -857,6 +893,12 @@ pub struct Stream {
     /// The picture's color primaries: "bt709", "bt2020" ...
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_primaries: Option<String>,
+    /// How its YUV is mixed from red, green and blue: "bt709", "smpte170m" (BT.601), "bt2020nc" ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<String>,
+    /// "tv" (black is 16) or "pc" (full range: black is 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_range: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -909,6 +951,22 @@ impl Stream {
         rate > 0.0 && average > 0.0 && (rate - average).abs() / rate > 0.01
     }
 
+    /// True if the picture has see-through parts (or can have them): yuva420p, rgba, gbrap, ya8 ...
+    pub fn has_alpha(&self) -> bool {
+        let format = self.pix_fmt.as_deref().unwrap_or("");
+        ["yuva", "gbrap", "ya", "rgba", "bgra", "argb", "abgr"].iter().any(|start| format.starts_with(start))
+    }
+
+    /// The decoder that reads this video's transparency, when ffmpeg's own does not: VP8 and VP9 keep it beside the
+    /// picture, and only libvpx reads that.
+    pub fn alpha_decoder(&self) -> Option<&'static str> {
+        match self.codec_name.as_str() {
+            "vp8" if self.has_alpha() => Some("libvpx"),
+            "vp9" if self.has_alpha() => Some("libvpx-vp9"),
+            _ => None,
+        }
+    }
+
     /// True for HDR video (PQ or HLG light): it needs `HDR_TO_SDR` before anything shows it as SDR.
     pub fn is_hdr(&self) -> bool {
         matches!(self.color_transfer.as_deref(), Some("smpte2084" | "arib-std-b67"))
@@ -947,10 +1005,13 @@ pub fn probe(input: &str) -> Result<Probe> {
             .unwrap_or(0);
         let sideways = rotation.abs() % 180 == 90;
         let (width, height) = (s["width"].as_u64().unwrap_or(0) as u32, s["height"].as_u64().unwrap_or(0) as u32);
+        // See-through VP8 and VP9: ffprobe says yuv420p, and only the file's alpha_mode tells (see alpha_decoder).
+        let beside = s["tags"].as_object().is_some_and(|tags| tags.iter().any(|(name, value)| name.eq_ignore_ascii_case("alpha_mode") && value == "1"));
+        let pix_fmt = text(&s["pix_fmt"]).map(|format| if beside && format.starts_with("yuv4") { format.replacen("yuv", "yuva", 1) } else { format });
         streams.push(Stream {
             index: s["index"].as_u64().unwrap_or(0) as u32,
             codec_name: text(&s["codec_name"]).unwrap_or_default(),
-            pix_fmt: if codec_type == "video" { text(&s["pix_fmt"]) } else { None },
+            pix_fmt: pix_fmt.filter(|_| codec_type == "video"),
             width: if sideways { height } else { width },
             height: if sideways { width } else { height },
             rotation,
@@ -962,6 +1023,8 @@ pub fn probe(input: &str) -> Result<Probe> {
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
             color_transfer: text(&s["color_transfer"]).filter(|t| t != "unknown"),
             color_primaries: text(&s["color_primaries"]).filter(|p| p != "unknown"),
+            color_space: text(&s["color_space"]).filter(|p| p != "unknown"),
+            color_range: text(&s["color_range"]).filter(|p| p != "unknown"),
             codec_type,
         });
     }
@@ -970,7 +1033,7 @@ pub fn probe(input: &str) -> Result<Probe> {
 }
 
 // ---------- Frames: raw pixels in and out ----------
-// Skia drawing, GPU effects (raylib) and AI models work on raw RGBA pixels:
+// Skia drawing, GPU effects and AI models work on raw RGBA pixels:
 // 4 bytes per pixel (red, green, blue, alpha), row after row. ffmpeg turns video into those and back.
 
 /// One video frame: RGBA pixels, `width * height * 4` bytes.
@@ -986,6 +1049,9 @@ pub struct Frame {
 /// width. width + height: exactly this size, filling the frame (the middle is kept, extra edges are cut).
 /// start / duration / count: only part of the video (count = at most this many frames).
 /// graph: an ffmpeg filter graph run first, from [0:v] to [pre] (e.g. a color grade); inputs: more files it uses ([1:v] ...).
+/// on_screen (with start and fps): frame n is the one on screen at start + n / fps, also when it began before `start`
+/// (normally the first frame is the first one that begins there). So a clip read in two goes gives the frames it gives
+/// in one, and a clip shorter than a frame still gives its one picture.
 #[derive(Debug, Clone, Default)]
 pub struct FrameOptions {
     pub fps: Option<f64>,
@@ -996,6 +1062,7 @@ pub struct FrameOptions {
     pub count: Option<u32>,
     pub graph: Option<String>,
     pub inputs: Vec<String>,
+    pub on_screen: bool,
 }
 
 /// A video's frames as RGBA pixels, one at a time (memory stays small for long videos).
@@ -1013,6 +1080,13 @@ pub struct FrameReader {
     // waiting for the pipe to close.
     limit: Option<u64>,
     finished: bool,
+}
+
+/// ffmpeg's fps filter from time 0 on, where each frame is the one on screen at that moment, up to the last that has
+/// begun when the clip ends. (Left alone it takes the nearest frame, which may begin later, and drops the last frame of a
+/// clip that ends in the first half of a frame.) A frame may begin a millisecond late: file times are rounded.
+pub fn fps_on_screen(fps: f64) -> String {
+    format!("settb=AVTB,setpts=PTS-1000,fps={fps}:start_time=0:round=up:eof_action=pass,trim=start=0")
 }
 
 /// Read a video's frames (see `FrameOptions`).
@@ -1042,17 +1116,25 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
         format!("scale={width}:{height}")
     };
     let mut filters = Vec::new();
+    // The frames before `start` come along (from the key frame before it, at times below 0) until fps has used them.
+    let on_screen = options.fps.filter(|_| options.on_screen);
+    if let Some(f) = on_screen {
+        filters.push(fps_on_screen(f));
+    }
     // HDR video is tone-mapped to SDR first, like every joEdit output (see bt709).
     let hdr = video.is_hdr() && options.graph.is_none();
     if hdr {
         filters.push(HDR_TO_SDR.to_string());
     }
-    if let Some(f) = options.fps {
+    if let Some(f) = options.fps.filter(|_| on_screen.is_none()) {
         filters.push(format!("fps={f}"));
     }
     filters.push(scale);
     filters.push("format=rgba".to_string());
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
+    if on_screen.is_some() {
+        args.push("-noaccurate_seek".to_string());
+    }
     if let Some(start) = options.start.filter(|s| *s != 0.0) {
         args.extend(strings!["-ss", start]);
     }
@@ -1077,7 +1159,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     args.extend(strings!["-f", "rawvideo", "-"]);
     let (messages, stderr) = Messages::new()?;
     let mut command = Process::new(FFMPEG.as_str());
-    command.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
+    command.args(reading_alpha(&args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
     let mut child = spawn_safely(&mut command).map_err(|error| not_installed("ffmpeg", error))?;
     let stdout = child.stdout.take().context("ffmpeg gave no output")?;
     let limit = options.count.filter(|c| *c != 0).map(u64::from);
@@ -1203,14 +1285,16 @@ pub fn grab_frame(input: &str, time: f64, width: Option<u32>) -> Result<Option<F
     read_frames(input, &options)?.next().transpose()
 }
 
-/// How `write_video` writes. audio: a sound file to mux in. The encoder settings come from the output's
-/// extension (see `video_encoder`).
+/// How `write_video` writes. audio: a sound file to mux in. Every frame is kept, however short the sound is.
+/// audio_end: where the sound stops, in seconds (None: it plays to its end). The encoder settings come from the
+/// output's extension (see `video_encoder`).
 #[derive(Debug, Clone, Default)]
 pub struct VideoOptions {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
     pub audio: Option<String>,
+    pub audio_end: Option<f64>,
     pub transparent: bool,
     pub draft: bool,
 }
@@ -1230,10 +1314,12 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     ];
     let mut rest = Vec::new();
     if let Some(audio) = options.audio.as_ref().filter(|_| takes_audio(output)) {
+        if let Some(end) = options.audio_end {
+            rest.extend(strings!["-t", end]);
+        }
         // Only the first sound track (iPhones add a second, spatial one that other tools can't play).
         rest.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
         rest.extend(audio_encoder(output));
-        rest.push("-shortest".to_string());
     }
     rest.extend(video_encoder(output, options.transparent, options.draft));
     rest.push(output.to_string());
@@ -1611,9 +1697,7 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
     }
     let part = with_suffix(path, &format!(".{}.part", random_id(6)));
     fs::write(&part, bytes)?;
-    fs::rename(&part, path).inspect_err(|_| {
-        let _ = fs::remove_file(&part);
-    })?;
+    put_in_place(&part, path)?;
     Ok(true)
 }
 
@@ -1626,6 +1710,9 @@ pub const FONT_FAMILIES: &[(&str, &str)] = &[
     ("JetBrainsMono.ttf", "JetBrains Mono"),
 ];
 
+/// Inter's shapes for big text.
+pub const INTER_DISPLAY: &str = "Inter Display";
+
 thread_local! {
     // joEdit's fonts (and any a drawing registers), and the collection Skia's text looks fonts up in.
     static FONTS_IN_USE: (TypefaceFontProvider, FontCollection) = make_font_collection();
@@ -1637,15 +1724,19 @@ pub fn font_collection() -> FontCollection {
 }
 
 // Add a typeface under a family name. Variable fonts (Inter, Montserrat …) hold every weight in one file:
-// they get one instance per weight, so weight 800 draws bold instead of the file's default weight.
+// they get one instance per weight, so weight 800 draws bold instead of the file's default weight. "Inter Display" is
+// Inter in the shapes it has for big sizes (its optical size axis).
 fn register_family(provider: &mut TypefaceFontProvider, typeface: skia_safe::Typeface, family: &str) {
+    use skia_safe::font_arguments::variation_position::Coordinate;
     let weight = skia_safe::FourByteTag::from_chars('w', 'g', 'h', 't');
-    let axis = typeface.variation_design_parameters().unwrap_or_default().into_iter().find(|a| a.tag == weight);
+    let axes = typeface.variation_design_parameters().unwrap_or_default();
+    let optical = axes.iter().find(|a| family == INTER_DISPLAY && a.tag == skia_safe::FourByteTag::from_chars('o', 'p', 's', 'z')).map(|a| Coordinate { axis: a.tag, value: a.max });
+    let axis = axes.into_iter().find(|a| a.tag == weight);
     match axis {
         Some(axis) => {
             for w in (100..=900).step_by(100) {
                 let value = (w as f32).clamp(axis.min, axis.max);
-                let coordinates = [skia_safe::font_arguments::variation_position::Coordinate { axis: weight, value }];
+                let coordinates: Vec<Coordinate> = [Coordinate { axis: weight, value }].into_iter().chain(optical).collect();
                 let position = skia_safe::font_arguments::VariationPosition { coordinates: &coordinates };
                 let arguments = skia_safe::FontArguments::new().set_variation_design_position(position);
                 if let Some(instance) = typeface.clone_with_arguments(&arguments) {
@@ -1666,6 +1757,9 @@ fn make_font_collection() -> (TypefaceFontProvider, FontCollection) {
         if let Some(bytes) = font_bytes(file)
             && let Some(typeface) = system.new_from_data(skia_safe::Data::new_copy(bytes), None)
         {
+            if *family == "Inter" {
+                register_family(&mut own, typeface.clone(), INTER_DISPLAY);
+            }
             register_family(&mut own, typeface, family);
         }
     }
@@ -2341,6 +2435,10 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
     match attempt() {
         Ok(()) => 0,
         Err(error) => {
+            // Stopped (see stop_now): the work fails as the program ends, which is not a failed job.
+            while STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                sleep_ms(1000);
+            }
             let mut message = format!("{error:#}");
             if let (Some(temporary), Some(output)) = (&temporary, &output) {
                 let _ = fs::remove_file(temporary);
@@ -2789,10 +2887,21 @@ fn remove_file_patiently(file: &Path) {
     }
 }
 
+// The pack workers, and the uv that started each.
+fn worker_pids() -> Vec<sysinfo::Pid> {
+    let workers = list_packs().into_iter().filter_map(|pack| read_json_quietly(PACK_ENVIRONMENTS.join(&pack.name).join("worker.json")));
+    workers.flat_map(|w| [w["pid"].as_u64(), w["starter"].as_u64()]).flatten().map(|p| sysinfo::Pid::from_u32(p as u32)).collect()
+}
+
 /// Stop a program and every program it started (ffmpeg, Blender, uv ...), and wait until they are gone (asked
 /// politely first, then forced after 5 seconds). Pack workers among them are left running: they are shared by
 /// every joEdit, and stop their own job when asked (a .cancel file). Returns false if the program was not found.
 pub fn kill_tree(pid: u32) -> bool {
+    end_tree(pid, true)
+}
+
+// with_root: false leaves the program itself running (it is this one, about to stop).
+fn end_tree(pid: u32, with_root: bool) -> bool {
     if pid == 0 {
         return false;
     }
@@ -2802,22 +2911,16 @@ pub fn kill_tree(pid: u32) -> bool {
     if system.process(root).is_none() {
         return false;
     }
-    // The program and its descendants.
+    // The program and its descendants (Linux lists a program's threads too: those are the program itself).
     let mut tree = vec![root];
     let mut at = 0;
     while at < tree.len() {
         let parent = tree[at];
-        tree.extend(system.processes().iter().filter(|(_, p)| p.parent() == Some(parent)).map(|(child, _)| *child));
+        tree.extend(system.processes().iter().filter(|(_, p)| p.parent() == Some(parent) && p.thread_kind().is_none()).map(|(child, _)| *child));
         at += 1;
     }
     // Pack workers (and the uv that started them) are spared, with everything below them.
-    let workers: Vec<sysinfo::Pid> = list_packs()
-        .iter()
-        .filter_map(|pack| read_json_quietly(PACK_ENVIRONMENTS.join(&pack.name).join("worker.json")))
-        .flat_map(|w| [w["pid"].as_u64(), w["starter"].as_u64()])
-        .flatten()
-        .map(|p| sysinfo::Pid::from_u32(p as u32))
-        .collect();
+    let workers = worker_pids();
     let spared = |p: &sysinfo::Pid| {
         let mut up = Some(*p);
         while let Some(at) = up {
@@ -2838,7 +2941,7 @@ pub fn kill_tree(pid: u32) -> bool {
             false
         })
     };
-    let doomed: Vec<sysinfo::Pid> = tree.into_iter().filter(|p| *p == root || !spared(p)).collect();
+    let doomed: Vec<sysinfo::Pid> = tree.into_iter().filter(|p| if *p == root { with_root } else { !spared(p) }).collect();
     let signal = |p: &sysinfo::Pid, force: bool| {
         if let Some(process) = system.process(*p) {
             if force { process.kill() } else { process.kill_with(sysinfo::Signal::Term).unwrap_or_else(|| process.kill()) };
@@ -2857,7 +2960,7 @@ pub fn kill_tree(pid: u32) -> bool {
     // A background job leads its own process group: whatever it started that left the tree is still in it.
     // SAFETY (both): plain system calls with numbers.
     #[cfg(unix)]
-    let leader = unsafe { libc::getpgid(pid as i32) } == pid as i32;
+    let leader = with_root && unsafe { libc::getpgid(pid as i32) } == pid as i32;
     #[cfg(unix)]
     let group = |signal: i32| {
         if leader {
@@ -2997,6 +3100,24 @@ pub fn marker_matches(marker: &str) -> bool {
 pub fn is_pack_installed(name: &str) -> bool {
     let home = PACK_ENVIRONMENTS.join(name);
     home.join("pyvenv.cfg").exists() && home.join("models-ready").exists()
+}
+
+/// Is this model of a pack on disk whole: every file its recipe pins for this system (packs/<pack>/models.json, see
+/// joedit_pack.py), at its full size.
+pub fn has_pack_model(pack: &str, model: &str) -> bool {
+    let system = if cfg!(target_os = "macos") { "mac" } else { "other" };
+    let pinned = read_json_quietly(PACK_RECIPES.join(pack).join("models.json")).unwrap_or_default();
+    has_pinned_files(&PACK_ENVIRONMENTS.join(pack).join("models").join("hub"), &pinned[system][model])
+}
+
+/// Are all files of these pinned repos ([{ "repo", "revision", "files": { path: size } }]) in this Hugging Face folder.
+pub fn has_pinned_files(hub: &Path, repos: &Value) -> bool {
+    repos.as_array().is_some_and(|repos| !repos.is_empty() && repos.iter().all(|repo| {
+        let text = |name: &str| repo[name].as_str().unwrap_or_default();
+        let folder = hub.join(format!("models--{}", text("repo").replace('/', "--"))).join("snapshots").join(text("revision"));
+        let size = |file: &str| fs::metadata(file.split('/').fold(folder.clone(), |path, part| path.join(part))).ok().map(|m| m.len());
+        repo["files"].as_object().is_some_and(|files| files.iter().all(|(file, bytes)| bytes.is_u64() && size(file) == bytes.as_u64()))
+    }))
 }
 
 // The pack's recipe folder, written from the built-in recipe (write_pack_files). Fails with a helpful error for
@@ -3156,6 +3277,9 @@ pub fn install_pack(name: &str, extra: &str) -> Result<Answer> {
     }
     let mut env = pack_environment(name);
     env.push(("JOEDIT_EXTRA".into(), extra.to_string()));
+    // Two packs installed at the same moment share the big downloads (PyTorch is 3 GB): the second waits for the first,
+    // where uv would give up after 5 minutes.
+    env.push(("UV_LOCK_TIMEOUT".into(), "7200".into()));
     let project = path_string(&folder);
     let script = path_string(folder.join("run.py"));
     // Progress is shown on stderr so the person waiting can see something is happening.
@@ -3184,22 +3308,54 @@ static QUEUE: LazyLock<PathBuf> = LazyLock::new(|| PACK_ENVIRONMENTS.join("queue
 /// While it starts, only the id of the program that starts it (uv) is known: { starter, state: "starting" }.
 pub fn pack_worker(name: &str) -> Option<Value> {
     let home = PACK_ENVIRONMENTS.join(name);
-    let worker = read_json_quietly(home.join("worker.json")).filter(Value::is_object);
-    if let Some(worker) = &worker {
-        let pid = if worker["pid"].is_null() { &worker["starter"] } else { &worker["pid"] };
-        if is_running(pid) {
-            return Some(worker.clone());
-        }
+    let file = home.join("worker.json");
+    let worker = read_json_quietly(&file).filter(Value::is_object);
+    if let Some(worker) = worker.as_ref().filter(|worker| worker["pid"].is_null() && wrote_it(&worker["starter"], &file)) {
+        return Some(worker.clone());
     }
-    // The worker holds worker.lock for as long as it runs (joedit_pack.py): that is the final word.
+    // The worker holds worker.lock for as long as it runs (joedit_pack.py): that is the final word. (An id in a file left
+    // by a worker that crashed may be another program's by now.)
     let held = fs::OpenOptions::new().write(true).open(home.join("worker.lock")).is_ok_and(|lock| lock.try_lock().is_err());
     if !held {
         return None;
+    }
+    if let Some(worker) = worker.as_ref().filter(|worker| is_running(&worker["pid"])) {
+        return Some(worker.clone());
     }
     let pid = fs::read_to_string(home.join("worker.pid")).ok().and_then(|text| text.trim().parse::<u64>().ok());
     let mut found = worker.unwrap_or_else(|| json!({ "state": "working" }));
     found["pid"] = json!(pid);
     Some(found)
+}
+
+// The program with this id runs, and did when the file naming it was written: one started later (5 s of doubt, clocks
+// are not exact) only got the same id again.
+fn wrote_it(pid: &Value, file: &Path) -> bool {
+    let Some(id) = pid.as_u64().filter(|_| is_running(pid)) else { return false };
+    let written = fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let id = sysinfo::Pid::from_u32(id as u32);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[id]), true);
+    written.zip(system.process(id)).is_some_and(|(written, program)| program.start_time() <= written.as_secs() + 5)
+}
+
+// What a worker runs: a sum of its recipe's program and of joedit_pack.py.
+fn recipe_sum(folder: &Path) -> String {
+    let files = [folder.join("run.py"), PACK_RECIPES.join("joedit_pack.py")];
+    files.iter().map(|file| sha256_of(file).unwrap_or_default()).collect::<Vec<_>>().join(" ")
+}
+
+// A worker that still runs an older recipe (from before an update) does not know today's jobs: it finishes what it is
+// doing and is stopped, and a new one takes its place.
+fn retire_old_worker(name: &str, folder: &Path) {
+    while let Some(worker) = pack_worker(name).filter(|worker| worker["recipe"] != recipe_sum(folder)) {
+        if worker["state"] != "working" {
+            stop_worker(name);
+            return;
+        }
+        job_progress(&format!("{name}: waiting for a worker from before the update to finish"));
+        sleep_ms(1000);
+    }
 }
 
 // Start the pack's worker unless one is running. Its messages go to .packs/<name>/worker.log.
@@ -3216,13 +3372,14 @@ fn start_worker(name: &str) -> Result<()> {
     command
         .args(["run", "--project", &path_string(&folder), "--no-sync", "python", &path_string(folder.join("run.py")), "--serve"])
         .envs(pack_environment(name))
+        .env("JOEDIT_RECIPE", recipe_sum(&folder))
         .envs([("HF_HUB_OFFLINE", "1"), ("TRANSFORMERS_OFFLINE", "1"), ("HF_DATASETS_OFFLINE", "1")])
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
     let starter = spawn_detached(&mut command).map_err(|error| not_installed("uv", error))?;
     // The worker replaces this with its own id once Python has started (and holds worker.lock from then on).
-    write_json_file(home.join("worker.json"), &json!({ "starter": starter, "state": "starting" }))
+    write_json_file(home.join("worker.json"), &json!({ "starter": starter, "state": "starting", "recipe": recipe_sum(&folder) }))
     // `starting` is let go here: the next joEdit to ask sees the starter running.
 }
 
@@ -3259,10 +3416,13 @@ fn format_seconds(seconds: f64) -> String {
 // The pack job this program is waiting for: Ctrl+C (or `jobs cancel`) stops it too.
 static WAITING_FOR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static STOP_HANDLER: std::sync::Once = std::sync::Once::new();
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // Ctrl+C, or `jobs cancel` (which also stops the programs this one started): call off the pack job it waits for,
 // delete its temporary folders and leave. A temporary output file (see run_cli) is in a temporary folder's place.
 fn stop_now() {
+    STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(SPAWNING.lock().unwrap_or_else(|e| e.into_inner())); // a program just being started is in the list of what to stop
     if let Some(base) = WAITING_FOR.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let request = with_suffix(&base, ".json");
         if request.exists() {
@@ -3271,6 +3431,7 @@ fn stop_now() {
             let _ = fs::write(with_suffix(&base, ".cancel"), ""); // taken: the worker stops at its next progress report
         }
     }
+    end_tree(std::process::id(), false); // what it started: ffmpeg, Blender, the audio engine ...
     let folders = std::mem::take(&mut *TEMP_FOLDERS.lock().unwrap_or_else(|e| e.into_inner()));
     for folder in folders {
         let _ = fs::remove_dir_all(folder);
@@ -3295,12 +3456,13 @@ fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
 /// Run a job in a pack (its run.py arguments) and return its JSON result. Packs run offline: their models are in .packs/.
 /// While it works, progress is printed to stderr every few seconds (every step in a background job, for `jobs`).
 pub fn run_pack<S: AsRef<str>>(name: &str, args: &[S]) -> Result<Value> {
-    pack_recipe(name)?;
+    let recipe = pack_recipe(name)?;
     if !is_pack_installed(name) {
         bail!("The \"{name}\" pack is not installed (or its models are missing). Run: {CLI} install {name}");
     }
     fs::create_dir_all(&*QUEUE)?;
     clean_queue();
+    retire_old_worker(name, &recipe);
     let id = format!("{}-{}-{}", base36(now_ms()), std::process::id(), random_id(4));
     let base = QUEUE.join(&id);
     let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
@@ -3383,18 +3545,16 @@ fn wait_for_pack(name: &str, base: &Path) -> Result<Value> {
 
 /// Stop every pack worker now (frees their memory), and say which were stopped.
 pub fn stop_workers() -> Vec<String> {
-    let mut stopped = Vec::new();
-    for PackInfo { name, .. } in list_packs() {
-        let Some(worker) = pack_worker(&name) else { continue };
-        let mut stopped_one = false;
-        for pid in [worker["pid"].as_u64(), worker["starter"].as_u64()].into_iter().flatten() {
-            stopped_one |= kill_tree(pid as u32);
-        }
-        if stopped_one {
-            stopped.push(name.clone());
-        }
-        let _ = fs::remove_file(PACK_ENVIRONMENTS.join(&name).join("worker.json"));
+    list_packs().into_iter().map(|pack| pack.name).filter(|name| stop_worker(name)).collect()
+}
+
+fn stop_worker(name: &str) -> bool {
+    let Some(worker) = pack_worker(name) else { return false };
+    let mut stopped = false;
+    for pid in [worker["pid"].as_u64(), worker["starter"].as_u64()].into_iter().flatten() {
+        stopped |= kill_tree(pid as u32);
     }
+    let _ = fs::remove_file(PACK_ENVIRONMENTS.join(name).join("worker.json"));
     stopped
 }
 
@@ -3413,6 +3573,8 @@ pub struct AiModel {
     pub revision: &'static str,
     /// Another model that is installed with this one (clone: the watermark it puts on every voice).
     pub with: Option<&'static str>,
+    /// The add-on that runs it: "onnxruntime", or "audio" (audio.cpp: sounds, the expressive voice, talking photos).
+    pub engine: &'static str,
 }
 
 // The files of a Whisper model (the encoder hears, the decoder writes the words).
@@ -3424,7 +3586,7 @@ fn whisper_files(encoder: &str) -> Vec<String> {
 
 /// Every AI model joEdit can add, by name.
 pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(|| {
-    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license, revision: "main", with: None };
+    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license, revision: "main", with: None, engine: "onnxruntime" };
     IndexMap::from([
         ("whisper", model("onnx-community/whisper-base_timestamped", whisper_files("encoder_model"), "listen transcribe, captions: speech to text with the time of every word (~100 languages). 210 MB", "MIT")),
         ("whisper-tiny", model("onnx-community/whisper-tiny_timestamped", whisper_files("encoder_model"), "transcribe --model tiny: fastest, rougher. 120 MB", "MIT")),
@@ -3529,8 +3691,79 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
                 )
             },
         ),
+        // The models the audio engine runs (audio.cpp's own GGUF files of each model, 8-bit where that keeps the quality).
+        (
+            "sfx",
+            AiModel {
+                revision: "11e3c47bb075d56ca5ecce2a71efd10a912188a9",
+                engine: "audio",
+                ..model("audio-cpp/audio.cpp-gguf", strings!["MOSS-SoundEffect-v2-GGUF/moss-soundeffect-v2-q8_0.gguf"], "sound generate: any sound effect or ambience from a description (MOSS-SoundEffect v2). 4 GB", "Apache-2.0")
+            },
+        ),
+        (
+            "stable-audio",
+            AiModel {
+                revision: "11e3c47bb075d56ca5ecce2a71efd10a912188a9",
+                engine: "audio",
+                ..model(
+                    "audio-cpp/audio.cpp-gguf",
+                    strings!["Stable-Audio-3-Small-SFX-GGUF/stable-audio-3-small-sfx-q8_0.gguf"],
+                    "sound generate: the same in seconds, in stereo, up to 2 minutes (Stable Audio 3 small-sfx). Its licence has conditions: see --accept-licence. 1.7 GB",
+                    "Stability AI Community License and Gemma Terms of Use",
+                )
+            },
+        ),
+        (
+            "expressive",
+            AiModel {
+                revision: "2eb8d37c7f10672e69c8aa33091baa04c461b66c",
+                engine: "audio",
+                ..model("audio-cpp/Ming-3.0-TTS-0.5B-GGUF", strings!["ming-3.0-tts-0.5b-q8_0.gguf", "LICENSE"], "voice speak --style: a voice that takes direction, laughs and sighs, in 7 languages (Ming 3.0 TTS). 1.7 GB", "MIT")
+            },
+        ),
+        (
+            "talk",
+            AiModel {
+                revision: "fbf257f22b6d3ea3715eb1ba75a66b9ec255341e",
+                engine: "audio",
+                ..model("audio-cpp/TalkingHead-GGUF", strings!["talkinghead-realtime-f16.gguf", "LICENSE", "NOTICE"], "video talk: a photo of a face speaks a voice recording, with consent (Ampixa TalkingHead). 195 MB", "Apache-2.0")
+            },
+        ),
     ])
 });
+
+/// What must be accepted before a model with licence conditions is installed: (name, the conditions in short).
+/// `joedit install <name>` prints them and stops until --accept-licence is given; the acceptance is kept in
+/// .models/licences.json.
+pub const LICENCE_CONDITIONS: &[(&str, &str)] = &[(
+    "stable-audio",
+    "Stable Audio 3 is under the Stability AI Community License (https://stability.ai/license). In short: \
+     commercial use is free while you and your affiliates earn under US$1M a year (above that you need an enterprise licence); \
+     commercial users must register with Stability AI; products must show \"Powered by Stability AI\"; its sounds may not train other \
+     foundation models. Its text encoder is under Google's Gemma Terms of Use (https://ai.google.dev/gemma/terms). \
+     The sfx model (Apache-2.0) does the same job without conditions, slower.",
+)];
+
+// The conditions of a model were accepted, by somebody who was asked (`file`: .models/licences.json).
+fn is_licence_accepted(name: &str, file: &Path) -> bool {
+    read_json_quietly(file).is_some_and(|record| record[name]["accepted"].is_string())
+}
+
+/// Stop until the conditions of a model were accepted: now, or earlier (written in the `file`).
+pub fn check_licence(name: &str, conditions: &str, accepted: bool, file: &Path) -> Result<()> {
+    if is_licence_accepted(name, file) {
+        return Ok(());
+    }
+    if !accepted {
+        bail!("{conditions}\nTo accept these conditions and install it: {CLI} install {name} --accept-licence");
+    }
+    let mut record = if file.exists() { read_json(&path_string(file))? } else { json!({}) };
+    record[name] = json!({ "accepted": iso_now(), "conditions": conditions });
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    write_json_file(file, &record)
+}
 
 /// The folder a model lives in.
 pub fn model_folder(name: &str) -> Result<PathBuf> {
@@ -3540,8 +3773,12 @@ pub fn model_folder(name: &str) -> Result<PathBuf> {
     Ok(MODELS.join(model.repo))
 }
 
+/// Its files are here, and its licence conditions, if it has some, were accepted.
 pub fn is_model_installed(name: &str) -> bool {
     let (Some(model), Ok(folder)) = (AI_MODELS.get(name), model_folder(name)) else { return false };
+    if LICENCE_CONDITIONS.iter().any(|(n, _)| *n == name) && !is_licence_accepted(name, &MODELS.join("licences.json")) {
+        return false;
+    }
     model.files.iter().all(|file| folder.join(file).exists()) && model.with.is_none_or(is_model_installed)
 }
 
@@ -3596,15 +3833,22 @@ fn download_once(url: &str, part: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Add a model to .models/ (the only step that goes online), and the onnxruntime add-on it runs on.
-pub fn install_model(name: &str) -> Result<Answer> {
+// Add a model to .models/ (the only step that goes online), and the add-on it runs on (onnxruntime or audio).
+// Nothing is downloaded before the model's licence conditions, if it has some, are accepted.
+fn install_model(name: &str, accept_licence: bool) -> Result<Answer> {
     let folder = model_folder(name)?;
-    if !(find_add_on("onnxruntime")?.current)() && !is_source_checkout() {
-        install_add_on("onnxruntime")?;
-    }
     let model = &AI_MODELS[name];
+    if let Some((_, conditions)) = LICENCE_CONDITIONS.iter().find(|(n, _)| *n == name) {
+        check_licence(name, conditions, accept_licence, &MODELS.join("licences.json"))?;
+    }
+    if model.engine == "audio" {
+        audio_engine_here()?;
+    }
+    if !(find_add_on(model.engine)?.current)() && !is_source_checkout() {
+        install_add_on(model.engine)?;
+    }
     if let Some(with) = model.with {
-        install_model(with)?;
+        install_model(with, false)?; // its own conditions are asked on their own
     }
     for file in &model.files {
         let target = folder.join(file);
@@ -3632,20 +3876,83 @@ pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Re
     kept.downcast::<T>().map_err(|_| anyhow!("The model \"{key}\" was loaded as another type."))
 }
 
+/// The model files that run on the GPU: the ones that measured faster there with the same output (M5 Pro, ONNX Runtime
+/// 1.31 with its WebGPU plug-in 0.5.0; milliseconds per run on the CPU and on the GPU). Not here, also measured: vision
+/// and sounds (about 1.4x, but slower than the CPU when the GPU is busy), faces (no faster), stems (1.3x, but it needs
+/// 8 GB) and cutout (the plug-in cannot run it).
+const GPU_MODELS: &[(&str, &str)] = &[
+    ("depth", "onnx/model.onnx"),            // 127 → 59
+    ("objects", "onnx/model.onnx"),          // 42 → 21
+    ("read", "onnx/vision_encoder.onnx"),    // 375 → 194
+    ("read", "onnx/encoder_model_q4.onnx"),  // 100 → 27
+    ("whisper", "onnx/encoder_model.onnx"),  // 77 → 35
+    ("speakers", "onnx/model.onnx"),         // 68 → 31
+];
+
 /// One ONNX file of an installed model, ready to run with ONNX Runtime (lock it to run: `session.lock()`).
-/// file: e.g. "onnx/model.onnx".
+/// file: e.g. "onnx/model.onnx". It runs on the GPU when it is one of GPU_MODELS and this computer can, else on the CPU
+/// (always there with JOEDIT_AI_CPU=1).
 pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Session>>> {
     let path = require_model(name)?.join(file);
     load_model(&format!("onnx:{}", path.display()), || {
+        let environment = onnx_environment()?;
+        let builder = || ort::session::Session::builder(&environment).map_err(|e| anyhow!("{e}"));
+        if GPU_MODELS.contains(&(name, file)) && onnx_gpu(&environment) {
+            let gpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider")).take(1);
+            // A GPU that cannot load it is no reason to stop: the CPU can.
+            if let Ok(session) = builder()?.with_devices(gpu, None).map_err(|e| anyhow!("{e}")).and_then(|mut b| b.commit_from_file(&path).map_err(|e| anyhow!("{e}"))) {
+                return Ok(Mutex::new(session));
+            }
+        }
         // On the CPU, like Transformers.js did: ort's default hands models to CoreML on macOS, which can stall for minutes.
-        let session = ort::session::Session::builder(&onnx_environment()?)
-            .map_err(|e| anyhow!("{e}"))?
-            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+        let cpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "CPUExecutionProvider")).take(1);
+        let session = builder()?
+            .with_devices(cpu, None)
             .map_err(|e| anyhow!("{e}"))?
             .commit_from_file(&path)
             .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
         Ok(Mutex::new(session))
     })
+}
+
+// True when AI models can run on this computer's GPU: ONNX Runtime's GPU plug-in is there, loads (once per run) and
+// finds one.
+fn onnx_gpu(environment: &ort::environment::Environment) -> bool {
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| {
+        let Some((_, _, library)) = onnx_gpu_build(std::env::consts::OS, std::env::consts::ARCH) else { return false };
+        let library = LIBS.join("onnxruntime").join(library);
+        if std::env::var("JOEDIT_AI_CPU").is_ok_and(|v| !v.is_empty()) || !library.exists() {
+            return false;
+        }
+        without_stderr(|| environment.register_ep_library("webgpu", dunce::simplified(&library)).is_ok())
+            && environment.devices().any(|device| device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider"))
+    })
+}
+
+// Run something with this program's error messages switched off for that moment. Loading the GPU plug-in makes macOS
+// print "Class MATStreamingSessionDelegate is implemented in both ... mysterious crashes" (Microsoft put the same
+// class for its usage data in both libraries, which joEdit turns off), which means nothing here.
+#[cfg(unix)]
+fn without_stderr<T>(work: impl FnOnce() -> T) -> T {
+    use std::os::fd::AsRawFd;
+    let Ok(nowhere) = fs::OpenOptions::new().write(true).open("/dev/null") else { return work() };
+    let kept = unsafe { libc::dup(2) };
+    if kept < 0 {
+        return work();
+    }
+    unsafe { libc::dup2(nowhere.as_raw_fd(), 2) };
+    let result = work();
+    unsafe {
+        libc::dup2(kept, 2);
+        libc::close(kept);
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn without_stderr<T>(work: impl FnOnce() -> T) -> T {
+    work()
 }
 
 static ONNX: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
@@ -3654,6 +3961,9 @@ static ONNX: std::sync::OnceLock<ort::environment::Environment> = std::sync::Onc
 /// It is not part of the program: its library is loaded from libs/onnxruntime (`joedit install onnxruntime`;
 /// in a source checkout build.rs puts it there).
 pub fn onnx_environment() -> Result<ort::environment::Environment> {
+    // One thread starts it: ONNX Runtime refuses a second start.
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(environment) = ONNX.get() {
         return Ok(environment.clone());
     }
@@ -3663,6 +3973,7 @@ pub fn onnx_environment() -> Result<ort::environment::Environment> {
     let environment = ort::init_from(dunce::simplified(&library))
         .map_err(|e| anyhow!("Could not load ONNX Runtime ({e}). Install it again: joedit install onnxruntime"))?
         .with_name("joedit")
+        .with_telemetry(false)
         .build()
         .map_err(|e| anyhow!("Could not start ONNX Runtime: {e}"))?;
     Ok(ONNX.get_or_init(|| environment).clone())
@@ -3671,12 +3982,93 @@ pub fn onnx_environment() -> Result<ort::environment::Environment> {
 /// Install ONNX Runtime, the engine every ONNX AI model runs on, into a folder (libs/onnxruntime).
 pub fn install_onnxruntime(folder: &Path) -> Result<()> {
     eprintln!("Adding the onnxruntime add-on (ONNX Runtime {ONNXRUNTIME_VERSION})");
-    fetch_onnxruntime(folder, std::env::consts::OS, std::env::consts::ARCH).map_err(|e| anyhow!(e))
+    fetch_onnxruntime(folder, std::env::consts::OS, std::env::consts::ARCH).map_err(|e| anyhow!(e))?;
+    // Without the GPU plug-in AI models still run, on the CPU: the next `joedit setup` tries again.
+    if let Err(error) = fetch_onnx_gpu(folder, std::env::consts::OS, std::env::consts::ARCH) {
+        warn(&format!("{error}. AI models will run on the CPU."));
+    }
+    Ok(())
 }
 
 /// ONNX Runtime's library in the onnxruntime add-on (libonnxruntime.dylib, onnxruntime.dll ...).
 pub fn onnxruntime_file() -> PathBuf {
     LIBS.join("onnxruntime").join(format!("{}onnxruntime{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX))
+}
+
+// ---------- The audio engine (audio.cpp) ----------
+// A program beside joEdit (the audio add-on) that runs the sound effect, expressive voice and talking photo models on
+// the GPU: Metal on a Mac, Vulkan elsewhere, or the processor when there is no GPU.
+
+/// Fails where there is no audio engine, saying what works there instead.
+pub fn audio_engine_here() -> Result<()> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    if audiocpp_build(os, arch).is_none() {
+        bail!(
+            "The audio engine (generated sounds, the expressive voice, talking photos) has no build for {os} {arch}. Here, use: {CLI} sound sfx or sound design for effects, {CLI} voice speak --engine kokoro for speech."
+        );
+    }
+    Ok(())
+}
+
+/// A model's file and its engine are here (or an error that says how to add them). Answers the model file.
+pub fn require_audio_model(name: &str) -> Result<PathBuf> {
+    audio_engine_here()?;
+    let folder = require_model(name)?;
+    require_add_on("audio")?;
+    Ok(folder.join(&AI_MODELS[name].files[0]))
+}
+
+/// The audio engine, ready to be given its job: `audio_engine(name, family, task, backend)`.
+/// backend: "" for the best this computer has, "cpu" for the processor.
+pub fn audio_engine(model: &str, family: &str, task: &str, backend: &str) -> Result<Process> {
+    let file = require_audio_model(model)?;
+    let best = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "metal" } else { "best" };
+    let mut command = Process::new(LIBS.join("audio").join(exe_name("audiocpp_cli")));
+    // NVIDIA cards on Vulkan: their newest matrix path (cooperative matrix 2) turns every MOSS sound into hiss, with no
+    // error (RTX 4060, driver 610.88, audio.cpp 0.9.9). Without it the sound is the processor's, and nothing is slower.
+    command.env("GGML_VK_DISABLE_COOPMAT2", "1");
+    command.args(["--family", family, "--task", task, "--backend", if backend.is_empty() { best } else { backend }, "--model"]).arg(file).stdin(Stdio::null());
+    // Its default is 4 threads. With one per core they wait on each other when the computer is busy (measured on an
+    // M5 Pro: finding a face took 0.6 s with 4 and 129 s with 15); where the processor may do all the work, half the cores.
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = if cfg!(target_os = "macos") { 4 } else { (cores / 2).clamp(1, 16) };
+    command.args(["--threads", &threads.to_string()]);
+    Ok(command)
+}
+
+/// Run a job on the audio engine and wait for it. One job at a time. On the GPU; when that fails (an old driver, too
+/// little memory), once more on the processor, and the answer is a note saying so.
+pub fn run_audio_engine(model: &str, family: &str, task: &str, args: &[String]) -> Result<Option<String>> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let output = output_safely(audio_engine(model, family, task, "")?.args(args))?;
+    if output.status.success() {
+        return Ok(None);
+    }
+    let error = audio_engine_error(&String::from_utf8_lossy(&output.stderr));
+    if !output_safely(audio_engine(model, family, task, "cpu")?.args(args))?.status.success() {
+        bail!("The audio engine failed: {error}");
+    }
+    Ok(Some(format!("Made on the processor, which is slow, because the GPU failed: {error}")))
+}
+
+/// The line of the audio engine's messages that says what went wrong.
+pub fn audio_engine_error(messages: &str) -> String {
+    let lines = || messages.lines().map(str::trim).filter(|line| !line.is_empty());
+    lines().find_map(|line| line.strip_prefix("audiocpp_cli failed: ")).or_else(|| lines().next_back()).unwrap_or("it stopped without a message").to_string()
+}
+
+/// Keep how many seconds a generator took on this computer (.models/seconds.json), for `can_generate`.
+pub fn remember_seconds(what: &str, seconds: f64) {
+    let file = MODELS.join("seconds.json");
+    let mut all = read_json(&path_string(&file)).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    all[what] = json!(round_to(seconds, 1));
+    let _ = write_json_file(file, &all);
+}
+
+/// How many seconds a generator took the last time on this computer (null: never run).
+pub fn seconds_last_time(what: &str) -> Value {
+    read_json(&path_string(MODELS.join("seconds.json"))).map(|all| all[what].clone()).unwrap_or(Value::Null)
 }
 
 // ---------- Assets ----------
@@ -3754,8 +4146,126 @@ pub static ASSET_LIST: LazyLock<Vec<Asset>> = LazyLock::new(|| {
             files: vec![],
             install: Some(install_browser),
         },
+        Asset {
+            name: "3d",
+            description: "A starter set for 3D scenes: 20 models (furniture, plants, food), 12 scanned surfaces, 8 skies and studios, 2 people with 4 motions. 400 MB. One more, or several: `joedit install 3d:sofa_02,marble_01` (`joedit 3d assets <words>` finds them).",
+            license: "CC0 (Poly Haven); the people and their motions: MIT (Microsoft Rocketbox)",
+            files: vec![],
+            install: Some(|_| {
+                for (name, asset) in CATALOGUE_3D.iter() {
+                    if asset.starter {
+                        install_3d_asset(name)?;
+                    }
+                }
+                Ok(())
+            }),
+        },
     ]
 });
+
+/// A thing for 3D scenes: a model, a scanned surface, an HDRI, a person or a motion (packs/blender/assets.json).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Asset3d {
+    pub kind: String,
+    pub does: String,
+    /// Real size in meters (models: width, depth, height; surfaces: how much one tile covers).
+    #[serde(default)]
+    pub size: Vec<f64>,
+    #[serde(default)]
+    pub faces: Option<u64>,
+    /// `joedit install 3d` adds it.
+    #[serde(default)]
+    pub starter: bool,
+    /// (path in its folder, address, bytes, SHA-256). Addresses start with ph: or rb: (see ASSET_3D_SOURCES).
+    pub files: Vec<(String, String, u64, String)>,
+}
+
+// Where the 3D assets come from: (prefix, address). Rocketbox is pinned to a commit; every file to its SHA-256.
+const ASSET_3D_SOURCES: [(&str, &str); 2] = [
+    ("ph:", "https://dl.polyhaven.org/file/ph-assets/"),
+    ("rb:", "https://raw.githubusercontent.com/microsoft/Microsoft-Rocketbox/0943055db6ec570bcef9f2c8b41c9e5467c808f9/"),
+];
+
+/// Every thing for 3D scenes that can be installed, by name.
+pub static CATALOGUE_3D: LazyLock<IndexMap<String, Asset3d>> =
+    LazyLock::new(|| serde_json::from_slice(pack_file("blender/assets.json").unwrap_or(b"{}")).expect("packs/blender/assets.json"));
+
+/// The folder of a 3D asset.
+pub fn folder_3d(name: &str) -> PathBuf {
+    ASSETS.join("3d").join(name)
+}
+
+impl Asset3d {
+    pub fn megabytes(&self) -> f64 {
+        round_to(self.files.iter().map(|f| f.2).sum::<u64>() as f64 / 1e6, 1)
+    }
+
+    /// Its licence, and the page or project it is from.
+    pub fn credit(&self, name: &str) -> (&'static str, String) {
+        match self.kind.as_str() {
+            "person" | "motion" => ("MIT (Microsoft Rocketbox)", "https://github.com/microsoft/Microsoft-Rocketbox".to_string()),
+            _ => ("CC0 (Poly Haven)", format!("https://polyhaven.com/a/{name}")),
+        }
+    }
+}
+
+// Download one 3D asset into .assets/3d/<name>, checking every file (or do nothing when it is there).
+fn install_3d_asset(name: &str) -> Result<()> {
+    let asset = &CATALOGUE_3D[name];
+    let folder = folder_3d(name);
+    let done = folder.join(".installed");
+    if done.exists() {
+        return Ok(());
+    }
+    eprintln!("Adding {name} ({} MB)", asset.megabytes());
+    asset.files.par_iter().try_for_each(|(path, address, _, sha256)| -> Result<()> {
+        let target = path.split('/').fold(folder.clone(), |folder, part| folder.join(part));
+        // A person's pictures come uncompressed (13 MB each) and are kept small: hair with its see-through parts as a
+        // .png, the rest as .jpg.
+        let small = target.with_extension(if path.starts_with("opacity") { "png" } else { "jpg" });
+        let shrink = path.ends_with(".tga");
+        if shrink && small.exists() {
+            return Ok(());
+        }
+        let url = ASSET_3D_SOURCES.iter().find_map(|(prefix, start)| Some(format!("{start}{}", address.strip_prefix(prefix)?))).with_context(|| format!("Unknown source: {address}"))?;
+        if !sha256_of(&target).is_ok_and(|have| have == *sha256) {
+            download(&url, &target)?;
+            if sha256_of(&target)? != *sha256 {
+                let _ = fs::remove_file(&target);
+                bail!("{url} is not the file joEdit {VERSION} knows (its checksum differs), so it was not kept.");
+            }
+        }
+        if shrink {
+            let picture = image::open(&target)?;
+            if small.extension().is_some_and(|e| e == "png") {
+                picture.save(&small)?;
+            } else {
+                let file = std::io::BufWriter::new(fs::File::create(&small)?);
+                picture.to_rgb8().write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 94))?;
+            }
+            fs::remove_file(&target)?;
+        }
+        Ok(())
+    })?;
+    fs::write(&done, iso_now())?;
+    Ok(())
+}
+
+/// Install things for 3D scenes by name: "sofa_02", or several "sofa_02,marble_01".
+pub fn install_3d(names: &str) -> Result<Answer> {
+    let names: Vec<&str> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    if let Some(unknown) = names.iter().find(|n| !CATALOGUE_3D.contains_key(**n)) {
+        let close: Vec<&str> = CATALOGUE_3D.keys().map(String::as_str).filter(|n| strsim::jaro_winkler(&n.to_lowercase(), &unknown.to_lowercase()) > 0.8).take(8).collect();
+        bail!("No 3D asset called \"{unknown}\".{} Search: {CLI} 3d assets <words>", if close.is_empty() { String::new() } else { format!(" Close: {}.", close.join(", ")) });
+    }
+    if names.is_empty() {
+        bail!("Name what to install: {CLI} install 3d:sofa_02,marble_01 (search with {CLI} 3d assets <words>), or {CLI} install 3d for the starter set.");
+    }
+    for name in &names {
+        install_3d_asset(name)?;
+    }
+    answer(json!({ "assets": names, "installed": true, "folder": path_string(ASSETS.join("3d")) }))
+}
 
 // chrome-headless-shell from Chrome for Testing (the same build Puppeteer installs), the newest stable one.
 fn install_browser(folder: &Path) -> Result<()> {
@@ -3795,7 +4305,9 @@ pub fn is_asset_installed(name: &str) -> bool {
     let Ok(entries) = fs::read_dir(&folder) else { return false };
     let items: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let files = ASSET_LIST.iter().find(|a| a.name == name).map(|a| a.files.clone()).unwrap_or_default();
-    !items.is_empty()
+    let known = !files.is_empty() || asset_program(name).is_some(); // the 3d library is not: only its marker counts
+    known
+        && !items.is_empty()
         && !items.iter().any(|item| item.ends_with(".part") || item.ends_with(".zip"))
         && files.iter().all(|f| f.unzip || folder.join(&f.path).exists())
         && asset_program(name).is_none_or(|program| program_inside(&folder, program).is_some())
@@ -3905,15 +4417,19 @@ pub fn unzip(zip: &Path, folder: &Path) -> Result<()> {
 }
 
 /// Install an add-on, an AI model, an asset or a pack by name.
-pub fn install(name: &str, extra: &str) -> Result<Answer> {
+/// accept_licence: the user accepts the conditions of a model that has some (see LICENCE_CONDITIONS).
+pub fn install(name: &str, extra: &str, accept_licence: bool) -> Result<Answer> {
     if ADD_ONS.iter().any(|a| a.name == name) {
         return install_add_on(name);
     }
     if AI_MODELS.contains_key(name) {
-        return install_model(name);
+        return install_model(name, accept_licence);
     }
     if ASSET_LIST.iter().any(|a| a.name == name) {
         return install_asset(name);
+    }
+    if let Some(names) = name.strip_prefix("3d:") {
+        return install_3d(names);
     }
     if name.is_empty() || pack_file(&format!("{name}/pyproject.toml")).is_none() {
         let add_ons: Vec<&str> = ADD_ONS.iter().map(|a| a.name).collect();
@@ -3946,9 +4462,11 @@ pub struct AddOn {
     pub name: &'static str,
     /// What it is for.
     pub does: &'static str,
-    /// What needs it, for the one-line message when it is missing: "GPU effects need the raylib add-on: ...".
+    /// What needs it, for the one-line message when it is missing: "Live previews need the raylib add-on: ...".
     pub needed_by: &'static str,
     pub license: &'static str,
+    /// There is a build for this system.
+    pub supported: fn() -> bool,
     /// It is in libs/<name> and can be used.
     pub found: fn() -> bool,
     /// It is there and exactly the one this program pins (else setup brings it up to date).
@@ -3966,6 +4484,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "FFmpeg 8 (ffmpeg and ffprobe): video, sound, look, listen, movie and check, almost everything",
         needed_by: "Video and sound",
         license: "GPL-3.0-or-later (jellyfin-ffmpeg)",
+        supported: || true,
         found: || ["ffmpeg", "ffprobe"].iter().all(|name| LIBS.join("ffmpeg").join(exe_name(name)).exists()),
         current: || ffmpeg_ready(&LIBS.join("ffmpeg"), std::env::consts::OS, std::env::consts::ARCH),
         wanted: || true,
@@ -3976,17 +4495,36 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "ONNX Runtime 1.31 (Microsoft): runs the AI models (speech to text, voices, cutout, depth, search by meaning ...); added with any model",
         needed_by: "AI models",
         license: "MIT",
+        supported: || true,
         found: || onnxruntime_file().exists(),
-        current: || onnxruntime_ready(&LIBS.join("onnxruntime"), std::env::consts::OS, std::env::consts::ARCH),
+        current: || {
+            let (folder, os, arch) = (LIBS.join("onnxruntime"), std::env::consts::OS, std::env::consts::ARCH);
+            onnxruntime_ready(&folder, os, arch) && onnx_gpu_ready(&folder, os, arch)
+        },
         // setup installs it whenever .models/ holds a model (an update from joEdit 3.0, where it was built in).
-        wanted: || AI_MODELS.keys().any(|name| is_model_installed(name)),
+        wanted: || AI_MODELS.iter().any(|(name, model)| model.engine == "onnxruntime" && is_model_installed(name)),
         install: install_onnxruntime,
     },
     AddOn {
+        name: "audio",
+        does: "audio.cpp 0.9.9: runs the sound effect, expressive voice and talking photo models on the GPU; added with any of them",
+        needed_by: "Generated sounds, the expressive voice and talking photos",
+        license: "Apache-2.0",
+        supported: || audiocpp_build(std::env::consts::OS, std::env::consts::ARCH).is_some(),
+        found: || LIBS.join("audio").join(exe_name("audiocpp_cli")).exists(),
+        current: || audiocpp_ready(&LIBS.join("audio"), std::env::consts::OS, std::env::consts::ARCH),
+        wanted: || AI_MODELS.iter().any(|(name, model)| model.engine == "audio" && is_model_installed(name)),
+        install: |folder| {
+            eprintln!("Adding the audio add-on (audio.cpp {AUDIOCPP_RELEASE})");
+            fetch_audiocpp(folder, std::env::consts::OS, std::env::consts::ARCH).map_err(|e| anyhow!(e))
+        },
+    },
+    AddOn {
         name: "raylib",
-        does: "raylib 6.2: GPU effects, particles, transitions, LUTs, your own GLSL, parallax (fx and movies)",
-        needed_by: "GPU effects",
+        does: "raylib 6.2: the window of the live preview (fx preview), for a person to watch",
+        needed_by: "Live previews",
         license: "zlib",
+        supported: || true,
         found: || LIBS.join("raylib").join(raylib_library(platform(), arch())).exists(),
         current: || add_on_matches("raylib", &LIBS.join("raylib")),
         wanted: || false,
@@ -3997,6 +4535,7 @@ pub static ADD_ONS: &[AddOn] = &[
         does: "Three.js: real-time 3D in HTML pages (graphics render and still, movie scenes with \"html\")",
         needed_by: "3D in HTML pages",
         license: "MIT",
+        supported: || true,
         found: || LIBS.join("three").join("three.module.js").exists(),
         current: || add_on_matches("three", &LIBS.join("three")),
         wanted: || false,
@@ -4009,7 +4548,7 @@ fn find_add_on(name: &str) -> Result<&'static AddOn> {
 }
 
 /// An add-on's folder (libs/<name>), or the one-line error saying how to add it:
-/// "GPU effects need the raylib add-on: joedit install raylib".
+/// "Live previews need the raylib add-on: joedit install raylib".
 pub fn require_add_on(name: &str) -> Result<PathBuf> {
     let add_on = find_add_on(name)?;
     if !(add_on.found)() {
@@ -4019,11 +4558,11 @@ pub fn require_add_on(name: &str) -> Result<PathBuf> {
     Ok(LIBS.join(name))
 }
 
-/// Every add-on: { name, does, license, installed, current }.
+/// Every add-on: { name, does, license, supported (there is a build for this system), installed, current }.
 pub fn list_add_ons() -> Vec<Value> {
     ADD_ONS
         .iter()
-        .map(|a| json!({ "name": a.name, "does": a.does, "license": a.license, "installed": (a.found)(), "current": (a.current)() }))
+        .map(|a| json!({ "name": a.name, "does": a.does, "license": a.license, "supported": (a.supported)(), "installed": (a.found)(), "current": (a.current)() }))
         .collect()
 }
 
@@ -4144,6 +4683,9 @@ pub fn install_add_on(name: &str) -> Result<Answer> {
     if (add_on.current)() {
         return answer(json!({ "addOn": name, "installed": true, "note": "already installed" }));
     }
+    if !(add_on.supported)() {
+        bail!("There is no {name} add-on for this system ({} {}). It is only needed for: {}.", std::env::consts::OS, std::env::consts::ARCH, add_on.needed_by.to_lowercase());
+    }
     if is_source_checkout() {
         bail!("This is a source checkout: lib/libs/{name} comes with the source (ffmpeg and onnxruntime: `cargo build --release` fetches them). It is never downloaded here.");
     }
@@ -4210,6 +4752,8 @@ pub fn setup_folder() -> Result<Answer> {
         let found = (add_on.found)();
         let state = if (add_on.current)() {
             "ready"
+        } else if !(add_on.supported)() {
+            "not made for this system"
         } else if !found && !(add_on.wanted)() {
             "not installed"
         } else if is_source_checkout() {
@@ -4282,7 +4826,7 @@ fn folder_size(folder: &Path) -> u64 {
 // `joedit update` replaces an installed joEdit (a release folder) with the newest release from GitHub.
 
 /// Where releases are published.
-pub const RELEASES: &str = "https://github.com/JosiahHands/joEdit/releases";
+pub const RELEASES: &str = "https://github.com/Wardcode-frame/joEdit/releases";
 
 /// This system's release zip. Each holds a joEdit/ folder, except Windows': there it is joEdit.zip with the files at
 /// its top, because Windows' "Extract All" names the folder after the zip (so every system unzips to joEdit/).
@@ -4414,11 +4958,12 @@ impl Default for Brand {
     }
 }
 
-/// joEdit's own look: dark background, white text, violet and gold.
+/// What is used when a film has no brand of its own: ink and paper, a signal red, and the yellow of film subtitles. One
+/// family of letters.
 pub fn default_brand() -> Brand {
     Brand {
-        colors: BrandColors { background: "#0B0B0F".into(), text: "#FFFFFF".into(), primary: "#7C5CFF".into(), accent: "#FFD166".into() },
-        fonts: BrandFonts { heading: "Montserrat".into(), body: "Inter".into() },
+        colors: BrandColors { background: "#101213".into(), text: "#F2F4F3".into(), primary: "#D8362A".into(), accent: "#F6DE5C".into() },
+        fonts: BrandFonts { heading: "Inter".into(), body: "Inter".into() },
         logo: None,
     }
 }

@@ -1,7 +1,9 @@
 //! 3D: renders Python scene scripts with headless Blender (packs/blender/run.py and packs/blender/kit.py),
 //! plus a 3D title and a turntable of a model. Not a uv pack: it uses the Blender installed on this computer.
 //! (The file is 3d.rs; its module is `three_d`, as a name cannot start with a digit.)
-//! A scene script uses joEdit's kit (packs/blender/kit.py): shapes, 3D text, models, materials, lights, cameras, keyframes.
+//! A scene script uses joEdit's kit (packs/blender/kit.py): modelling, real-looking surfaces, CC0 assets (joedit install
+//! 3d), people, light rigs, framing and camera moves. Every render answers with a placement report (what is where, what
+//! floats or is out of frame), and can write the same shot as clay, depth, normals, mask and pose (--passes).
 
 use crate::core::shared::*;
 use std::path::Path;
@@ -42,20 +44,27 @@ pub fn find_blender() -> Result<String> {
     if has_program("blender") {
         return Ok("blender".to_string());
     }
-    let fix = if cfg!(target_os = "macos") {
+    bail!("3D needs Blender. Install it: {}", install_hint())
+}
+
+// How to get Blender on this system.
+fn install_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
         "brew install --cask blender"
     } else if cfg!(windows) {
         "winget install BlenderFoundation.Blender"
     } else {
         "install Blender from https://www.blender.org/download/"
-    };
-    bail!("3D needs Blender. Install it: {fix}")
+    }
 }
 
 /// Blender's render engines.
 pub const ENGINES: &[&str] = &["eevee", "cycles"];
 
-/// How a scene is rendered. Defaults: 1920x1080, 30 fps, eevee.
+/// The extra pictures of a shot --passes can write.
+pub const PASSES: &[&str] = &["clay", "depth", "normal", "mask", "pose"];
+
+/// How a scene is rendered. Defaults: 1920x1080, 30 fps, cycles.
 #[derive(Debug, Clone, Default)]
 pub struct RenderOptions {
     pub duration: Option<f64>, // seconds of animation (video outputs)
@@ -63,10 +72,11 @@ pub struct RenderOptions {
     pub fps: Option<f64>,
     pub width: Option<f64>,
     pub height: Option<f64>,
-    pub engine: Option<String>, // eevee: fast, good-looking; cycles: slower, true light (reflections, glass, soft shadows)
+    pub engine: Option<String>, // cycles (the default): true light, reflections and glass; eevee: a rougher look at simple scenes
     pub samples: Option<f64>,   // quality: more = cleaner and slower
     pub draft: bool,            // half size and few samples, for quick checks
     pub transparent: bool,      // see-through background (.png, .mov or .webm)
+    pub passes: Vec<String>,    // the same shot as clay, depth, normal, mask or pose, beside the output (shot-depth.mp4)
 }
 
 // Check the render settings before starting Blender.
@@ -86,7 +96,15 @@ fn check_options(output: &str, options: &RenderOptions) -> Result<()> {
     if options.transparent && !has_extension(output, &["png", "webp", "mov", "webm"]) {
         bail!("--transparent needs an output that keeps see-through parts: .png, .webp, .mov or .webm (not .{}).", extension(output));
     }
+    if let Some(unknown) = options.passes.iter().find(|p| !PASSES.contains(&p.as_str())) {
+        bail!("Unknown pass \"{unknown}\". Passes: {}", PASSES.join(", "));
+    }
     Ok(())
+}
+
+/// Whether 3D can be rendered here: { installed, engine, install, secondsPerItem }.
+pub fn can_generate() -> Value {
+    json!({ "installed": find_blender().is_ok(), "engine": "blender", "install": install_hint(), "secondsPerItem": null })
 }
 
 /// A font file for 3D text from a name: a .ttf/.otf/.ttc file, one of joEdit's fonts by family or file name
@@ -135,38 +153,99 @@ pub fn font_file(name: &str) -> Result<String> {
     bail!("Unknown font \"{name}\". joEdit's fonts: {}. Or give the path of a .ttf or .otf file, or an installed font's file name.", ours.join(", "))
 }
 
-/// The writing systems Blender's 3D text cannot draw: right-to-left scripts (Hebrew, Arabic, Syriac, Thaana, N'Ko …)
-/// and scripts whose letters join or stack (Indic, Thai, Lao, Tibetan, Myanmar, Khmer, Mongolian). Blender does no
-/// shaping, so they come out unjoined and in left-to-right order. Answers the script's name.
-pub fn unshaped_script(text: &str) -> Option<&'static str> {
-    text.chars().find_map(|c| match c as u32 {
-        0x0590..=0x05FF | 0xFB1D..=0xFB4F => Some("Hebrew"),
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x0870..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => Some("Arabic"),
-        0x0700..=0x074F | 0x0780..=0x086F | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF => Some("right-to-left"),
-        0x0900..=0x0DFF => Some("Indic"),
-        0x0E00..=0x0EFF => Some("Thai and Lao"),
-        0x0F00..=0x109F | 0x1780..=0x18AF => Some("Tibetan, Myanmar, Khmer and Mongolian"),
-        _ => None,
-    })
+/// The outlines of a text for 3D letters, as closed lines of [x, y] points (y up, in font sizes, the middle at 0, 0).
+/// Skia shapes the text, so weights, kerning and joined and right-to-left scripts work (Blender itself does none of
+/// these), and where a letter's strokes overlap they become one outline. font: see `font_file`.
+pub fn letter_outlines(text: &str, font: &str, weight: i32) -> Result<Vec<Vec<[f32; 2]>>> {
+    use skia_safe::textlayout::{ParagraphBuilder, ParagraphStyle, TextAlign, TextDirection, TextStyle as LetterStyle};
+    const SIZE: f32 = 1000.0;
+    let file = font_file(font)?;
+    let family = format!("3d {file}");
+    if !has_font(&family) {
+        register_font(&std::fs::read(&file).with_context(|| format!("Could not read the font {file}."))?, Some(&family))?;
+    }
+    let mut letters = LetterStyle::new();
+    letters.set_font_families(&[family.as_str()]).set_font_size(SIZE);
+    letters.set_font_style(skia_safe::FontStyle::new(weight.into(), skia_safe::font_style::Width::NORMAL, skia_safe::font_style::Slant::Upright));
+    let mut style = ParagraphStyle::new();
+    style.set_text_style(&letters).set_text_align(TextAlign::Center);
+    if is_right_to_left(text) {
+        style.set_text_direction(TextDirection::RTL);
+    }
+    let mut builder = ParagraphBuilder::new(&style, font_collection());
+    builder.push_style(&letters);
+    builder.add_text(text);
+    let mut paragraph = builder.build();
+    paragraph.layout(f32::INFINITY);
+    paragraph.layout(paragraph.max_intrinsic_width().ceil() + 1.0); // as wide as its longest line, to center the others
+    let mut missing: String = paragraph.unresolved_codepoints().into_iter().filter_map(|c| char::from_u32(c as u32)).collect();
+    let mut shape = skia_safe::PathBuilder::new();
+    paragraph.visit(|_, run| {
+        let Some(run) = run else { return };
+        for (i, (glyph, at)) in run.glyphs().iter().zip(run.positions()).enumerate() {
+            match run.font().get_path(*glyph) {
+                Some(path) => {
+                    shape.add_path_with_offset(&path, (run.origin().x + at.x, run.origin().y + at.y), None);
+                }
+                // A picture instead of an outline: emoji.
+                None => missing.extend(text.get(run.utf8_starts()[i] as usize..).and_then(|rest| rest.chars().next()).filter(|c| !c.is_whitespace())),
+            }
+        }
+    });
+    if !missing.is_empty() {
+        bail!("The font \"{font}\" has no letters for \"{missing}\". Give a font that has them (a .ttf/.otf file or an installed font's name).");
+    }
+    let shape = shape.detach();
+    let shape = skia_safe::simplify(&shape).unwrap_or(shape);
+    let mut lines: Vec<Vec<[f32; 2]>> = Vec::new();
+    for part in shape.iter() {
+        let points: Vec<skia_safe::Point> = part.points().to_vec();
+        let steps = if points.len() > 2 { 12 } else { 1 };
+        if part.verb() == skia_safe::PathVerb::Move {
+            lines.push(vec![[points[0].x, points[0].y]]);
+        } else if points.len() >= 2 && let Some(line) = lines.last_mut() {
+            let w = if part.verb() == skia_safe::PathVerb::Conic { part.conic_weight() } else { 1.0 };
+            line.extend((1..=steps).map(|step| on_curve(&points, w, step as f32 / steps as f32)));
+        }
+    }
+    lines.retain(|line| line.len() > 2);
+    let all = || lines.iter().flatten();
+    let (left, right) = all().fold((f32::MAX, f32::MIN), |(low, high), p| (low.min(p[0]), high.max(p[0])));
+    let (top, bottom) = all().fold((f32::MAX, f32::MIN), |(low, high), p| (low.min(p[1]), high.max(p[1])));
+    for point in lines.iter_mut().flatten() {
+        *point = [(point[0] - (left + right) / 2.0) / SIZE, ((top + bottom) / 2.0 - point[1]) / SIZE];
+    }
+    Ok(lines)
 }
 
-// Refuse text Blender cannot shape, and text the font has no letters for (Chinese in a Latin font would render as
-// empty boxes).
-fn check_glyphs(text: &str, font: &str) -> Result<()> {
-    if let Some(script) = unshaped_script(text) {
-        bail!(
-            "3D text cannot write {script} letters: Blender does not join them or write right to left, so they would come out broken. \
-             Make this title with graphics title (2D, shaped correctly; --transparent .mov to lay it over the 3D render with video overlay)."
-        );
+// A point on a line, a quadratic (or conic, with its middle weighing w) or a cubic curve.
+fn on_curve(p: &[skia_safe::Point], w: f32, t: f32) -> [f32; 2] {
+    let u = 1.0 - t;
+    let weights = match p.len() {
+        2 => vec![u, t],
+        3 => vec![u * u, 2.0 * u * t * w, t * t],
+        _ => vec![u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t],
+    };
+    let total: f32 = weights.iter().sum();
+    let sum = |of: fn(&skia_safe::Point) -> f32| p.iter().zip(&weights).map(|(p, w)| of(p) * w).sum::<f32>() / total;
+    [sum(|p| p.x), sum(|p| p.y)]
+}
+
+// The scene script asks for its letters while Blender runs: it writes <n>.ask, and gets <n>.json back.
+fn answer_letters(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let ask = entry.path();
+        if !has_extension(&path_string(&ask), &["ask"]) {
+            continue;
+        }
+        // A question that cannot be read or answered this moment (Windows, when a virus scanner looks at it) is taken again.
+        let Ok(asked) = read_json(&path_string(&ask)) else { continue };
+        let answer = letter_outlines(asked["text"].as_str().unwrap_or(""), asked["font"].as_str().unwrap_or(""), asked["weight"].as_i64().unwrap_or(700) as i32)
+            .map_or_else(|error| json!({ "error": error.to_string() }), |lines| json!({ "lines": lines }));
+        if write_if_changed(&ask.with_extension("json"), answer.to_string().as_bytes()).is_ok() {
+            let _ = std::fs::remove_file(&ask);
+        }
     }
-    let bytes = std::fs::read(font).with_context(|| format!("Could not read the font {font}."))?;
-    let Some(typeface) = skia_safe::FontMgr::new().new_from_data(skia_safe::Data::new_copy(&bytes), None) else { bail!("{font} is not a font file.") };
-    let missing: String = text.chars().filter(|c| !c.is_whitespace() && typeface.unichar_to_glyph(*c as i32) == 0).collect();
-    if !missing.is_empty() {
-        let name = Path::new(font).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        bail!("The font {name} has no letters for \"{missing}\". Give --font with a font that has them (a .ttf/.otf file or an installed font's name).");
-    }
-    Ok(())
 }
 
 // Outputs that are one picture; anything else is a video.
@@ -178,91 +257,284 @@ pub fn render(script: &str, output: &str, options: &RenderOptions) -> Result<Ans
     render_with_view(script, output, options, "AgX")
 }
 
+// What Blender is asked to do with a scene.
+#[derive(Clone, Copy, PartialEq)]
+enum Job {
+    Render,
+    Check,
+}
+
+// The numbers of a render, worked out from its options.
+struct Plan {
+    engine: String,
+    width: f64,
+    height: f64,
+    fps: f64,
+    frames: f64,
+    samples: f64,
+}
+
+fn plan(options: &RenderOptions, still: bool) -> Result<Plan> {
+    let engine = options.engine.as_deref().unwrap_or("cycles");
+    if !ENGINES.contains(&engine) {
+        bail!("Unknown engine \"{engine}\". Engines: {}", ENGINES.join(", "));
+    }
+    let fps = options.fps.unwrap_or(30.0);
+    let scale = if options.draft { 0.5 } else { 1.0 };
+    let even = |n: f64| js_round(n * scale / 2.0) * 2.0;
+    let samples = options.samples.unwrap_or(match (engine, options.draft, still) {
+        ("eevee", true, _) => 8.0,
+        (_, true, _) => 16.0,
+        ("cycles", false, true) => 128.0,
+        _ => 64.0,
+    });
+    Ok(Plan {
+        engine: engine.to_string(),
+        width: even(options.width.unwrap_or(1920.0)),
+        height: even(options.height.unwrap_or(1080.0)),
+        fps,
+        // FRAMES is always the whole animation, so a still of frame N shows the scene as it is at N
+        // (keyframes set at FRAMES stay at the end instead of collapsing onto N).
+        frames: js_round(options.duration.unwrap_or(4.0) * fps).max(1.0),
+        samples,
+    })
+}
+
+// Run a scene script in Blender, which writes its pictures into <folder>/frames. Answers what it found out (the
+// placement report, the device, seconds a frame ...) and what the script printed.
+fn run_blender(script: &str, folder: &Path, options: &RenderOptions, plan: &Plan, still: f64, view: &str, job: Job) -> Result<(Value, String)> {
+    let settings = folder.join("settings.json");
+    let frame_folder = folder.join("frames");
+    let printed_file = folder.join("printed.txt");
+    let result_file = file_in(folder, "result.json");
+    let letters = folder.join("letters");
+    std::fs::create_dir_all(&letters)?;
+    write_json_file(
+        &settings,
+        &json!({
+            "script": path_string(std::path::absolute(script)?), "folder": path_string(&frame_folder), "width": plan.width, "height": plan.height,
+            "fps": plan.fps, "frames": plan.frames, "engine": plan.engine, "samples": plan.samples, "transparent": options.transparent,
+            "letters": path_string(&letters), "assets": path_string(ASSETS.join("3d")), "still": still, "printed": path_string(&printed_file),
+            "view": view, "result": result_file, "passes": options.passes, "check": job == Job::Check,
+        }),
+    )?;
+    // The scene runner (built into the program, written to packs/blender/ the first time).
+    let run_py = write_pack_files("blender")?.join("run.py");
+    let mut command = std::process::Command::new(find_blender()?);
+    command.args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"]).arg(&run_py).arg("--").arg(&settings).stdin(std::process::Stdio::null());
+    // One Blender at a time, also when an agent asks for several shots at once: each fills the graphics memory, and
+    // together they would swap for minutes. The lock goes when this ends, however it ends.
+    std::fs::create_dir_all(&*PACK_ENVIRONMENTS)?;
+    let turn = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(PACK_ENVIRONMENTS.join("blender.lock"))?;
+    if turn.try_lock().is_err() {
+        job_progress("3d: waiting for another 3D render to finish");
+        turn.lock()?;
+    }
+    // Meanwhile: letters for the script, and a background job says which frame it is at (counted as they appear).
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let blender = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let ready = count_frames(&frame_folder);
+                if ready > 0 {
+                    job_progress(&format!("3d: frame {ready}/{}", plan.frames));
+                }
+                for _ in 0..20 {
+                    answer_letters(&letters);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        });
+        let output = output_safely(&mut command);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        output
+    })
+    .map_err(|error| anyhow!("Blender could not start: {error}"))?;
+    // What the scene script printed (its print() calls), so the agent can debug with it. Python on Windows ends lines with \r\n.
+    let printed = std::fs::read_to_string(&printed_file).map(|text| text.replace("\r\n", "\n").trim().to_string()).unwrap_or_default();
+    if !blender.status.success() {
+        // Show the scene script's own error when there is one, otherwise the end of Blender's log.
+        let log = format!("{}\n{}", String::from_utf8_lossy(&blender.stdout), String::from_utf8_lossy(&blender.stderr));
+        let message = match log.find("Error in the scene script:") {
+            Some(at) => log[at..].to_string(),
+            None => {
+                let lines: Vec<&str> = log.trim().split('\n').collect();
+                format!("Blender failed:\n{}", lines[lines.len().saturating_sub(15)..].join("\n"))
+            }
+        };
+        if printed.is_empty() {
+            bail!("{message}");
+        }
+        bail!("{message}\nThe script printed:\n{printed}");
+    }
+    Ok((read_json(&result_file)?, printed))
+}
+
+fn count_frames(folder: &Path) -> usize {
+    std::fs::read_dir(folder).map(|entries| entries.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".png")).count()).unwrap_or(0)
+}
+
+// "shot.mp4" and "depth" → "shot-depth.mp4" (a picture's passes are .png, so no value is lost).
+fn pass_file(output: &str, pass: &str, still: bool) -> String {
+    let stem = path_string(Path::new(output).with_extension(""));
+    format!("{stem}-{pass}.{}", if still { "png" } else { "mp4" })
+}
+
+// Put what Blender found out into an answer: the report, the credits of the assets, what was printed.
+fn tell(result: &mut Answer, found: &Value, printed: &str) {
+    for key in ["device", "secondsPerFrame", "secondsToRenderAll", "depthMeters", "scene"] {
+        if let Some(value) = found.get(key) {
+            result.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(names) = found["assets"].as_array() {
+        let credits: Vec<Value> = names
+            .iter()
+            .filter_map(|name| {
+                let name = name.as_str()?;
+                let (license, source) = CATALOGUE_3D.get(name)?.credit(name);
+                Some(json!({ "name": name, "license": license, "source": source }))
+            })
+            .collect();
+        result.insert("assets".into(), json!(credits));
+    }
+    if !printed.is_empty() {
+        result.insert("printed".into(), json!(printed.split('\n').collect::<Vec<_>>()));
+    }
+}
+
 // Render with a color view: "AgX" (Blender's default, soft film-like highlights) or "Standard" (colors exactly as
 // given, so a "#FFFFFF" backdrop is white and brand colors match 2D titles).
 fn render_with_view(script: &str, output: &str, options: &RenderOptions, view: &str) -> Result<Answer> {
     require_file(script)?;
     check_options(output, options)?;
-    let engine = options.engine.as_deref().unwrap_or("eevee");
-    if !ENGINES.contains(&engine) {
-        bail!("Unknown engine \"{engine}\". Engines: {}", ENGINES.join(", "));
-    }
-    let draft = options.draft;
-    let fps = options.fps.unwrap_or(30.0);
     let still = has_extension(output, PICTURE);
-    // FRAMES is always the whole animation, so a still of frame N shows the scene as it is at N
-    // (keyframes set at FRAMES stay at the end instead of collapsing onto N).
-    let frames = js_round(options.duration.unwrap_or(4.0) * fps).max(1.0);
-    let still_frame = options.frame.unwrap_or(1.0).max(1.0);
-    let scale = if draft { 0.5 } else { 1.0 };
-    let even = |n: f64| js_round(n * scale / 2.0) * 2.0;
-    let width = even(options.width.unwrap_or(1920.0));
-    let height = even(options.height.unwrap_or(1080.0));
-    let samples = options.samples.unwrap_or(if draft {
-        8.0
-    } else if engine == "cycles" {
-        128.0
-    } else {
-        64.0
-    });
+    let plan = plan(options, still)?;
     let started = std::time::Instant::now();
-
     with_temp_dir(|folder| {
-        let settings = folder.join("settings.json");
-        let frame_folder = folder.join("frames");
-        let printed_file = folder.join("printed.txt");
-        write_json_file(
-            &settings,
-            &json!({
-                "script": path_string(std::path::absolute(script)?), "folder": path_string(&frame_folder), "width": width, "height": height,
-                "fps": fps, "frames": frames, "engine": engine, "samples": samples, "transparent": options.transparent,
-                "fonts": path_string(fonts_folder()?), "still": if still { still_frame } else { 0.0 }, "printed": path_string(&printed_file), "view": view,
-            }),
-        )?;
-        // The scene runner (built into the program, written to packs/blender/ the first time).
-        let run_py = write_pack_files("blender")?.join("run.py");
-        let mut command = std::process::Command::new(find_blender()?);
-        command.args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"]).arg(&run_py).arg("--").arg(&settings).stdin(std::process::Stdio::null());
-        let blender = output_safely(&mut command).map_err(|error| anyhow!("Blender could not start: {error}"))?;
-        // What the scene script printed (its print() calls), so the agent can debug with it.
-        let printed = std::fs::read_to_string(&printed_file).map(|text| text.trim().to_string()).unwrap_or_default();
-        if !blender.status.success() {
-            // Show the scene script's own error when there is one, otherwise the end of Blender's log.
-            let log = format!("{}\n{}", String::from_utf8_lossy(&blender.stdout), String::from_utf8_lossy(&blender.stderr));
-            let message = match log.find("Error in the scene script:") {
-                Some(at) => log[at..].to_string(),
-                None => {
-                    let lines: Vec<&str> = log.trim().split('\n').collect();
-                    format!("Blender failed:\n{}", lines[lines.len().saturating_sub(15)..].join("\n"))
-                }
-            };
-            if printed.is_empty() {
-                bail!("{message}");
+        let still_frame = if still { options.frame.unwrap_or(1.0).max(1.0) } else { 0.0 };
+        let (found, printed) = run_blender(script, folder, options, &plan, still_frame, view, Job::Render)?;
+        let frames = folder.join("frames");
+        // One set of frames to its file: a picture, or a video.
+        let deliver = |from: &Path, name: &str, to: &str, transparent: bool| -> Result<()> {
+            if still {
+                return ffmpeg(&strings!["-i", file_in(from, name), "-frames:v", "1", "-update", "1", to]).map(drop);
             }
-            bail!("{message}\nThe script printed:\n{printed}");
+            let mut args = strings!["-framerate", plan.fps, "-start_number", "1", "-i", file_in(from, "%04d.png")];
+            args.extend(video_encoder(to, transparent, false));
+            args.push(to.to_string());
+            ffmpeg(&args).map(drop)
+        };
+        if !still && count_frames(&frames) == 0 {
+            bail!("Blender rendered no frames.");
         }
-        if still {
-            ffmpeg(&strings!["-i", file_in(&frame_folder, "still.png"), "-frames:v", "1", "-update", "1", output])?;
-        } else {
-            let count = std::fs::read_dir(&frame_folder).map(|entries| entries.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".png")).count()).unwrap_or(0);
-            if count == 0 {
-                bail!("Blender rendered no frames.");
-            }
-            let mut args = strings!["-framerate", fps, "-start_number", "1", "-i", file_in(&frame_folder, "%04d.png")];
-            args.extend(video_encoder(output, options.transparent, false));
-            args.push(output.to_string());
-            ffmpeg(&args)?;
-        }
+        deliver(&frames, "still.png", output, options.transparent)?;
         let mut result = answer(json!({
-            "width": width, "height": height, "frames": if still { 1.0 } else { frames }, "engine": engine, "samples": samples,
-            "draft": draft, "seconds": round_to(started.elapsed().as_secs_f64(), 1),
+            "width": plan.width, "height": plan.height, "frames": if still { 1.0 } else { plan.frames }, "engine": plan.engine, "samples": plan.samples,
+            "draft": options.draft, "seconds": round_to(started.elapsed().as_secs_f64(), 1),
         }))?;
-        if !printed.is_empty() {
-            result.insert("printed".into(), json!(printed.split('\n').collect::<Vec<_>>()));
+        if !options.passes.is_empty() {
+            let mut made = serde_json::Map::new();
+            for pass in &options.passes {
+                let file = pass_file(output, pass, still);
+                deliver(&frames.join(pass), &format!("{still_frame:04}.png"), &file, false)?;
+                made.insert(pass.clone(), json!(file));
+            }
+            let camera = pass_file(output, "camera", true).replace("-camera.png", "-camera.json");
+            std::fs::copy(frames.join("camera.json"), &camera)?;
+            made.insert("camera".into(), json!(camera));
+            result.insert("passes".into(), Value::Object(made));
         }
+        result.insert("seconds".into(), json!(round_to(started.elapsed().as_secs_f64(), 1)));
+        tell(&mut result, &found, &printed);
         Ok(result)
     })
 }
+
+/// Look at a scene before the long render: one sheet (first, middle and last frame; then clay through the camera, from
+/// above, from the left), the middle frame as it will be, the placement report, and how long the whole shot takes.
+pub fn check(script: &str, sheet: &str, options: &RenderOptions) -> Result<Answer> {
+    require_file(script)?;
+    check_options(sheet, options)?;
+    if !has_extension(sheet, PICTURE) {
+        bail!("The check sheet is a picture: give a .png (or .jpg, .webp) file.");
+    }
+    let plan = plan(options, false)?;
+    with_temp_dir(|folder| {
+        let (found, printed) = run_blender(script, folder, options, &plan, 0.0, "AgX", Job::Check)?;
+        let frames = folder.join("frames");
+        let full = format!("{}-frame.png", path_string(Path::new(sheet).with_extension("")));
+        std::fs::copy(frames.join("middle.png"), &full)?;
+        // Two rows of three, each 640 on its longer side.
+        let long = plan.width.max(plan.height);
+        let (width, height) = ((640.0 * plan.width / long).round() as u32, (640.0 * plan.height / long).round() as u32);
+        let gap = 6;
+        let mut page = image::RgbImage::from_pixel(3 * width + 2 * gap, 2 * height + gap, image::Rgb([24, 24, 28]));
+        for (i, name) in ["first", "middle", "last", "clay", "above", "left"].iter().enumerate() {
+            let picture = image::open(frames.join(format!("{name}.png")))?.to_rgb8();
+            let picture = image::imageops::resize(&picture, width, height, image::imageops::FilterType::Triangle);
+            let (column, row) = (i as u32 % 3, i as u32 / 3);
+            image::imageops::replace(&mut page, &picture, i64::from(column * (width + gap)), i64::from(row * (height + gap)));
+        }
+        page.save(sheet)?;
+        let mut result = answer(json!({
+            "sheetShows": ["first frame", "middle frame", "last frame", "clay, through the camera", "clay from above (the front is at the bottom; the cone is the camera)", "clay from the left (the front is at the left)"],
+            "frame": full, "width": plan.width, "height": plan.height, "frames": plan.frames, "engine": plan.engine, "samples": plan.samples,
+        }))?;
+        tell(&mut result, &found, &printed);
+        Ok(result)
+    })
+}
+
+/// The things for 3D scenes that match some words ("chair", "wood floor", "hdri"), best first.
+pub fn assets(words: &str) -> Result<Answer> {
+    let wanted: Vec<String> = words.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let mut found: Vec<(usize, Value)> = Vec::new();
+    for (name, asset) in CATALOGUE_3D.iter() {
+        let text = format!("{name} {} {}", asset.kind, asset.does).to_lowercase().replace('_', " ");
+        let hits = wanted.iter().filter(|word| text.split(|c: char| !c.is_alphanumeric()).any(|w| w == word.as_str() || w.trim_end_matches('s') == word.trim_end_matches('s')) || (word.len() > 3 && text.contains(word.as_str()))).count();
+        if hits < wanted.len() {
+            continue;
+        }
+        let in_name = wanted.iter().filter(|word| name.to_lowercase().contains(word.as_str())).count();
+        let (license, source) = asset.credit(name);
+        let mut row = json!({ "name": name, "kind": asset.kind, "does": asset.does, "MB": asset.megabytes(), "installed": folder_3d(name).join(".installed").exists(), "license": license, "source": source });
+        if !asset.size.is_empty() {
+            row["meters"] = json!(asset.size);
+        }
+        if let Some(faces) = asset.faces.filter(|f| *f > 200_000) {
+            row["heavy"] = json!(format!("{} million faces", round_to(faces as f64 / 1e6, 1)));
+        }
+        found.push((in_name, row));
+    }
+    found.sort_by_key(|(in_name, _)| std::cmp::Reverse(*in_name));
+    let missing: Vec<&str> = found.iter().filter(|(_, row)| row["installed"] == false).filter_map(|(_, row)| row["name"].as_str()).take(3).collect();
+    let install = if missing.is_empty() { None } else { Some(format!("{CLI} install 3d:{}", missing.join(","))) };
+    let total = found.len();
+    let rows: Vec<Value> = found.into_iter().map(|(_, row)| row).take(40).collect();
+    let mut result = answer(json!({ "found": total, "assets": rows }))?;
+    if let Some(install) = install {
+        result.insert("install".into(), json!(install));
+    }
+    if total == 0 {
+        result.insert("note".into(), json!(format!("Nothing matches. Kinds: model, texture, hdri, person, motion. See everything of one kind with {CLI} 3d assets model.")));
+    }
+    Ok(result)
+}
+
+// The set of a turntable and a title: a floor and backdrop in exactly the asked color, a real studio for shiny
+// things to mirror, a key light, tall strips that draw bright edges down both sides, and a light from behind.
+const STUDIO: &str = r##"
+def studio(color):
+    light = kit._luminance(hex_color(color))
+    power = 1 - 0.8 * light  # on white, white things need shade to show
+    hdri("studio", 0.3 * power, see=color)
+    ground(color, reflect=0.8, shadow_only=light > 0.4)  # a light backdrop runs on without a horizon
+    softbox((-4, -4.5, 4.5), (0, 0, 0.9), 420 * power, 2.5, color="#FFF4E8", spread=120)
+    for side in (-1, 1):
+        softbox((4.2 * side, 1.2, 2.6), (0, 0, 1), 260 * power, 0.5, 4.5, spread=100)
+    softbox((0, 4, 5), (0, 0, 1), 260 * power, 3, 1)
+"##;
 
 // A scene script written by joEdit (turntable, title) is rendered like any other, with exact colors (the
 // Standard view), so backdrops and brand colors match the 2D graphics they are cut with.
@@ -285,7 +557,7 @@ fn python_color(value: &str) -> Result<String> {
     Ok(python_string(&format!("#{r:02X}{g:02X}{b:02X}")))
 }
 
-/// A model (.glb, .obj, .fbx, .stl) turning on a stand. background default "#0B0B0F" (the brand background, like
+/// A model (.glb, .obj, .fbx, .stl) turning on a stand. background default "#101213" (the brand background, like
 /// the 3D title), turns default 1. For products, characters, generated models.
 pub fn turntable(model: &str, output: &str, options: &RenderOptions, background: Option<&str>, turns: f64) -> Result<Answer> {
     require_file(model)?;
@@ -295,9 +567,8 @@ pub fn turntable(model: &str, output: &str, options: &RenderOptions, background:
     let code = format!(
         r#"
 model = load({model}, size=2.0)
-sky({background})
-ground({background}, reflect=0.25)
-studio_light("soft", target=(0, 0, 1))
+{STUDIO}
+studio({background})
 camera(location=(0, -6.5, 2.2), target=(0, 0, 0.9), lens=50)
 # Turn exactly {turns} time(s); the frame after the last is the start again, so it loops seamlessly.
 keyframe(model, "rotation_euler", {{1: (0, 0, 0), FRAMES + 1: (0, 0, {degrees})}}, ease=False)
@@ -326,7 +597,12 @@ pub fn title(output: &str, options: &RenderOptions, title: &TitleOptions) -> Res
     let brand = crate::areas::graphics::checked_brand(title.brand.as_deref())?;
     let color = python_color(title.color.as_deref().unwrap_or(&brand.colors.primary))?;
     let background = python_color(title.background.as_deref().unwrap_or(&brand.colors.background))?;
-    let sub_color = python_color(&brand.colors.text)?;
+    // The brand's text color, unless it would vanish into the background (white on white).
+    let light = |color: &str| color_rgba(color.trim_matches('"')).map(|[r, g, b, _]| 0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64);
+    let mut sub_color = python_color(&brand.colors.text)?;
+    if (light(&sub_color)? - light(&background)?).abs() < 60.0 {
+        sub_color = python_string(if light(&background)? > 127.0 { "#16161C" } else { "#FFFFFF" });
+    }
     // Fonts: --font, else the brand's heading font (Bebas Neue when it has none, or one joEdit cannot find).
     // The subtitle uses the brand's body font. An unknown --font is refused; text the font has no letters for too.
     let mut warnings = Vec::new();
@@ -345,14 +621,14 @@ pub fn title(output: &str, options: &RenderOptions, title: &TitleOptions) -> Res
         None => font_file("Bebas Neue")?,
     };
     let sub_font = if title.brand.is_some() && !brand.fonts.body.is_empty() { brand_font(&brand.fonts.body, "Montserrat")? } else { font_file("Montserrat")? };
-    check_glyphs(&title.text, &font)?;
+    letter_outlines(&title.text, &font, 700)?; // says what is missing before Blender starts
     let (text, font) = (python_string(&title.text), python_string(&font));
     let subtitle = match &title.subtitle {
         Some(subtitle) if !subtitle.trim().is_empty() => {
-            check_glyphs(subtitle, &sub_font)?;
+            letter_outlines(subtitle, &sub_font, 500)?;
             format!(
                 r##"
-sub = text3d({}, size=0.32 * scale, depth=0.04, bevel=0.005, font={},
+sub = text3d({}, size=0.32 * scale, depth=0.04, bevel=0.005, font={}, weight=500,
              material=material({sub_color}, rough=0.5))
 # A long subtitle is made smaller to fit the frame too.
 bpy.context.view_layer.update()
@@ -368,14 +644,13 @@ keyframe(sub, "location", {{seconds(0.9): (0, -0.2, -0.5), seconds(1.7): (0, -0.
     let code = format!(
         r#"
 import math
-sky({background})
-ground({background}, reflect=0.15)
-studio_light("dramatic", target=(0, 0, 1))
+{STUDIO}
+studio({background})
 cam = camera(location=(0, -9, 1.6), target=(0, 0, 1.1), lens=50)
 keyframe(cam, "location", {{1: (0, -9, 1.6), FRAMES: (0, -7.6, 1.35)}})
 
 title = text3d({text}, size=1.4, depth=0.35, bevel=0.03, font={font},
-               material=material({color}, metal=0.6, rough=0.25))
+               material=material({color}, metal=0.45, rough=0.22, coat=0.5))
 # Fit the title in about 80% of the frame width at the camera's distance.
 bpy.context.view_layer.update()
 fov = 2 * math.atan(18 / 50)
@@ -406,27 +681,39 @@ fn render_flags(a: &Args, duration: f64) -> Result<RenderOptions> {
         fps: Some(optional_number_flag(a, "fps", 30.0)?),
         width: Some(optional_number_flag(a, "width", 1920.0)?),
         height: Some(optional_number_flag(a, "height", 1080.0)?),
-        engine: Some(a.flag("engine").unwrap_or("eevee").to_string()),
+        engine: a.flag_string("engine"),
         samples: a.number("samples")?,
         draft: a.is_true("draft"),
         transparent: a.is_true("transparent"),
+        passes: a.flag("passes").unwrap_or("").split(',').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()).collect(),
     })
 }
 
-const RENDER_FLAGS: &str = "[--width 1920] [--height 1080] [--fps 30] [--engine eevee|cycles] [--samples N] [--draft] [--transparent]";
+const RENDER_FLAGS: &str = "[--width 1920] [--height 1080] [--fps 30] [--engine cycles|eevee] [--samples N] [--draft] [--transparent]";
 
 pub fn commands() -> Commands {
     Commands::from([
         (
             "render",
-            Command::new(format!("render <scene.py> <output.mp4|.mov|.webm|.png> [--duration 4] [--frame 1] {RENDER_FLAGS}  (needs Blender)"), |a| {
+            Command::new(format!("render <scene.py> <output.mp4|.mov|.webm|.png> [--duration 4] [--frame 1] {RENDER_FLAGS} [--passes clay,depth,normal,mask,pose]  (needs Blender)"), |a| {
                 let (input, output) = in_out(a)?;
                 render(&input, &output, &render_flags(a, 4.0)?)
             }),
         ),
         (
+            "check",
+            Command::new(format!("check <scene.py> <output.png> [--duration 4] {RENDER_FLAGS}  (one sheet of the shot, the placement report, and how long the render will take)"), |a| {
+                let (input, output) = in_out(a)?;
+                check(&input, &output, &render_flags(a, 4.0)?)
+            }),
+        ),
+        (
+            "assets",
+            Command::new("assets [words]  (CC0 and MIT things for scenes: \"chair\", \"wood\", \"hdri sunset\", \"person\")", |a| assets(&a.positional.join(" "))),
+        ),
+        (
             "turntable",
-            Command::new(format!("turntable <model.glb|.gltf|.obj|.fbx|.stl|.ply> <output.mp4|.mov|.webm|.png> [--duration 6] [--turns 1] [--background \"#0B0B0F\"] {RENDER_FLAGS}"), |a| {
+            Command::new(format!("turntable <model.glb|.gltf|.obj|.fbx|.stl|.ply> <output.mp4|.mov|.webm|.png> [--duration 6] [--turns 1] [--background \"#101213\"] {RENDER_FLAGS}"), |a| {
                 let (input, output) = in_out(a)?;
                 turntable(&input, &output, &render_flags(a, 6.0)?, a.flag("background"), optional_number_flag(a, "turns", 1.0)?)
             }),
@@ -435,7 +722,7 @@ pub fn commands() -> Commands {
             "title",
             Command::new(
                 format!(
-                    "title <output.mp4|.png> --text \"TITLE\" [--subtitle \"...\"] [--color \"#7C5CFF\"] [--background \"#0B0B0F\"] [--font \"Bebas Neue\"] [--brand brand.json] [--duration 4] [--frame 60] {RENDER_FLAGS}"
+                    "title <output.mp4|.png> --text \"TITLE\" [--subtitle \"...\"] [--color \"#D8362A\"] [--background \"#101213\"] [--font \"Bebas Neue\"] [--brand brand.json] [--duration 4] [--frame 60] {RENDER_FLAGS}"
                 ),
                 |a| {
                     if a.arg(0).is_empty() {

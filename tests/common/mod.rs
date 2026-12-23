@@ -1,10 +1,10 @@
 //! Shared helpers for joEdit's tests: run the `joedit` program the way an AI would, make sample files once,
 //! and read pixels and loudness back with joEdit's own ffmpeg.
-//! Tests that need a model, pack, asset, Chrome, Blender or raylib say "skipped" and pass when it is missing.
+//! Tests that need a model, pack, asset, Chrome, Blender or a graphics chip say "skipped" and pass when it is missing.
 #![allow(dead_code)] // each test file uses some of these
 
 use joedit::areas::{fx, graphics, three_d};
-use joedit::core::shared::{FFMPEG, LIB, arch, is_asset_installed, is_model_installed, platform, probe};
+use joedit::core::shared::{FFMPEG, LIB, is_asset_installed, is_model_installed, probe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -66,23 +66,9 @@ pub fn run_ffmpeg(args: &[&str]) {
 
 // ---------- What this computer has ----------
 
-/// GPU effects need raylib (included in lib/libs/raylib for macOS, Windows x64 and Linux) and a GPU it can start
-/// (CI machines and servers without a display have none). Tried once with a tiny picture.
-pub fn has_raylib() -> bool {
-    static GPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *GPU.get_or_init(|| {
-        if !fx::raylib_file(platform(), arch()).exists() {
-            return false;
-        }
-        let folder = std::env::temp_dir().join(format!("joedit-gpu-check-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let still = folder.join("still.png");
-        image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 100, 50, 255])).save(&still).unwrap();
-        let out = folder.join("out.png");
-        let works = cli(&["fx", "apply", still.to_str().unwrap(), out.to_str().unwrap(), "--effect", "invert"]).code == 0;
-        let _ = std::fs::remove_dir_all(&folder);
-        works
-    })
+/// Is there a graphics chip (or a program that acts as one)? CI machines may have none.
+pub fn has_gpu() -> bool {
+    fx::start_gpu().is_ok()
 }
 
 /// Graphics HTML tests need Chrome.
@@ -286,6 +272,37 @@ pub fn cli_in(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> R
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 
+/// A stand-in audio engine with a model in a fake home (macOS and Linux: it is a shell script): every sound it is asked
+/// for is a copy of `sound`, and a talking photo is one second of black frames of `width` x `height`.
+#[cfg(unix)]
+pub fn fake_audio_engine(home: &Path, model: &str, sound: &str, width: u32, height: u32) {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let engine = home.join("libs").join("audio");
+    std::fs::create_dir_all(&engine).expect("fake engine");
+    symlink(lib().join("libs").join("ffmpeg"), home.join("libs").join("ffmpeg")).expect("ffmpeg link");
+    let bytes = width * height * 3;
+    let script = format!(
+        r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) cp '{sound}' "$2" ;;
+    --out-dir) for n in 00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do head -c {bytes} /dev/zero > "$2/talkinghead_video_0000$n.rgb"; done ;;
+  esac
+  shift
+done
+"#
+    );
+    let program = engine.join("audiocpp_cli");
+    std::fs::write(&program, script).expect("fake engine");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("fake engine");
+    let made = &joedit::core::shared::AI_MODELS[model];
+    for name in made.files.iter().map(String::as_str).chain(["voices/james.safetensors"]) {
+        let file = home.join(".models").join(made.repo).join(name);
+        std::fs::create_dir_all(file.parent().expect("folder")).expect("fake model");
+        std::fs::write(file, "stand-in").expect("fake model");
+    }
+}
+
 /// A stand-in "image" pack in a fake home: a real Python environment made by uv (no libraries) and a run.py that
 /// writes a 1x1 PNG with joedit_pack's worker plumbing, reporting progress `--steps` times, 0.1 s apart.
 /// It also notes where it ran (seen-from.txt, written to a relative path) and the file it was asked to make
@@ -316,6 +333,9 @@ parser.add_argument("--width", type=int, default=1)
 parser.add_argument("--height", type=int, default=1)
 parser.add_argument("--steps", type=int, default=1)
 parser.add_argument("--seed", type=int, default=-1)
+parser.add_argument("--ref", action="append", default=[])
+parser.add_argument("--edit", default="")
+parser.add_argument("--depth", default="")
 
 
 def png():
@@ -328,6 +348,9 @@ def png():
 def make(models, args, progress):
     with open(os.path.join(joedit_pack.LIB, "asked-for.txt"), "w") as file:
         file.write(os.path.abspath(args.output))
+    with open(os.path.join(joedit_pack.LIB, "asked-with.txt"), "w") as file:  # which pictures it got, all PNGs that exist
+        given = {"ref": args.ref, "edit": [args.edit] if args.edit else [], "depth": [args.depth] if args.depth else []}
+        file.write(" ".join(f"{name}:{sum(open(p, 'rb').read(4) == bytes([137, 80, 78, 71]) for p in paths)}" for name, paths in given.items()))
     with open("seen-from.txt", "w") as file:  # relative: lands in the folder of whoever asked
         file.write(os.getcwd())
     for step in range(args.steps):

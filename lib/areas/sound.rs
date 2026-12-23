@@ -1710,10 +1710,11 @@ pub struct Clip {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reverb: Option<String>, // a room from ROOMS
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>, // "voice" (default) | "music" | "effect": music turns down while a voice speaks
+    pub role: Option<String>, // "voice" (default) | "music" | "ambience" (both turn down while a voice speaks) | "effect"
 }
 
-/// Options for `mix_clips`: the mix's length (default: until the last sound ends) and how many dB music ducks (default 12).
+/// Options for `mix_clips`: the mix's length (default: until the last sound ends) and exactly how many dB music ducks
+/// (default: at least 12, and as far as it takes for the voice to be clear, see UNDER_VOICE).
 #[derive(Debug, Clone, Default)]
 pub struct MixOptions {
     pub length: Option<f64>,
@@ -1731,6 +1732,7 @@ pub struct Mixed {
 struct Voice<'a> {
     data: &'a Channels,
     at: f64,
+    repeat: bool, // it plays again and again, to the end
 }
 
 // When people speak, from each voice's loudness every 50 ms: [start, end] in seconds.
@@ -1740,10 +1742,10 @@ struct Voice<'a> {
 fn speech_times(voices: &[Voice], length: f64) -> Vec<[f64; 2]> {
     const STEP: f64 = 0.05;
     let bins = (length / STEP).ceil() as usize + 1;
+    let per_bin = RATE as usize / 20;
     let mut speaking = vec![false; bins];
     for voice in voices {
         let (left, right) = (&voice.data[0], &voice.data[1]);
-        let per_bin = (STEP * f64::from(RATE)) as usize;
         let levels: Vec<f64> = left
             .chunks(per_bin)
             .zip(right.chunks(per_bin))
@@ -1761,11 +1763,11 @@ fn speech_times(voices: &[Voice], length: f64) -> Vec<[f64; 2]> {
         let (loud, room) = (at(0.95), at(0.1));
         // 20 dB under the loud parts, at least 6 dB over the room tone, never under -60 dBFS.
         let threshold = (loud * 0.1).max(room * 2.0).min(loud * 0.5).max(0.001);
-        for (n, level) in levels.iter().enumerate() {
-            let bin = ((voice.at + n as f64 * STEP) / STEP).round();
-            if *level >= threshold && bin >= 0.0 && (bin as usize) < bins {
-                speaking[bin as usize] = true;
-            }
+        let first = (voice.at / STEP).round() as i64;
+        for (bin, speaking) in speaking.iter_mut().enumerate().skip(first.max(0) as usize) {
+            let sample = (bin as i64 - first) as usize * per_bin;
+            let level = levels.get(if voice.repeat { sample % left.len() } else { sample } / per_bin);
+            *speaking |= level.is_some_and(|level| *level >= threshold);
         }
     }
     let mut times: Vec<[f64; 2]> = Vec::new();
@@ -1781,6 +1783,55 @@ fn speech_times(voices: &[Voice], length: f64) -> Vec<[f64; 2]> {
     }
     times.retain(|[start, end]| end - start >= 0.1);
     times
+}
+
+// How far music and ambience together stay under a voice, in dB: its syllables over their average, where speech is
+// (300 to 4000 Hz). At 18 every sentence of the real mixes measured passes `look review`, which calls a voice buried
+// at about 8.
+const UNDER_VOICE: f64 = 18.0;
+const MUSIC_DUCK: f64 = 12.0; // music always goes down this much, so a voice is heard to take over
+const MOST_DUCK: f64 = 30.0;
+
+// How loud a sound is where speech is (300 to 4000 Hz): its power every 50 ms.
+fn speech_band(data: &Channels) -> Vec<f64> {
+    let mono: Vec<f32> = data[0].iter().zip(&data[1]).map(|(l, r)| (l + r) / 2.0).collect();
+    let low = crate::areas::listen::low_pass(&mono, 300.0, RATE);
+    let band = crate::areas::listen::low_pass(&mono, 4000.0, RATE);
+    let bin = RATE as usize / 20;
+    band.chunks(bin).zip(low.chunks(bin)).map(|(b, l)| b.iter().zip(l).map(|(b, l)| f64::from(b - l).powi(2)).sum::<f64>() / b.len() as f64).collect()
+}
+
+/// Speech has many short quiet moments between syllables and words; music, wind and traffic flow on. Of every
+/// second, the share of 20 ms moments under half the second's average level: speech is about 0.3 to 0.5, music
+/// and steady noise 0 to 0.15 (see SPEECH_SHARE). None: nothing to hear.
+pub fn quiet_share(samples: &[f32], rate: u32) -> Option<f64> {
+    let step = rate as usize / 50;
+    let levels: Vec<f64> = samples.chunks_exact(step).map(|c| (c.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / step as f64).sqrt()).collect();
+    let shares: Vec<f64> = levels
+        .windows(50)
+        .step_by(25)
+        .filter_map(|second| {
+            let mean = second.iter().sum::<f64>() / 50.0;
+            (mean >= 0.003).then(|| second.iter().filter(|l| **l < 0.5 * mean).count() as f64 / 50.0)
+        })
+        .collect();
+    (!shares.is_empty()).then(|| shares.iter().sum::<f64>() / shares.len() as f64)
+}
+
+/// A sound with at least this quiet_share is speech.
+pub const SPEECH_SHARE: f64 = 0.2;
+
+// How much a voice is turned up before it is mixed with music or ambience: a quiet recording (under -23 LUFS) is
+// brought to -20 LUFS, the level of joEdit's own voices, without its peaks passing -1 dB. Else 1.
+fn voice_gain(data: &Channels) -> Result<f64> {
+    let mut meter = ebur128::EbuR128::new(2, RATE, ebur128::Mode::I)?;
+    meter.add_frames_planar_f32(&[&data[0], &data[1]])?;
+    let lufs = meter.loudness_global()?;
+    if !lufs.is_finite() || lufs >= -23.0 {
+        return Ok(1.0);
+    }
+    let peak = data.iter().flatten().fold(0.0f32, |most, v| most.max(v.abs()));
+    Ok(10f64.powf((-20.0 - lufs) / 20.0).min(0.89 / f64::from(peak)).max(1.0))
 }
 
 // A clip's settings must make sense (a timeline is written by hand; the CLI's flags are checked the same way).
@@ -1807,9 +1858,9 @@ fn check_clip(clip: &Clip) -> Result<()> {
         bail!("{name}: \"fadeIn\" and \"fadeOut\" are seconds, 0 or more.");
     }
     if let Some(role) = &clip.role
-        && !["voice", "music", "effect"].contains(&role.as_str())
+        && !["voice", "music", "ambience", "effect"].contains(&role.as_str())
     {
-        bail!("{name}: \"role\" is \"voice\", \"music\" or \"effect\" (lowercase), not \"{role}\".");
+        bail!("{name}: \"role\" is \"voice\", \"music\", \"ambience\" or \"effect\" (lowercase), not \"{role}\".");
     }
     if let Some(reverb) = &clip.reverb
         && room(reverb).is_none()
@@ -1819,8 +1870,10 @@ fn check_clip(clip: &Clip) -> Result<()> {
     Ok(())
 }
 
-/// Mix sounds on a timeline with Web Audio. Music clips dip smoothly a moment before people speak
-/// and come back after (look-ahead ducking), by `duck` dB. length: the mix's length (default: until the last sound ends).
+/// Mix sounds on a timeline with Web Audio. Music and ambience dip smoothly a moment before people speak and come back
+/// after (look-ahead ducking): music by `duck` dB, or by default as far as each stretch of speech needs to be clear;
+/// ambience only as far as it needs. By default a quiet voice recording is turned up first (see voice_gain).
+/// length: the mix's length (default: until the last sound ends).
 /// Only the part of each file that is heard is read, and each sound is held in memory once.
 pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<Mixed> {
     if clips.is_empty() {
@@ -1833,7 +1886,7 @@ pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<M
         bail!("--length must be more than 0.");
     }
     // A negative `at` starts that far into the file.
-    let clips: Vec<Clip> = clips
+    let mut clips: Vec<Clip> = clips
         .iter()
         .map(|clip| match clip.at.filter(|at| *at < 0.0) {
             Some(at) => Clip { at: Some(0.0), from: Some(clip.from.unwrap_or(0.0) - at), ..clip.clone() },
@@ -1860,24 +1913,85 @@ pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<M
         .iter()
         .enumerate()
         .filter(|(_, clip)| clip.role.as_deref().unwrap_or("voice") == "voice" && clip.volume != Some(0.0))
-        .map(|(n, clip)| Voice { data: &decoded[n], at: clip.at.unwrap_or(0.0) })
+        .map(|(n, clip)| Voice { data: &decoded[n], at: clip.at.unwrap_or(0.0), repeat: clip.repeat.unwrap_or(false) })
         .collect();
     let speech = speech_times(&voices, length);
-    let low = 10f64.powf(-options.duck.unwrap_or(12.0) / 20.0) as f32;
+    let is = |clip: &Clip, role: &str| clip.role.as_deref() == Some(role);
+    let beds = clips.iter().any(|clip| (is(clip, "music") || is(clip, "ambience")) && clip.volume != Some(0.0));
+    // The voices that speak: said to, or heard to (a track without a role can be anything).
+    let speaks: Vec<bool> = clips
+        .iter()
+        .enumerate()
+        .map(|(n, clip)| {
+            beds && (is(clip, "voice") || clip.role.is_none() && {
+                let mono: Vec<f32> = decoded[n][0].iter().zip(&decoded[n][1]).map(|(l, r)| (l + r) / 2.0).collect();
+                quiet_share(&mono, RATE).is_some_and(|share| share >= SPEECH_SHARE)
+            })
+        })
+        .collect();
+    if options.duck.is_none() {
+        for n in (0..clips.len()).filter(|n| speaks[*n]) {
+            clips[n].volume = Some(clips[n].volume.unwrap_or(1.0) * voice_gain(&decoded[n])?);
+        }
+    }
+    let spoken: Vec<Voice> = (0..clips.len()).filter(|n| speaks[*n] && clips[*n].volume != Some(0.0)).map(|n| Voice { data: &decoded[n], at: clips[n].at.unwrap_or(0.0), repeat: clips[n].repeat.unwrap_or(false) }).collect();
+    let spoken = speech_times(&spoken, length);
+    let bands: Vec<Vec<f64>> = clips.iter().enumerate().map(|(n, clip)| if !spoken.is_empty() && !is(clip, "effect") { speech_band(&decoded[n]) } else { Vec::new() }).collect();
+    // The power of some clips together at a moment, where speech is.
+    let power = |time: f64, which: &dyn Fn(usize) -> bool| -> f64 {
+        (0..clips.len())
+            .filter(|n| which(*n) && !bands[*n].is_empty())
+            .map(|n| {
+                let sample = (time - clips[n].at.unwrap_or(0.0)) * f64::from(RATE);
+                if sample < 0.0 {
+                    return 0.0;
+                }
+                let sample = if clips[n].repeat.unwrap_or(false) { sample as usize % decoded[n][0].len() } else { sample as usize };
+                bands[n].get(sample / (RATE as usize / 20)).unwrap_or(&0.0) * clips[n].volume.unwrap_or(1.0).powi(2)
+            })
+            .sum()
+    };
+    // How many dB a kind of bed must go down for the people speaking from start to end to be clear over all of them.
+    let needs = |role: &str, start: f64, end: f64| -> f64 {
+        let moments: Vec<f64> = (0..((end - start) * 20.0).ceil() as usize).map(|k| start + k as f64 / 20.0 + 0.025).collect();
+        let mut voice: Vec<f64> = moments.iter().map(|t| power(*t, &|n| speaks[n])).collect();
+        let bed = |role: &str| moments.iter().map(|t| power(*t, &|n| is(&clips[n], role))).sum::<f64>() / moments.len().max(1) as f64;
+        voice.sort_by(f64::total_cmp);
+        let syllables = voice.get(voice.len() * 85 / 100).copied().unwrap_or(0.0);
+        let beds = [bed("music"), bed("ambience")].iter().filter(|bed| **bed > 1e-9).count().max(1) as f64;
+        if syllables <= 0.0 {
+            return 0.0;
+        }
+        (UNDER_VOICE + 10.0 * (bed(role).max(1e-12) * beds / syllables).log10()).clamp(0.0, MOST_DUCK)
+    };
+    // When each kind of bed goes down, and by how many dB.
+    let music_dips: Vec<(f64, f64, f64)> = speech
+        .iter()
+        .map(|&[start, end]| {
+            let needed = spoken.iter().filter(|s| s[0] < end && s[1] > start).map(|s| needs("music", s[0], s[1])).fold(MUSIC_DUCK, f64::max);
+            (start, end, options.duck.unwrap_or(needed))
+        })
+        .collect();
+    let ambience_dips: Vec<(f64, f64, f64)> = spoken.iter().map(|&[start, end]| (start, end, needs("ambience", start, end))).collect();
     // Each decoded sound moves into its Web Audio buffer (no copy).
     let mut buffers: Vec<Option<AudioBuffer>> = decoded.into_iter().map(|channels| Some(AudioBuffer::from(channels, RATE as f32))).collect();
 
     let rendered = render_buffer(length, |ctx| {
-        // The music bus: everything with role "music" goes through one volume that the speech times move.
-        let music = ctx.create_gain();
-        music.gain().set_value_at_time(1.0, 0.0);
-        for [start, end] in &speech {
-            music.gain().set_value_at_time(1.0, (start - 0.35).max(0.0));
-            music.gain().linear_ramp_to_value_at_time(low, (start - 0.05).max(0.0));
-            music.gain().set_value_at_time(low, end + 0.15);
-            music.gain().linear_ramp_to_value_at_time(1.0, end + 0.75);
-        }
-        music.connect(&ctx.destination());
+        // Everything with role "music" goes through one volume that the speech moves, and all ambience through another.
+        let bus = |dips: &[(f64, f64, f64)]| {
+            let bus = ctx.create_gain();
+            bus.gain().set_value_at_time(1.0, 0.0);
+            for (start, end, dip) in dips {
+                let low = 10f64.powf(-dip / 20.0) as f32;
+                bus.gain().set_value_at_time(1.0, (start - 0.35).max(0.0));
+                bus.gain().linear_ramp_to_value_at_time(low, (start - 0.05).max(0.0));
+                bus.gain().set_value_at_time(low, end + 0.15);
+                bus.gain().linear_ramp_to_value_at_time(1.0, end + 0.75);
+            }
+            bus.connect(&ctx.destination());
+            bus
+        };
+        let (music, ambience) = (bus(&music_dips), bus(&ambience_dips));
 
         for (n, clip) in clips.iter().enumerate() {
             let at = clip.at.unwrap_or(0.0);
@@ -1909,7 +2023,11 @@ pub fn mix_clips(clips: &[Clip], output: &str, options: &MixOptions) -> Result<M
                 last = last.connect(&panner);
             }
             let destination = ctx.destination();
-            let target: &dyn AudioNode = if clip.role.as_deref() == Some("music") { &music } else { &destination };
+            let target: &dyn AudioNode = match clip.role.as_deref() {
+                Some("music") => &music,
+                Some("ambience") => &ambience,
+                _ => &destination,
+            };
             last.connect(target);
             if let Some(name) = &clip.reverb {
                 let mut room = ctx.create_convolver();
@@ -2175,6 +2293,22 @@ pub fn repeat(input: &str, output: &str, times: f64) -> Result<()> {
     ffmpeg(&strings!["-stream_loop", times - 1.0, "-i", input, output])
 }
 
+/// Make a steady sound (waves, wind, a room) last `seconds` by repeating it. Each repeat melts into the next, so no seam is heard.
+pub fn lengthen(input: &str, output: &str, seconds: f64) -> Result<()> {
+    let length = info(input)?.duration;
+    let melt = (length / 4.0).min(2.0);
+    let copies = ((seconds - melt) / (length - melt)).ceil().max(1.0) as usize;
+    let labels: String = (0..copies).map(|n| format!("[copy{n}]")).collect();
+    let mut graph = format!("[0:a]asplit={copies}{labels}");
+    let mut last = "copy0".to_string();
+    for n in 1..copies {
+        graph += &format!(";[{last}][copy{n}]acrossfade=d={melt}:c1=qsin:c2=qsin[joined{n}]");
+        last = format!("joined{n}");
+    }
+    graph += &format!(";[{last}]atrim=0:{seconds},afade=t=out:st={}:d=0.05[out]", (seconds - 0.05).max(0.0)); // (a cut would click)
+    ffmpeg(&strings!["-i", input, "-filter_complex", graph, "-map", "[out]", "-ar", RATE, output])
+}
+
 /// Play sounds one after another.
 pub fn concat(inputs: &[String], output: &str) -> Result<()> {
     if inputs.len() < 2 {
@@ -2278,14 +2412,117 @@ pub fn sfx(output: &str, kind: &str, duration: Option<f64>) -> Result<Answer> {
     answer(json!({ "type": kind, "duration": length }))
 }
 
+// ---------- Sounds from a description (AI models on the audio engine) ----------
+
+/// What to make. duration: seconds (default 3). seed: the same seed and prompt give the same sound again.
+/// model: "sfx" (the best match, about half a minute), "stable-audio" (a few seconds, up to 2 minutes long, licence with
+/// conditions) or "auto" (the first of them that is installed and can make it this long).
+#[derive(Debug, Clone, Default)]
+pub struct GenerateSound {
+    pub prompt: String,
+    pub duration: Option<f64>,
+    pub seed: Option<f64>,
+    pub model: Option<String>,
+}
+
+// The models that make sounds, the one "auto" prefers first: (name, the engine's name for it, the longest sound in seconds).
+const SOUND_MODELS: &[(&str, &str, f64)] = &[("sfx", "moss_soundeffect", 30.0), ("stable-audio", "stable_audio", 120.0)];
+
+/// Can `generate` run here: { installed, engine, install, secondsPerItem (the last sound made on this computer) }.
+pub fn can_generate() -> Value {
+    let found = SOUND_MODELS.iter().find(|(name, ..)| require_audio_model(name).is_ok()).map(|(name, ..)| *name);
+    json!({
+        "installed": found.is_some(),
+        "engine": found.unwrap_or("sfx"),
+        "install": format!("{CLI} install sfx"),
+        "secondsPerItem": found.map(|name| seconds_last_time(&format!("sound {name}"))),
+    })
+}
+
+/// The longest sound `generate` makes here in one go, in seconds (`lengthen` makes a longer one of it).
+pub fn longest_generated() -> f64 {
+    SOUND_MODELS.iter().filter(|(name, ..)| is_model_installed(name)).map(|(.., longest)| *longest).fold(SOUND_MODELS[0].2, f64::max)
+}
+
+/// Make a sound effect or an ambience from a description. Its loudest moment is at -3 dB, like `sfx`.
+/// Answers { model, prompt, duration, seed, hit, match?, seconds }. hit: when the loudest moment starts, so an
+/// effect lands on a cut at `cut - hit`. match: how well it fits the description (-1 to 1, needs the sounds model).
+pub fn generate(output: &str, options: &GenerateSound) -> Result<Answer> {
+    let prompt = options.prompt.trim();
+    if prompt.is_empty() {
+        bail!("Describe the sound with --prompt, e.g. --prompt \"dough slapped on a steel table, close, heavy\".");
+    }
+    let wanted = options.model.as_deref().unwrap_or("auto");
+    let duration = options.duration.unwrap_or(3.0);
+    let model = match wanted {
+        "auto" => {
+            let installed = || SOUND_MODELS.iter().filter(|(name, ..)| is_model_installed(name));
+            installed().find(|(.., longest)| duration <= *longest).or_else(|| installed().next()).or(SOUND_MODELS.first())
+        }
+        name => SOUND_MODELS.iter().find(|(n, ..)| *n == name),
+    };
+    let Some(&(model, family, longest)) = model else { bail!("Unknown model \"{wanted}\". Models: auto, sfx, stable-audio.") };
+    if !(0.2..=longest).contains(&duration) {
+        bail!("--duration is 0.2 to {longest} seconds with the {model} model. For a longer ambience, repeat one: {CLI} sound loop, or \"loop\" in a sound timeline or movie.");
+    }
+    let seed = options.seed.map_or_else(|| (random_u64() % 1_000_000) as f64, f64::floor);
+    if seed < 0.0 {
+        bail!("--seed is 0 or more.");
+    }
+    let started = std::time::Instant::now();
+    with_temp_dir(|folder| {
+        let raw = file_in(folder, "raw.wav");
+        // At least a second: the models know few shorter sounds.
+        let length = duration.max(1.0);
+        let mut args = strings!["--text", prompt, "--seed", seed, "--out", raw];
+        // MOSS in 25 steps, not its own 100: a quarter of the time, and it matches the words as well.
+        args.extend(if model == "sfx" { strings!["--request-option", format!("duration_sec={length}"), "--request-option", "num_steps=25"] } else { strings!["--duration-seconds", length] });
+        let note = run_audio_engine(model, family, "gen", &args)?;
+        // A sound shorter than the model made is the part with its hit, wherever the model put it.
+        let start = if duration < length { (hit_time(&mono_of(&raw)?) - 0.02).clamp(0.0, length - duration) } else { 0.0 };
+        // A cut in the middle of a sound would click: the last moment fades out.
+        let fade = (duration * 0.1).min(0.05);
+        let cut = file_in(folder, "cut.wav");
+        ffmpeg(&strings!["-ss", start, "-t", duration, "-i", raw, "-af", format!("{}afade=t=out:st={}:d={fade}", if start > 0.0 { "afade=t=in:d=0.005," } else { "" }, duration - fade), "-ar", RATE, cut])?;
+        // Levelled by what is kept, not by what was cut off.
+        let gain = -3.0 - peak_db(&cut)?;
+        if gain > 60.0 {
+            bail!("The model made silence. Try another --seed, or describe what makes the sound, on what, and how close.");
+        }
+        ffmpeg(&strings!["-i", cut, "-af", format!("volume={gain}dB"), output])?;
+        let seconds = started.elapsed().as_secs_f64();
+        remember_seconds(&format!("sound {model}"), seconds);
+        let mut made = answer(json!({ "model": model, "prompt": prompt, "duration": round(duration), "seed": seed, "hit": round(hit_time(&mono_of(output)?)), "seconds": round_to(seconds, 1) }))?;
+        if is_model_installed("sounds") {
+            made.insert("match".into(), crate::areas::listen::find(output, prompt, 1, 4.0)?["matches"][0]["score"].clone());
+        }
+        if let Some(note) = note {
+            made.insert("note".into(), json!(note));
+        }
+        Ok(made)
+    })
+}
+
+// When the loudest moment of a sound (mono, 48000 per second) starts: from the loudest 10 ms, back to where it rose.
+fn hit_time(audio: &[f32]) -> f64 {
+    let step = RATE as usize / 100;
+    let levels: Vec<f32> = audio.chunks(step).map(|c| c.iter().fold(0.0f32, |most, v| most.max(v.abs()))).collect();
+    let loudest = levels.iter().copied().fold(0.0f32, f32::max);
+    let mut at = levels.iter().position(|level| *level == loudest).unwrap_or(0);
+    while at > 0 && levels[at - 1] > loudest * 0.25 {
+        at -= 1;
+    }
+    at as f64 / 100.0
+}
+
 // ---------- Mixing helpers ----------
 
 /// Mix music under a voice and turn the music down whenever the voice speaks ("ducking").
 /// The music starts dipping just before each sentence and stays down through short pauses.
-/// amount: how many dB the music goes down (6 = a little, 20 = a lot).
-pub fn duck(music: &str, voice: &str, output: &str, amount: f64) -> Result<Mixed> {
+/// amount: exactly how many dB the music goes down (6 = a little, 20 = a lot); None: as far as the voice needs, at least 12.
+pub fn duck(music: &str, voice: &str, output: &str, amount: Option<f64>) -> Result<Mixed> {
     let clips = [Clip { file: music.into(), role: Some("music".into()), ..Clip::default() }, Clip { file: voice.into(), role: Some("voice".into()), ..Clip::default() }];
-    mix_clips(&clips, output, &MixOptions { duck: Some(amount), length: None })
+    mix_clips(&clips, output, &MixOptions { duck: amount, length: None })
 }
 
 /// Mix a timeline from a JSON file: [{ "file": "music.mp3", "role": "music", "loop": true }, { "file": "voice.wav", "at": 1.5 }, ...]
@@ -2490,10 +2727,10 @@ pub fn commands() -> Commands {
         (
             "timeline",
             Command::new(
-                r#"timeline <clips.json> <output> [--duck DB] [--length SECONDS]  (clips: [{"file","at","from","to","volume","fadeIn","fadeOut","loop","pan","reverb","role":"voice|music|effect"}])"#,
+                r#"timeline <clips.json> <output> [--duck DB] [--length SECONDS]  (clips: [{"file","at","from","to","volume","fadeIn","fadeOut","loop","pan","reverb","role":"voice|music|ambience|effect"}]; music and ambience dip as far as a voice needs, --duck: music by exactly DB)"#,
                 |a| {
                     let (input, output) = in_out(a)?;
-                    answer(timeline(&input, &output, &MixOptions { duck: Some(optional_number_flag(a, "duck", 12.0)?), length: a.number("length")? })?)
+                    answer(timeline(&input, &output, &MixOptions { duck: a.number("duck")?, length: a.number("length")? })?)
                 },
             ),
         ),
@@ -2548,12 +2785,22 @@ pub fn commands() -> Commands {
             }),
         ),
         (
+            "generate",
+            Command::new(r#"generate <output.wav> --prompt "dough slapped on a steel table, close, heavy" [--duration 3] [--seed N] [--model auto|sfx|stable-audio]  (any effect or ambience, about half a minute each; needs: install sfx. stable-audio takes seconds: install stable-audio)"#, |a| {
+                if a.arg(0).is_empty() {
+                    bail!("Missing output path.");
+                }
+                let options = GenerateSound { prompt: a.flag("prompt").unwrap_or("").to_string(), duration: a.number("duration")?, seed: a.number("seed")?, model: a.flag_string("model") };
+                generate(a.arg(0), &options)
+            }),
+        ),
+        (
             "duck",
-            Command::new("duck <music> <voice> <output> [--amount DB]  (music dips 12 dB while the voice speaks)", |a| {
+            Command::new("duck <music> <voice> <output> [--amount DB]  (music dips while the voice speaks: as far as the voice needs, 12 dB or more, or exactly --amount)", |a| {
                 if a.positional.len() < 3 {
                     bail!("Give music, voice and output.");
                 }
-                answer(duck(a.arg(0), a.arg(1), a.arg(2), optional_number_flag(a, "amount", 12.0)?)?)
+                answer(duck(a.arg(0), a.arg(1), a.arg(2), a.number("amount")?)?)
             }),
         ),
         (

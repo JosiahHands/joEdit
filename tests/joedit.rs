@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use joedit::core::shared::{
-    ASSETS, VERSION, add_on_matches, arch, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
+    ASSETS, VERSION, add_on_matches, arch, audiocpp_build, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
     sha256_of, unpack_archive, unpack_asset_zip,
 };
 use std::fs;
@@ -430,6 +430,7 @@ fn every_command_of_every_area_is_reachable_through_joedit() {
     use joedit::areas::*;
     let help = ok(&[]);
     let areas = [
+        ("film", film::commands()),
         ("picture", picture::commands()),
         ("video", video::commands()),
         ("sound", sound::commands()),
@@ -447,6 +448,83 @@ fn every_command_of_every_area_is_reachable_through_joedit() {
             assert!(help.contains(&format!("  {area} {}", command.usage)), "{area} {name} is missing from joedit");
         }
     }
+}
+
+#[test]
+fn guide_lists_every_topic_and_prints_the_ones_asked_for() {
+    let list = ok(&["guide"]);
+    let mut files: Vec<String> = fs::read_dir(lib().join("guide")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().replace(".md", "")).collect();
+    files.push("film".into()); // AGENTS.md
+    let agents = fs::read_to_string(lib().join("AGENTS.md")).unwrap();
+    for topic in &files {
+        assert!(list.contains(&format!("\n  {topic:<12} ")), "{topic} is not in the list of topics");
+        let text = ok(&["guide", topic]);
+        if topic != "film" {
+            assert!(text.starts_with(&format!("# {topic}: ")), "guide/{topic}.md should open with \"# {topic}: what it is about\"");
+            assert!(agents.contains(&format!("`{topic}`")), "AGENTS.md does not name the topic {topic}");
+        }
+        assert!(text.lines().count() > 20, "{topic} says too little");
+    }
+    assert_eq!(list.lines().filter(|l| l.starts_with("  ")).count(), files.len());
+    // Several at once, and a word that is not a topic.
+    let two = ok(&["guide", "ad", "sound"]);
+    assert!(two.contains("# ad: ") && two.contains("\n# sound: "));
+    let wrong = cli(&["guide", "color"]);
+    assert_eq!(wrong.code, 1);
+    assert!(wrong.stderr.contains("Did you mean \"colour\"?"), "{}", wrong.stderr);
+}
+
+// The lines of a guide page that show how a command is typed: in a code block, "name <in> ..." or "joedit area name ...",
+// with the indented lines under it. A "[layout]" in it stands for the block's own line "layout = [--align ...] ...".
+fn usage_in_guide(page: &str, area: &str, name: &str) -> String {
+    let mut found = String::new();
+    for block in page.split("\n```").skip(1).step_by(2) {
+        let mut inside = false;
+        for line in block.lines().skip(1) {
+            if !line.starts_with(' ') {
+                let typed = line.strip_prefix(&format!("joedit {area} ")).unwrap_or(line);
+                inside = typed.split_whitespace().next() == Some(name);
+            }
+            if inside {
+                found += line;
+                found += "\n";
+            }
+        }
+        for (group, flags) in block.lines().filter_map(|line| line.split_once(" = [")) {
+            found = found.replace(&format!("[{group}]"), &format!("[{flags}"));
+        }
+    }
+    found
+}
+
+#[test]
+fn every_command_has_its_usage_in_the_guide() {
+    let help = ok(&[]);
+    let list = ok(&["guide"]);
+    let flag = regex::Regex::new(r"--[a-z][a-z0-9-]*").unwrap();
+    let notes = regex::Regex::new(r"\([^()]*\)|  → .*").unwrap(); // what help says about a command, after its flags
+    let mut wrong = Vec::new();
+    let mut commands = 0;
+    for line in help.lines().filter(|line| line.starts_with("  ")) {
+        // "  sound trim <input> ..." is in guide sound; "  doctor", "  jobs list ..." are in guide setup.
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap();
+        let (topic, name) = if list.contains(&format!("\n  {first} ")) && first != "setup" { (first, words.next().unwrap()) } else { ("setup", first) };
+        let shown = usage_in_guide(&ok(&["guide", topic]), topic, name);
+        commands += 1;
+        if shown.is_empty() {
+            wrong.push(format!("guide {topic} does not show how to type {name}"));
+            continue;
+        }
+        let usage = notes.replace_all(line, "");
+        if words.next().is_some_and(|word| word.starts_with('<')) && shown.lines().next().unwrap().contains(&format!("{name}  ")) {
+            wrong.push(format!("guide {topic} shows {name} without what it is given"));
+        }
+        wrong.extend(flag.find_iter(&usage).filter(|f| !flag.find_iter(&shown).any(|s| s.as_str() == f.as_str())).map(|f| format!("guide {topic}: {name} lacks {}", f.as_str())));
+        wrong.extend(flag.find_iter(&shown).filter(|s| !flag.find_iter(line).any(|f| f.as_str() == s.as_str())).map(|s| format!("guide {topic}: {name} has no {}", s.as_str())));
+    }
+    assert!(commands > 100, "help lists only {commands} commands");
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 #[test]
@@ -516,6 +594,9 @@ fn an_asset_counts_as_installed_only_when_its_install_finished() {
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("big.zip.part"), "half a download").unwrap();
     let unfinished = is_asset_installed("test-unfinished");
+    // One thing of a set (a sofa of the 3d library) is not the set.
+    fs::rename(folder.join("big.zip.part"), folder.join("sofa")).unwrap();
+    let unfinished = unfinished || is_asset_installed("test-unfinished");
     fs::write(folder.join(".installed"), "done").unwrap();
     let finished = is_asset_installed("test-unfinished");
     let _ = fs::remove_dir_all(&folder);
@@ -651,6 +732,26 @@ fn home_with_fake_pack(name: &str) -> Option<std::path::PathBuf> {
     Some(home)
 }
 
+#[test]
+#[cfg(unix)]
+fn a_program_that_got_a_crashed_workers_id_is_left_alone() {
+    let Some(home) = home_with_fake_pack("packs-stale-id") else { return };
+    let mut other = std::process::Command::new("sleep").arg("120").spawn().unwrap();
+    let record = home.join(".packs").join("image").join("worker.json");
+    for left in [serde_json::json!({ "pid": other.id(), "state": "ready", "recipe": "older" }), serde_json::json!({ "starter": other.id(), "state": "starting", "recipe": "older" })] {
+        cli_in(&home, &home, &["jobs", "stop"], &[]);
+        fs::write(&record, left.to_string()).unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options().write(true).open(&record).unwrap().set_modified(hour_ago).unwrap();
+        let run = cli_in(&home, &home, &["picture", "generate", "made.png", "--prompt", "a test"], &[QUICK_IDLE]);
+        assert!(other.try_wait().unwrap().is_none(), "joEdit stopped another program: {left}");
+        assert_eq!(run.code, 0, "{}", run.stderr);
+    }
+    cli_in(&home, &home, &["jobs", "stop"], &[]);
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
 // Idle workers of these tests leave after 20 seconds anyway.
 const QUICK_IDLE: (&str, &str) = ("JOEDIT_WORKER_IDLE", "20");
 
@@ -671,8 +772,10 @@ fn many_requests_at_once_share_one_worker_and_jobs_stop_stops_it() {
         let run = run.join().unwrap();
         assert_eq!(run.code, 0, "{}", run.stderr);
     }
-    // One Python worker for the pack (uv, which starts it, is not counted).
-    let workers = processes_with(&marker).into_iter().filter(|pid| python_process(*pid)).count();
+    // One Python worker for the pack. uv, which starts it, is not counted, and neither is the second python.exe on
+    // Windows: a virtual environment's python.exe only starts the real one, with the same command line.
+    let pythons: Vec<u32> = processes_with(&marker).into_iter().filter(|pid| python_process(*pid)).collect();
+    let workers = pythons.iter().filter(|pid| !parent_of(**pid).is_some_and(|parent| pythons.contains(&parent))).count();
     assert_eq!(workers, 1, "workers running: {workers}");
     let stopped = cli_in(&home, &home, &["jobs", "stop"], &[]);
     assert!(stopped.stdout.contains("image"), "{}", stopped.stdout);
@@ -685,6 +788,30 @@ fn python_process(pid: u32) -> bool {
     let pid = sysinfo::Pid::from_u32(pid);
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     system.process(pid).is_some_and(|p| p.name().to_string_lossy().to_lowercase().contains("python"))
+}
+
+// The id of the program that started this one.
+fn parent_of(pid: u32) -> Option<u32> {
+    let mut system = sysinfo::System::new();
+    let pid = sysinfo::Pid::from_u32(pid);
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    system.process(pid)?.parent().map(|parent| parent.as_u32())
+}
+
+#[test]
+fn a_worker_from_before_an_update_makes_way_for_a_new_one() {
+    let Some(home) = home_with_fake_pack("packs-updated") else { return };
+    let make = || {
+        let run = cli_in(&home, &home, &["picture", "generate", "made.png", "--prompt", "a test"], &[QUICK_IDLE]);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        fs::read_to_string(home.join(".packs").join("image").join("worker.pid")).unwrap()
+    };
+    let first = make();
+    assert_eq!(make(), first, "the same recipe keeps its worker");
+    let recipe = home.join("packs").join("image").join("run.py");
+    fs::write(&recipe, fs::read_to_string(&recipe).unwrap() + "# a newer one\n").unwrap();
+    assert_ne!(make(), first, "the old worker got a job it may not know");
+    cli_in(&home, &home, &["jobs", "stop"], &[]);
 }
 
 #[test]
@@ -737,17 +864,9 @@ fn a_cancelled_pack_job_leaves_no_temporary_files_or_answers() {
 
 #[test]
 fn the_image_pack_keeps_small_pictures_whole_and_stops_at_the_next_step_when_cancelled() {
-    let system = ["python3", "python"].into_iter().find(|p| joedit::core::shared::has_program(p)).map(String::from);
-    let Some(python) = any_python().or(system) else { return skip("no Python") };
-    // run.py's own helpers, without its AI libraries (they load only when a picture is made).
     let script = format!(
-        r#"import importlib.util, os, sys
-sys.argv = ["run.py"]
-spec = importlib.util.spec_from_file_location("image_run", {run})
-run = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(run)
-import joedit_pack
-print("sizes", run.model_size(200, 136), run.model_size(1024, 1024), run.model_size(1000, 250))
+        r#"print("sizes", run.model_size(200, 136), run.model_size(1024, 1024), run.model_size(1000, 250), run.model_size(3840, 2160))
+print("strips", run.model_size(8192, 64), run.model_size(64, 4096))
 steps = run.StepReport()
 cancel = {cancel}
 open(cancel, "w").close()
@@ -758,15 +877,210 @@ try:
 except joedit_pack.Cancelled:
     print("stopped at step", steps.done)
 "#,
-        run = quoted(&path(&lib().join("packs").join("image").join("run.py"))),
         cancel = quoted(&file("image-step.cancel")),
     );
-    fs::write(file("image-helpers.py"), script).unwrap();
-    let output = std::process::Command::new(&python).arg(file("image-helpers.py")).output().unwrap();
-    let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    let Some(said) = pack_helpers("image", &script) else { return };
     // 200x136 keeps its shape (scaled by the same factor on both sides), instead of a 256x256 square cropped to 47%.
-    assert!(said.contains("sizes [384, 256] [1024, 1024] [1024, 256]"), "{said}");
+    assert!(said.contains("sizes [384, 256] [1024, 1024] [1024, 256] [1936, 1088]"), "{said}");
+    // A strip is drawn as long as the most pixels allow (1920x1088 in all), not 11568x256.
+    assert!(said.contains("strips [8160, 256] [256, 8160]"), "{said}");
     assert!(said.contains("stopped at step 1"), "{said}");
+}
+
+#[test]
+fn the_videogen_pack_keeps_to_its_pixels_sees_new_models_and_lets_go_of_old_prompts_and_files() {
+    let script = r#"budget = lambda most, width, height: "%dx%d" % run.render_size(most, width, height)
+print("sizes", budget((1280, 704), 1280, 720), budget((832, 480), 720, 1280), budget((832, 480), 0, 0), budget((1280, 704), 256, 272))
+print("strips", budget((1280, 704), 8192, 64), budget((832, 480), 64, 8192), budget((512, 288), 1920, 800))
+
+# The 14B model is installed while the worker runs: the next job has it.
+places = {"wan-5b": "here"}
+joedit_pack.model_folders = lambda pack, sources: None
+run.find_14b(places)
+print("before", sorted(places))
+joedit_pack.model_folders = lambda pack, sources: [source["repo"] for source in sources]
+run.find_14b(places)
+print("after", sorted(places), places["distilled"] == "jayn7/WAN2.2-I2V_A14B-DISTILL-LIGHTX2V-4STEP-GGUF")
+
+# The pieces share the whole length. Together they have all the frames, at most 3 too many, none over 5 seconds.
+print("lengths", run.divide(58.4, 16)[0], run.divide(58.5, 16)[0], run.divide(5, 16), run.divide(1, 24), run.divide(0.5, 16))
+for tenths in range(5, 601):
+    for fps in (16, 24):
+        wanted, sizes = run.divide(tenths / 10, fps)
+        made = sizes[0] + sum(size - 1 for size in sizes[1:])
+        assert -1e-6 <= wanted - tenths / 10 * fps < 1 and 0 <= made - wanted <= 3 and max(sizes) <= 5 * fps + 1 and min(sizes) >= 5, (tenths, fps, sizes)
+
+class Reader:
+    read = []
+    def words(self, prompt):
+        self.read.append(prompt)
+        return prompt.upper()
+known, engine, quiet = {}, Reader(), lambda **_: None
+for n in range(40):
+    run.read_prompts(engine, known, ["always", f"prompt {n}"], quiet)
+print("prompts", len(known), known["always"], engine.read.count("always"), len(engine.read))
+
+# A model file closes when nobody holds it.
+import gc, json, struct, wan_mlx
+with open(FILE, "wb") as file:
+    head = json.dumps({"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}).encode()
+    file.write(struct.pack("<Q", len(head)) + head + struct.pack("<2f", 1, 2))
+weights = wan_mlx.Weights(FILE)
+if hasattr(os, "preadv"):
+    assert struct.unpack("<2f", weights.raw("a")) == (1, 2)
+number = weights.file.fileno()
+del weights
+gc.collect()
+try:
+    os.fstat(number)
+    print("left open")
+except OSError:
+    print("closed")
+"#;
+    // numpy, MLX and PyTorch are stand-ins: none of this calculates anything.
+    let script = format!("from unittest.mock import MagicMock\nfor name in ('numpy', 'mlx', 'mlx.core'):\n    sys.modules[name] = MagicMock()\nFILE = {}\n{script}", quoted(&file("tiny.safetensors")));
+    let Some(said) = pack_helpers("videogen", &script) else { return };
+    assert!(said.contains("sizes 1280x704 480x832 832x480 256x256"), "{said}");
+    assert!(said.contains("strips 3520x256 256x1568 576x256"), "{said}"); // (never more pixels than 1280x704, 832x480 and 512x288)
+    assert!(said.contains("before ['wan-5b']"), "{said}");
+    assert!(said.contains("after ['distilled', 'wan-14b', 'wan-5b'] True"), "{said}");
+    assert!(said.contains("lengths 935 936 (80, [81]) (24, [25]) (8, [9])"), "{said}"); // (58.4 s is 934.4 frames)
+    assert!(said.contains("prompts 24 ALWAYS 1 41"), "{said}"); // (the prompt every job uses is read once and kept)
+    assert!(said.contains("closed"), "{said}");
+}
+
+#[test]
+fn a_pack_model_is_installed_only_when_every_pinned_file_is_there_whole() {
+    // The real lists: every repo at a full revision, every file with its size.
+    for (pack, model) in [("videogen", "wan-5b"), ("videogen", "wan-14b"), ("image", "klein"), ("image", "z-image")] {
+        let models: serde_json::Value = serde_json::from_slice(pack_file(&format!("{pack}/models.json")).unwrap()).unwrap();
+        for system in ["mac", "other"] {
+            for repo in models[system][model].as_array().unwrap() {
+                assert_eq!(repo["revision"].as_str().unwrap().len(), 40, "{repo}");
+                assert!(repo["files"].as_object().unwrap().values().all(|size| size.as_u64() > Some(0)), "{repo}");
+            }
+        }
+    }
+    // Files of a stand-in model, looked at by joEdit and by the packs: both must say the same.
+    let home = Path::new(&file("pinned")).to_path_buf();
+    let _ = fs::remove_dir_all(&home);
+    let repos = serde_json::json!([{ "repo": "maker/model", "revision": "new", "files": { "config.json": 2, "part/weights": 5 } }]);
+    let hub = home.join("videogen").join("models").join("hub");
+    let snapshots = hub.join("models--maker--model").join("snapshots");
+    let script = format!("joedit_pack.PACKS = {}\nprint('whole' if joedit_pack.model_folders('videogen', {repos}) else 'not here')", quoted(&path(&home)));
+    let check = |whole: bool, when: &str| {
+        assert_eq!(joedit::core::shared::has_pinned_files(&hub, &repos), whole, "{when}");
+        if let Some(said) = pack_helpers("videogen", &script) {
+            assert_eq!(said.trim(), if whole { "whole" } else { "not here" }, "{when}");
+        }
+    };
+    check(false, "nothing there");
+    fs::create_dir_all(snapshots.join("old").join("part")).unwrap();
+    fs::write(snapshots.join("old").join("config.json"), "{}").unwrap();
+    fs::write(snapshots.join("old").join("part").join("weights"), "12345").unwrap();
+    fs::write(hub.parent().unwrap().join("klein.ready"), "old").unwrap();
+    check(false, "an older revision, and joEdit's old marker");
+    fs::create_dir_all(snapshots.join("new").join("part")).unwrap();
+    fs::write(snapshots.join("new").join("config.json"), "{}").unwrap();
+    check(false, "a file missing");
+    fs::write(snapshots.join("new").join("part").join("weights"), "").unwrap();
+    check(false, "an empty placeholder");
+
+    // Installing replaces the broken file (Hugging Face's own downloader would keep it) and leaves the good one alone.
+    let install = format!(
+        r#"import types
+joedit_pack.PACKS = {packs}
+def snapshot_download(repo, revision, allow_patterns, cache_dir):
+    folder = os.path.join(cache_dir, "models--" + repo.replace("/", "--"), "snapshots", revision)
+    for name in allow_patterns:
+        if not os.path.exists(os.path.join(folder, name)):
+            print("downloading", name)
+            with open(os.path.join(folder, name), "w") as file:
+                file.write("12345")
+sys.modules["huggingface_hub"] = types.SimpleNamespace(snapshot_download=snapshot_download)
+joedit_pack.download_model("videogen", {repos})
+"#,
+        packs = quoted(&path(&home)),
+    );
+    let Some(said) = pack_helpers("videogen", &install) else { return };
+    assert_eq!(said.trim(), "downloading part/weights");
+    check(true, "installed");
+}
+
+#[test]
+fn the_videogen_packs_4bit_copy_is_whole_and_of_this_revision() {
+    // A stand-in model: "loading" says which folder it came from, and saving can stop half way.
+    let script = r#"from unittest.mock import MagicMock
+sys.modules["numpy"] = sys.modules["torch"] = MagicMock()
+import shutil, wan_torch
+shutil.rmtree(HOME, ignore_errors=True)
+os.environ["HF_HOME"] = HOME
+copies = os.path.join(HOME, "fastwan-4bit")
+
+class Model:
+    stop = False
+    def __init__(self, made_of):
+        self.made_of = made_of
+    @classmethod
+    def from_pretrained(cls, folder, subfolder=None, **options):
+        if subfolder:
+            return cls(os.path.basename(folder))
+        with open(os.path.join(folder, "weights")) as file:
+            return cls(file.read())
+    def save_pretrained(self, folder):
+        os.makedirs(folder)
+        with open(os.path.join(folder, "weights"), "w") as file:
+            file.write("half" if self.stop else self.made_of)
+        if self.stop:
+            raise KeyboardInterrupt
+
+get = lambda revision: wan_torch.in_4bit(Model, MagicMock(), os.path.join(HOME, "snapshots", revision), "transformer").made_of
+Model("joEdit 3").save_pretrained(os.path.join(copies, "transformer"))
+Model("words").save_pretrained(os.path.join(copies, "text_encoder-nf4-bfloat16-one"))
+Model.stop = True
+try:
+    get("one")
+except KeyboardInterrupt:
+    print("stopped half way")
+Model.stop = False
+print("whole:", get("one"))
+print("again:", get("one"), "new revision:", get("two"))
+print("kept:", sorted(os.listdir(copies)))
+"#;
+    let script = format!("HOME = {}\n{script}", quoted(&file("4bit")));
+    let Some(said) = pack_helpers("videogen", &script) else { return };
+    assert!(said.contains("stopped half way") && said.contains("whole: one"), "{said}");
+    assert!(said.contains("again: one new revision: two"), "{said}");
+    assert!(said.contains("kept: ['text_encoder-nf4-bfloat16-one', 'transformer-nf4-bfloat16-two']"), "{said}");
+}
+
+// Run a script with a pack's run.py loaded as `run`, without the pack's AI libraries (they load only when it works), so
+// any Python will do. Answers what it printed, or None (the test is skipped) when there is no Python.
+fn pack_helpers(pack: &str, script: &str) -> Option<String> {
+    // Tried, not only looked for: on Windows, python3.exe can be a shortcut to the Microsoft Store that runs nothing.
+    let runs = |program: &&str| std::process::Command::new(program).args(["-c", "print(1)"]).output().is_ok_and(|o| o.status.success());
+    let system = ["python3", "python"].into_iter().find(runs).map(String::from);
+    let Some(python) = any_python().or(system) else {
+        skip("no Python");
+        return None;
+    };
+    let folder = lib().join("packs").join(pack);
+    let start = format!(
+        r#"import importlib.util, os, sys
+sys.argv = ["run.py"]
+sys.path.insert(0, {folder})
+spec = importlib.util.spec_from_file_location("pack_run", {run})
+run = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(run)
+import joedit_pack
+"#,
+        folder = quoted(&path(&folder)),
+        run = quoted(&path(&folder.join("run.py"))),
+    );
+    let name = file(&format!("{pack}-helpers-{}.py", script.len()));
+    fs::write(&name, start + script).unwrap();
+    let output = std::process::Command::new(&python).arg(&name).output().unwrap();
+    Some(String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
 }
 
 #[test]
@@ -820,7 +1134,7 @@ fn setup_writes_installed_packs_recipes_from_the_program_and_keeps_your_own() {
     // joEdit 3.0's Windows zip gave the videogen recipe Windows line endings: still joEdit's own.
     installed_pack(&home, "videogen");
     fs::create_dir_all(recipe("videogen")).unwrap();
-    for file in ["pyproject.toml", "run.py", "uv.lock"] {
+    for file in ["models.json", "pyproject.toml", "run.py", "uv.lock", "wan_mlx.py", "wan_torch.py"] {
         let lf = String::from_utf8(pack_file(&format!("videogen/{file}")).unwrap().to_vec()).unwrap();
         fs::write(recipe(&format!("videogen/{file}")), lf.replace('\n', "\r\n")).unwrap();
     }
@@ -872,9 +1186,9 @@ fn before_setup_a_release_folder_says_to_run_it_and_missing_add_ons_name_their_i
     let video = cli_in(&home, &home, &["video", "info", &file("in.mp4")], &[]);
     assert_eq!(video.code, 1);
     assert!(video.stderr.contains("needs the ffmpeg add-on") && video.stderr.contains("joedit setup"), "{}", video.stderr);
-    let effect = cli_in(&home, &home, &["fx", "apply", &file("in.png"), &path(&home.join("glow.png")), "--effect", "bloom"], &[]);
-    assert_eq!(effect.code, 1);
-    assert!(effect.stderr.contains("GPU effects need the raylib add-on: joedit install raylib"), "{}", effect.stderr);
+    let preview = cli_in(&home, &home, &["fx", "preview", &file("in.png"), "--effect", "bloom"], &[]);
+    assert_eq!(preview.code, 1);
+    assert!(preview.stderr.contains("Live previews need the raylib add-on: joedit install raylib"), "{}", preview.stderr);
     // doctor names the fix for each.
     let doctor: serde_json::Value = serde_json::from_str(cli_in(&home, &home, &["doctor"], &[]).stdout.trim()).unwrap();
     assert_eq!(doctor["ready"], false);
@@ -885,13 +1199,22 @@ fn before_setup_a_release_folder_says_to_run_it_and_missing_add_ons_name_their_i
 #[test]
 fn a_source_checkout_has_every_add_on_and_never_downloads_one() {
     // lib/libs holds them (vendored, and the FFmpeg build.rs fetched): installed and the pinned ones.
+    // audio.cpp has no build for Linux arm64: there the add-on says so, and nothing offers to install it.
     let packs = ok_json(&["packs"]);
+    let here = |name: &str| name != "audio" || audiocpp_build(std::env::consts::OS, std::env::consts::ARCH).is_some();
     for add_on in packs["addOns"].as_array().unwrap() {
+        let name = add_on["name"].as_str().unwrap();
+        assert_eq!(add_on["supported"], here(name), "{add_on}");
+        if !here(name) {
+            assert!(cli(&["install", name]).stderr.contains("for this system"));
+            continue;
+        }
         assert_eq!((add_on["installed"].as_bool(), add_on["current"].as_bool()), (Some(true), Some(true)), "{add_on}");
     }
     assert!(ok(&["install", "three"]).contains("already installed"));
     let report = ok_json(&["setup"]);
-    assert!(report["addOns"].as_array().unwrap().iter().all(|a| a["state"] == "ready"), "{report}");
+    let state = |name: &str| if here(name) { "ready" } else { "not made for this system" };
+    assert!(report["addOns"].as_array().unwrap().iter().all(|a| a["state"] == state(a["name"].as_str().unwrap())), "{report}");
 }
 
 #[test]

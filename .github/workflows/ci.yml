@@ -17,15 +17,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        # Blacksmith's machines (its app is installed in the Wardcode-frame organization): GitHub often has no Mac free.
+        os: [blacksmith-6vcpu-macos-26, blacksmith-4vcpu-ubuntu-2604, blacksmith-4vcpu-windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Linux build libraries (Skia needs fontconfig)
+      - name: Linux libraries (Skia needs fontconfig; films are drawn with Vulkan, here in software)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev mesa-vulkan-drivers
 
       - uses: dtolnay/rust-toolchain@master
         with:

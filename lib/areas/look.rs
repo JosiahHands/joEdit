@@ -1,7 +1,7 @@
 //! Look: lets the agent see results. Contact sheets and strips, scene cuts, picture comparison, colors,
 //! search by meaning (SigLIP 2), objects and tracking (D-FINE), faces (YuNet), reading text (Florence-2)
-//! a one-file index of a folder of footage, and watch: everything about one video in one answer. AI models run with
-//! ONNX Runtime from .models/.
+//! a one-file index of a folder of footage, watch: everything about one video in one answer, and review: what is
+//! wrong with a finished film or one generated take, measured. AI models run with ONNX Runtime from .models/.
 //!
 //! An agent cannot watch a video, but it can read `look watch`: the shots, how much moves each second, text, things
 //! and faces with their times, and a contact sheet and close-up strips to read.
@@ -267,13 +267,187 @@ pub struct Scenes {
     pub count: usize,
 }
 
-/// Find the cuts between shots (where the picture suddenly changes). threshold: 0.1 (sensitive) .. 0.6 (only hard cuts).
+/// Find the cuts between shots (where the picture suddenly becomes another one, on dark cards too).
+/// threshold: 0.1 (sensitive) .. 0.6 (only hard cuts).
 pub fn scenes(input: &str, threshold: f64) -> Result<Scenes> {
     require_video(input)?;
-    let log = analyze(input, "video", &format!("select='gt(scene,{threshold})',showinfo"))?;
-    let pattern = regex::Regex::new(r"pts_time:([\d.]+)")?;
-    let cuts: Vec<f64> = pattern.captures_iter(&log).map(|c| round(js_number(&c[1]))).collect();
+    let mut reader = read_frames(input, &FrameOptions { fps: steady_fps(input)?, width: Some(160), ..Default::default() })?;
+    let (fps, width, height) = (reader.fps, reader.width as usize, reader.height as usize);
+    let (mut meter, mut pixels) = (CutMeter::default(), Vec::new());
+    while reader.read_into(&mut pixels)?.is_some() {
+        meter.add(small_light(&pixels, width, height));
+    }
+    // A picture that starts within the first moments (one black frame, a title that appears) is the first shot's start.
+    let cuts: Vec<f64> = meter.cuts(threshold).into_iter().map(|frame| round(frame as f64 / fps)).filter(|time| *time >= 0.1).collect();
     Ok(Scenes { count: cuts.len(), cuts })
+}
+
+// The frame rate to read a video at: its own (None), or its average when the rate changes (phones), so a frame's
+// number gives its time.
+fn steady_fps(input: &str) -> Result<Option<f64>> {
+    Ok(probe(input)?.video().filter(|video| video.is_vfr()).map(|video| round_to(video.avg_fps(), 3)))
+}
+
+// The brightness (0..255) of a frame as a small picture, SMALL wide.
+#[derive(Default)]
+struct SmallLight {
+    light: Vec<f32>,
+    rows: usize,
+}
+
+const SMALL: usize = 80;
+
+fn small_light(rgba: &[u8], width: usize, height: usize) -> SmallLight {
+    let rows = ((SMALL * height) as f64 / width as f64).round().max(2.0) as usize;
+    SmallLight { light: light_of(rgba, width, height, SMALL, rows), rows }
+}
+
+// A frame's brightness (0..255) as a picture of `columns` x `rows`: the average of the pixels under each.
+fn light_of(rgba: &[u8], width: usize, height: usize, columns: usize, rows: usize) -> Vec<f32> {
+    let mut light = Vec::with_capacity(columns * rows);
+    for row in 0..rows {
+        let (top, bottom) = (row * height / rows, ((row + 1) * height / rows).max(row * height / rows + 1));
+        for column in 0..columns {
+            let (left, right) = (column * width / columns, ((column + 1) * width / columns).max(column * width / columns + 1));
+            let mut sum = 0u32;
+            for y in top..bottom {
+                sum += rgba[(y * width + left) * 4..(y * width + right) * 4].chunks_exact(4).map(luma).sum::<u32>();
+            }
+            light.push(sum as f32 / ((bottom - top) * (right - left)) as f32);
+        }
+    }
+    light
+}
+
+// A pixel's brightness, 0..255.
+fn luma(p: &[u8]) -> u32 {
+    (u32::from(p[0]) * 54 + u32::from(p[1]) * 183 + u32::from(p[2]) * 19) >> 8
+}
+
+impl SmallLight {
+    // The middle brightness (a card's background) and how far the picture is from it in all.
+    fn spread(&self) -> f32 {
+        let mut sorted = self.light.clone();
+        let middle = sorted.len() / 2;
+        let (_, median, _) = sorted.select_nth_unstable_by(middle, f32::total_cmp);
+        let median = *median;
+        self.light.iter().map(|v| (v - median).abs()).sum()
+    }
+
+    // How much edge there is in each block of 4 x 4 (noise left out): a small movement stays in its block.
+    fn edges(&self) -> Vec<f32> {
+        let (across, down) = ((SMALL - 1) / 4, (self.rows - 1).div_ceil(4));
+        let mut blocks = vec![0f32; across * down];
+        for y in 0..self.rows - 1 {
+            for x in 0..across * 4 {
+                let at = y * SMALL + x;
+                let edge = (self.light[at] - self.light[at + 1]).abs() + (self.light[at] - self.light[at + SMALL]).abs();
+                blocks[y / 4 * across + x / 4] += (edge - 3.0).max(0.0) / 16.0;
+            }
+        }
+        blocks
+    }
+}
+
+// How different two pictures are, 0..1: `light` and `edges` out of the most they could be (`all_light`, `all_edges`),
+// which is what both pictures hold, not white. So a cut between two dark cards counts as much as one between two
+// bright shots.
+#[derive(Clone, Copy)]
+struct Change {
+    light: f32,
+    all_light: f32,
+    edges: f32,
+    all_edges: f32,
+}
+
+impl Change {
+    fn between(a: &Look, b: &Look) -> Change {
+        let light = a.small.light.iter().zip(&b.small.light).map(|(a, b)| (a - b).abs()).sum();
+        let (mut edges, mut all_edges) = (0.0, 0.05 * a.edges.len() as f32);
+        for (a, b) in a.edges.iter().zip(&b.edges) {
+            edges += (a - b).abs();
+            all_edges += a.max(*b);
+        }
+        Change { light, all_light: a.spread + b.spread + 0.6 * a.small.light.len() as f32, edges, all_edges }
+    }
+
+    fn size(&self) -> f32 {
+        self.size_in(self)
+    }
+
+    // This change, measured against what another change's pictures hold.
+    fn size_in(&self, other: &Change) -> f32 {
+        ((self.light / self.all_light.max(other.all_light)).min(1.0) + self.edges / self.all_edges.max(other.all_edges)) / 2.0
+    }
+}
+
+// A frame as the cut meter sees it.
+struct Look {
+    small: SmallLight,
+    spread: f32,
+    edges: Vec<f32>,
+}
+
+// Finds cuts, frame by frame. A cut is a picture that is suddenly another one: it stands out from the frames around it,
+// so fast movement and a caption that changes are not cuts. A short transition (a flash, a whip) changes many frames in
+// a row: it counts when the pictures before and after it differ.
+#[derive(Default)]
+struct CutMeter {
+    recent: std::collections::VecDeque<Look>, // the last 4 frames
+    changes: Vec<Change>,                     // how each frame differs from the one before it
+    busy: Option<(usize, Look)>,              // frames that change a lot in a row: the first, and the picture before it
+    transitions: Vec<(usize, usize, f64)>,    // the first and last frame of short transitions, and how different the pictures around them are
+}
+
+impl CutMeter {
+    const BUSY: f32 = 0.15; // a frame that changes more than this is part of a transition (or of fast movement)
+    const LONGEST: usize = 24; // frames of a transition: longer is a scene that moves
+
+    fn add(&mut self, small: SmallLight) {
+        let now = Look { spread: small.spread(), edges: small.edges(), small };
+        if let Some(last) = self.recent.back() {
+            let change = Change::between(last, &now);
+            let frame = self.changes.len() + 1;
+            self.changes.push(change);
+            if self.busy.is_none() && change.size() > Self::BUSY {
+                self.busy = self.recent.pop_back().map(|before| (frame, before));
+            }
+            // Three calm frames: whatever it was is over.
+            let calm = self.changes.len() >= 3 && self.changes[self.changes.len() - 3..].iter().all(|c| c.size() <= Self::BUSY);
+            if calm && let Some((first, before)) = self.busy.take() {
+                let end = frame - 3;
+                let fierce = self.changes[first - 1..end].iter().any(|c| c.size() > 0.6); // text that fades in is not
+                if fierce && end > first && end - first < Self::LONGEST {
+                    self.transitions.push((first, end, f64::from(Change::between(&before, &now).size())));
+                }
+            }
+        }
+        self.recent.push_back(now);
+        if self.recent.len() > 4 {
+            self.recent.pop_front();
+        }
+    }
+
+    // How suddenly the picture becomes another one at a frame (counted from 0): about 0 inside a shot, up to 1 at a cut.
+    fn suddenness(&self, frame: usize) -> f64 {
+        let Some(step) = frame.checked_sub(1).filter(|step| *step < self.changes.len()) else { return 0.0 };
+        let change = &self.changes[step];
+        let around = (step.saturating_sub(2)..(step + 3).min(self.changes.len())).filter(|n| *n != step).map(|n| self.changes[n].size_in(change)).fold(0f32, f32::max);
+        f64::from((change.size() - around).max(0.0))
+    }
+
+    // The first frame of every new shot. 1.35: puts the usual threshold, 0.3, where it finds the most cuts and the
+    // fewest false ones.
+    fn cuts(&self, threshold: f64) -> Vec<usize> {
+        let mut cuts: Vec<usize> = (1..=self.changes.len()).filter(|frame| self.suddenness(*frame) * 1.35 >= threshold).collect();
+        for (first, last, change) in &self.transitions {
+            if change * 1.35 >= threshold * 2.0 && !cuts.iter().any(|cut| (*first..=*last + 1).contains(cut)) {
+                cuts.push((first + last) / 2);
+            }
+        }
+        cuts.sort_unstable();
+        cuts
+    }
 }
 
 /// How different two pictures are.
@@ -563,19 +737,16 @@ fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<(Vec
         }
     }
     require_model("vision")?;
-    let model = onnx_model("vision", "onnx/vision_model.onnx")?;
     let mut vectors: Vec<Vec<f32>> = vec![Vec::new(); pictures.len()];
     let mut failed = Vec::new();
     for (b, batch) in pictures.chunks(16).enumerate() {
-        // SigLIP looks at 224x224 pictures (bilinear), values -1..1.
         let mut data = Vec::new();
         let mut read = Vec::new(); // the numbers of the pictures in this batch that could be read
         for (k, picture) in batch.iter().enumerate() {
             let n = b * 16 + k;
             match open_picture(picture) {
                 Ok(picture) => {
-                    let small = resample(&rgb_from(picture.as_raw()), picture.width(), picture.height(), 224, 224, false);
-                    data.extend(planes(&small, [0.5; 3], [0.5; 3]));
+                    data.extend(vision_input(&picture));
                     read.push(n);
                 }
                 Err(error) => failed.push((n, error.to_string().lines().next().unwrap_or("").to_string())),
@@ -584,12 +755,8 @@ fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<(Vec
         if read.is_empty() {
             continue;
         }
-        let mut session = lock(&model);
-        let outputs = session.run(ort::inputs!["pixel_values" => Tensor::from_array(([read.len(), 3, 224, 224], data))?])?;
-        let (shape, pooled) = output_numbers(&outputs, "pooler_output")?;
-        let size = shape[1];
-        for (k, n) in read.into_iter().enumerate() {
-            vectors[n] = unit(&pooled[k * size..(k + 1) * size]);
+        for (vector, n) in vision_run(data)?.into_iter().zip(read) {
+            vectors[n] = vector;
         }
     }
     if let Some(cache) = cache_file
@@ -600,6 +767,28 @@ fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<(Vec
         fs::write(cache, json_text(&json!({ "names": names, "size": first.len(), "vectors": BASE64_STANDARD.encode(&bytes) })))?;
     }
     Ok((vectors, failed))
+}
+
+// SigLIP looks at 224x224 pictures (bilinear), values -1..1.
+fn vision_input(picture: &RgbaImage) -> Vec<f32> {
+    planes(&resample(&rgb_from(picture.as_raw()), picture.width(), picture.height(), 224, 224, false), [0.5; 3], [0.5; 3])
+}
+
+fn vision_run(inputs: Vec<f32>) -> Result<Vec<Vec<f32>>> {
+    let model = onnx_model("vision", "onnx/vision_model.onnx")?;
+    let mut session = lock(&model);
+    let outputs = session.run(ort::inputs!["pixel_values" => Tensor::from_array(([inputs.len() / (3 * 224 * 224), 3, 224, 224], inputs))?])?;
+    let (shape, pooled) = output_numbers(&outputs, "pooler_output")?;
+    Ok(pooled.chunks(shape[1]).map(unit).collect())
+}
+
+// The SigLIP vectors of pictures in memory.
+fn vision_vectors(pictures: &[&RgbaImage]) -> Result<Vec<Vec<f32>>> {
+    let mut vectors = Vec::new();
+    for batch in pictures.chunks(16) {
+        vectors.extend(vision_run(batch.iter().flat_map(|p| vision_input(p)).collect())?);
+    }
+    Ok(vectors)
 }
 
 /// The SigLIP vector of a description. SigLIP 2 was trained on lowercase text padded to 64 tokens.
@@ -1538,7 +1727,6 @@ pub fn same_picture(a: &[u8], b: &[u8], width: u32, height: u32) -> bool {
     if a.len() != b.len() || a.len() != width * height * 4 {
         return false;
     }
-    let luma = |p: &[u8]| (u32::from(p[0]) * 54 + u32::from(p[1]) * 183 + u32::from(p[2]) * 19) >> 8;
     for top in (0..height).step_by(BLOCK) {
         for left in (0..width).step_by(BLOCK) {
             let (mut sum, mut count) = (0u32, 0u32);
@@ -1957,6 +2145,1240 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
     answer(out)
 }
 
+// ---------- Review: what is wrong with a film, or with one take ----------
+// Faults are measured, each with its shot, its time, the evidence and a fix. They never add up to "passed": `unseen`
+// says what joEdit cannot judge. P0: do not deliver. P1: should be fixed. P2: a note.
+
+/// What a reviewer is told about each shot of a film: when it is, what a stranger should see in it (`see`), for how
+/// many seconds it is meant to stand still or silent (`hold`), and its words on screen (`text`, one text per line).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewShot {
+    pub id: String,
+    pub start: f64,
+    pub end: f64,
+    pub see: String,
+    pub hold: Option<f64>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Fault {
+    code: &'static str,
+    level: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shot: Option<String>,
+    at: [f64; 2], // seconds, from and to
+    evidence: String,
+    fix: String,
+}
+
+fn fault(code: &'static str, level: &'static str, shot: Option<&ReviewShot>, at: [f64; 2], evidence: String, fix: &str) -> Fault {
+    Fault { code, level, shot: shot.map(|s| s.id.clone()), at: at.map(round), evidence, fix: fix.into() }
+}
+
+const DEAD_TIME: f64 = 3.0; // seconds with nothing changing that a shot may have without a `hold`
+const SMALLEST_TEXT: f64 = 0.026; // of the frame's short side: about 10 px on a phone
+const BLACK: u8 = 16; // the brightest spot of a black picture (0..255)
+
+// One frame, as the review remembers it.
+struct ReelFrame {
+    cells: Vec<u8>, // its brightness, SMALL wide
+    color: [f64; 3], // its middle red, green and blue: a tint moves them, one red thing does not
+    sharp: f64, // fine detail, compared with the picture's contrast
+}
+
+impl ReelFrame {
+    // The average change of brightness (0..255) from another frame.
+    fn change(&self, other: &ReelFrame) -> f64 {
+        self.cells.iter().zip(&other.cells).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / self.cells.len() as f64
+    }
+
+    // The same picture to a viewer: under 0.2% of it changed (noise and compression do less).
+    fn same(&self, other: &ReelFrame) -> bool {
+        self.cells.iter().zip(&other.cells).filter(|(a, b)| a.abs_diff(**b) > 2).count() * 500 <= self.cells.len()
+    }
+
+    // The brightness that only `share` of the picture is above.
+    fn bright(&self, share: f64) -> u8 {
+        let mut cells = self.cells.clone();
+        let at = ((cells.len() - 1) as f64 * (1.0 - share)) as usize;
+        *cells.select_nth_unstable(at).1
+    }
+
+    fn black(&self) -> bool {
+        self.cells.iter().all(|c| *c < BLACK)
+    }
+
+    // One flat tone: nothing to see.
+    fn flat(&self) -> bool {
+        self.bright(0.002).abs_diff(self.bright(0.998)) < 8
+    }
+}
+
+// Words on screen, followed through their shot: the place they were read, in half-size reel pixels.
+struct Followed {
+    from: usize, // frames
+    to: usize,
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+    picture: Vec<f32>,
+    shift: (i32, i32),
+    seen: Vec<usize>, // the frames that show it
+}
+
+impl Followed {
+    // The part of a frame `shift` away from where the words were read (outside the frame: None).
+    fn part(&self, light: &[f32], columns: usize, rows: usize, shift: (i32, i32)) -> Option<Vec<f32>> {
+        let left = usize::try_from(self.left as i32 + shift.0).ok()?;
+        let top = usize::try_from(self.top as i32 + shift.1).ok()?;
+        if left + self.width > columns || top + self.height > rows {
+            return None;
+        }
+        Some((top..top + self.height).flat_map(|y| &light[y * columns + left..y * columns + left + self.width]).copied().collect())
+    }
+
+    // Look for the words in a frame: where they were last, then up to 8 pixels around.
+    fn look(&mut self, frame: usize, light: &[f32], columns: usize, rows: usize) {
+        if !(self.from..self.to).contains(&frame) {
+            return;
+        }
+        let close = |shift| self.part(light, columns, rows, shift).is_some_and(|part| alike(&self.picture, &part) > 0.5);
+        let around = || (-8..=8).flat_map(|y| (-8..=8).map(move |x| (x, y)));
+        if let Some(shift) = std::iter::once(self.shift).chain(around()).find(|shift| close(*shift)) {
+            self.shift = shift;
+            self.seen.push(frame);
+        }
+    }
+
+    // How many frames in a row show the words around `frame` (3 missed ones are a flicker of the measurement).
+    fn run_at(&self, frame: usize) -> (usize, usize) {
+        let runs = self.seen.chunk_by(|a, b| b - a <= 4).map(|run| (run[0], run[run.len() - 1] + 1));
+        runs.min_by_key(|(from, to)| if (*from..*to).contains(&frame) { 0 } else { from.abs_diff(frame).min(to.abs_diff(frame)) }).unwrap_or((frame, frame))
+    }
+}
+
+// How alike two small pictures are, -1..1 (their correlation); 0 when the second has under 60% of the first's contrast
+// (words that are still fading in).
+fn alike(a: &[f32], b: &[f32]) -> f32 {
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+    let (ma, mb) = (mean(a), mean(b));
+    let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+    for (a, b) in a.iter().zip(b) {
+        ab += (a - ma) * (b - mb);
+        aa += (a - ma).powi(2);
+        bb += (b - mb).powi(2);
+    }
+    if bb < 0.36 * aa || aa == 0.0 { 0.0 } else { ab / (aa * bb).sqrt() }
+}
+
+// A video read once from start to end, small: everything the review measures about the picture.
+struct Reel {
+    fps: f64,
+    width: u32,
+    height: u32,
+    frames: Vec<ReelFrame>,
+    meter: CutMeter,
+    kept: HashMap<usize, RgbaImage>,
+}
+
+// The size a reel is read at: 640 wide, or as wide as a phone for an upright video.
+fn reel_width(details: &video::VideoInfo) -> u32 {
+    frame_width(details, if details.width > details.height { 640 } else { 390 })
+}
+
+impl Reel {
+    // keep: the frames to keep as pictures, and how wide.
+    fn read(input: &str, details: &video::VideoInfo, fps: Option<f64>, keep: &HashMap<usize, u32>, followed: &mut [Followed]) -> Result<Reel> {
+        let mut reader = read_frames(input, &FrameOptions { fps, width: Some(reel_width(details)), ..Default::default() })?;
+        let mut reel = Reel { fps: reader.fps, width: reader.width, height: reader.height, frames: Vec::new(), meter: CutMeter::default(), kept: HashMap::new() };
+        let (width, height) = (reader.width as usize, reader.height as usize);
+        let mut pixels = Vec::new();
+        while reader.read_into(&mut pixels)?.is_some() {
+            let frame = reel.frames.len();
+            let small = small_light(&pixels, width, height);
+            reel.frames.push(ReelFrame {
+                cells: small.light.iter().map(|v| v.round() as u8).collect(),
+                color: middle_color(&pixels),
+                sharp: sharpness(&pixels, width, height),
+            });
+            reel.meter.add(small);
+            if followed.iter().any(|f| (f.from..f.to).contains(&frame)) {
+                let light = light_of(&pixels, width, height, width / 2, height / 2);
+                followed.iter_mut().for_each(|f| f.look(frame, &light, width / 2, height / 2));
+            }
+            if let Some(wide) = keep.get(&frame) {
+                let picture = RgbaImage::from_raw(reel.width, reel.height, pixels.clone()).context("Wrong frame size.")?;
+                reel.kept.insert(frame, resize_width(&picture, *wide));
+            }
+        }
+        if reel.frames.is_empty() {
+            bail!("\"{input}\" has no frame that can be read.");
+        }
+        Ok(reel)
+    }
+
+    fn length(&self) -> f64 {
+        self.frames.len() as f64 / self.fps
+    }
+
+    fn time(&self, frame: usize) -> f64 {
+        frame as f64 / self.fps
+    }
+
+    fn frame(&self, time: f64) -> usize {
+        ((time * self.fps).round().max(0.0) as usize).min(self.frames.len())
+    }
+
+    // Stretches of frames in a row (from, to) for which `test` is true.
+    fn runs(&self, from: usize, to: usize, test: impl Fn(&ReelFrame) -> bool) -> Vec<(usize, usize)> {
+        stretches(from, to.min(self.frames.len()), |n| test(&self.frames[n]))
+    }
+
+    // Stretches where the picture stays the same as at the stretch's start (a slow move soon differs from it).
+    fn still(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let to = to.min(self.frames.len());
+        let (mut runs, mut start) = (Vec::new(), from);
+        for frame in from + 1..=to {
+            if frame == to || !self.frames[start].same(&self.frames[frame]) {
+                runs.push((start, frame));
+                start = frame;
+            }
+        }
+        runs
+    }
+
+    // Where footage stops dead: the whole picture moves for 0.8 s or more, and from one frame to the next nothing does. An animation that
+    // lands slows down first, and only a part of it moves.
+    fn stops(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        let to = to.min(self.frames.len());
+        let change = |n: usize| self.frames[n].change(&self.frames[n - 1]);
+        let (before, long) = ((self.fps * 0.4).ceil() as usize, (self.fps * 0.8).ceil() as usize);
+        (from + 1..to).collect::<Vec<_>>().chunk_by(|a, b| (change(*a) < 0.06) == (change(*b) < 0.06)).filter(|run| change(run[0]) < 0.06).map(|run| (run[0], run[run.len() - 1] + 1)).find(|(start, end)| {
+            // Footage was moving all the time; something that happened quickly and is over was not.
+            if *start < from + 1 + long || self.time(end - start) < 0.5 || (start - long..*start).filter(|n| change(*n) < 0.06).count() * 10 > long {
+                return false;
+            }
+            let moving: Vec<f64> = (start - before..*start).map(change).collect();
+            let usual = moving.iter().sum::<f64>() / before as f64;
+            let last = moving.iter().rev().take(3).sum::<f64>() / 3.0;
+            let (a, b) = (&self.frames[start - before], &self.frames[*start]);
+            let part = a.cells.iter().zip(&b.cells).filter(|(a, b)| a.abs_diff(**b) > 2).count() as f64 / a.cells.len() as f64;
+            usual > 0.35 && last > 0.6 * usual && part > 0.3
+        })
+    }
+
+    // 1 to 3 frames of another picture between two cuts: a stray frame. A flash (one bright tone) and a fast blend are not.
+    fn strays(&self) -> Vec<(usize, usize)> {
+        let change = |frame: usize| self.meter.changes.get(frame.wrapping_sub(1)).map_or(0.0, |c| f64::from(c.size()));
+        let mut found = Vec::new();
+        for start in 1..self.frames.len() {
+            for end in start + 1..=(start + 3).min(self.frames.len() - 1) {
+                let calm = |frames: std::ops::Range<usize>| frames.into_iter().all(|f| change(f) < 0.12);
+                if change(start) < 0.3 || change(end) < 0.3 || !calm(start.saturating_sub(4)..start) || !calm(start + 1..end) || !calm(end + 1..end + 5) {
+                    continue;
+                }
+                let (before, stray, after) = (&self.frames[start - 1], &self.frames[start], &self.frames[end]);
+                // A flash: one bright tone, or the same picture under white.
+                let light = |f: &ReelFrame| f.cells.iter().map(|c| f32::from(*c)).collect::<Vec<_>>();
+                let (now, was) = (light(stray), light(before));
+                let washed = now.iter().sum::<f32>() > was.iter().sum::<f32>() && alike(&now, &was) > 0.9;
+                let flash = washed || (stray.flat() && stray.bright(0.5) > 60);
+                // A blend sits between its neighbours everywhere.
+                let between = stray.cells.iter().zip(before.cells.iter().zip(&after.cells)).filter(|(s, (a, b))| (**s as i32) >= **a.min(b) as i32 - 6 && (**s as i32) <= **a.max(b) as i32 + 6).count();
+                if !flash && between * 10 < stray.cells.len() * 9 {
+                    found.push((start, end));
+                }
+            }
+        }
+        found
+    }
+
+    // A stretch where the light goes up and down 4 times a second or more: in the whole picture, or in a part of it.
+    fn flicker(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        let to = to.min(self.frames.len());
+        let rows = self.frames[0].cells.len() / SMALL;
+        // The light of the whole picture, then of 9 parts (3 x 3).
+        for part in 0..10 {
+            let (columns, lines) = if part == 0 { (0..SMALL, 0..rows) } else { let (x, y) = ((part - 1) % 3, (part - 1) / 3); (x * SMALL / 3..(x + 1) * SMALL / 3, y * rows / 3..(y + 1) * rows / 3) };
+            let light = |frame: usize| lines.clone().map(|y| columns.clone().map(|x| u32::from(self.frames[frame].cells[y * SMALL + x])).sum::<u32>()).sum::<u32>() as f64 / (columns.len() * lines.len()).max(1) as f64;
+            let (swing, least) = if part == 0 { (2.5, 0.75) } else { (7.0, 0.85) };
+            // The turning points: where the light went `swing` one way, then `swing` back.
+            let (mut turns, mut up, mut most, mut at) = (Vec::new(), None, 0.0, from);
+            for frame in from..to {
+                let now = light(frame);
+                if frame == from {
+                    most = now;
+                }
+                match up {
+                    Some(true) if now > most => (most, at) = (now, frame),
+                    Some(false) if now < most => (most, at) = (now, frame),
+                    _ if (now - most).abs() >= swing => {
+                        if up.is_some() {
+                            turns.push(at);
+                        }
+                        (up, most, at) = (Some(now > most), now, frame);
+                    }
+                    _ => {}
+                }
+            }
+            // Light that flickers changes everywhere at once; something that moves makes some spots brighter and others darker.
+            let together = |a: usize, b: usize| {
+                let (mut brighter, mut darker) = (0, 0);
+                for cell in lines.clone().flat_map(|y| columns.clone().map(move |x| y * SMALL + x)) {
+                    match self.frames[b].cells[cell].cmp(&self.frames[a].cells[cell]) {
+                        std::cmp::Ordering::Greater => brighter += 1,
+                        std::cmp::Ordering::Less => darker += 1,
+                        std::cmp::Ordering::Equal => {}
+                    }
+                }
+                brighter.max(darker) as f64 / (columns.len() * lines.len()) as f64
+            };
+            let second = self.fps.ceil() as usize;
+            if let Some(eight) = turns.windows(8).find(|t| t[7] - t[0] <= second && t.windows(2).all(|pair| together(pair[0], pair[1]) > least)) {
+                let last = turns.iter().rev().find(|t| **t >= eight[7]).copied().unwrap_or(eight[7]);
+                return Some((eight[0], last));
+            }
+        }
+        None
+    }
+}
+
+// The middle red, green and blue of a picture, each by itself (0..255).
+fn middle_color(rgba: &[u8]) -> [f64; 3] {
+    let mut counts = [[0u32; 256]; 3];
+    for p in rgba.chunks_exact(4 * 4) {
+        (0..3).for_each(|c| counts[c][usize::from(p[c])] += 1);
+    }
+    let half = (rgba.len() / 32) as u32;
+    counts.map(|count| {
+        let mut sum = 0;
+        count.iter().position(|n| { sum += n; sum > half }).unwrap_or(0) as f64
+    })
+}
+
+// Fine detail (what a blur takes away), compared with the picture's contrast.
+fn sharpness(rgba: &[u8], width: usize, height: usize) -> f64 {
+    let light = |x: usize, y: usize| luma(&rgba[(y * width + x) * 4..]) as i32;
+    let spots = || (1..height.saturating_sub(1)).step_by(2).flat_map(|y| (1..width.saturating_sub(1)).step_by(2).map(move |x| (x, y)));
+    let count = spots().count().max(1) as i64;
+    let middle = (spots().map(|(x, y)| i64::from(light(x, y))).sum::<i64>() / count) as i32;
+    let (mut detail, mut contrast) = (0i64, 0i64);
+    for (x, y) in spots() {
+        let here = light(x, y);
+        detail += i64::from((4 * here - light(x - 1, y) - light(x + 1, y) - light(x, y - 1) - light(x, y + 1)).abs());
+        contrast += i64::from((here - middle).abs());
+    }
+    detail as f64 / (contrast + 2 * count) as f64
+}
+
+// A color as CIE Lab: lightness 0..100, green-red, blue-yellow.
+fn lab(color: [f64; 3]) -> [f64; 3] {
+    let [r, g, b] = color.map(|v| ((v / 255.0 + 0.055) / 1.055).powf(2.4));
+    let f = |v: f64| if v > 0.008856 { v.cbrt() } else { 7.787 * v + 16.0 / 116.0 };
+    let (x, y, z) = (f((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.9505), f(0.2126 * r + 0.7152 * g + 0.0722 * b), f((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.089));
+    [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+}
+
+// ---------- Review: words on screen ----------
+
+// The words of a text, plain: "Hear what matters." → hear, what, matters.
+fn plain_words(text: &str) -> Vec<String> {
+    text.to_lowercase().replace('’', "'").split(|c: char| !c.is_alphanumeric() && c != '\'').map(|w| w.replace('\'', "")).filter(|w| !w.is_empty()).collect()
+}
+
+fn same_word(a: &str, b: &str) -> bool {
+    strsim::normalized_levenshtein(a, b) >= 0.75
+}
+
+// How much of a planned text was read (0..1), and the lines that hold it. A line belongs when half its words are the
+// plan's, so a caption that shares "the" with it does not.
+fn find_text<'a>(wanted: &[String], lines: &'a [TextLine]) -> (f64, Vec<&'a TextLine>) {
+    let mine: Vec<(&TextLine, Vec<String>)> = lines
+        .iter()
+        .map(|line| (line, plain_words(&line.text)))
+        .filter(|(_, words)| !words.is_empty() && words.iter().filter(|w| wanted.iter().any(|p| same_word(w, p))).count() * 2 >= words.len())
+        .collect();
+    let read = wanted.iter().filter(|p| mine.iter().any(|(_, words)| words.iter().any(|w| same_word(w, p)))).count() as f64 / wanted.len().max(1) as f64;
+    // Letters set wide apart are read as one word, or as many.
+    let joined = wanted.concat();
+    if read < 1.0
+        && let Some((close, line)) = lines.iter().map(|l| (strsim::normalized_levenshtein(&plain_words(&l.text).concat(), &joined), l)).max_by(|a, b| a.0.total_cmp(&b.0))
+        && close > read.max(0.7)
+    {
+        return (close, vec![line]);
+    }
+    (read, mine.into_iter().map(|(line, _)| line).collect())
+}
+
+// The contrast of the words in a box (WCAG, 1..21): the box's pixels fall into two groups, the letters and what is
+// behind them.
+fn text_contrast(frame: &Frame, line: &TextLine) -> f64 {
+    let (left, top) = (line.x.max(0.0) as u32, line.y.max(0.0) as u32);
+    let (right, bottom) = (((line.x + line.width) as u32).min(frame.width), ((line.y + line.height) as u32).min(frame.height));
+    let mut light: Vec<u8> = (top..bottom).flat_map(|y| (left..right).map(move |x| luma(&frame.pixels[((y * frame.width + x) * 4) as usize..]) as u8)).collect();
+    if light.len() < 16 {
+        return 21.0;
+    }
+    light.sort_unstable();
+    // Where the two groups part (Otsu: the split that leaves each group most alike).
+    let mut sums = vec![0f64];
+    light.iter().for_each(|v| sums.push(sums[sums.len() - 1] + f64::from(*v)));
+    let (count, all) = (light.len(), sums[light.len()]);
+    let apart = |n: usize| (sums[n] / n as f64 - (all - sums[n]) / (count - n) as f64).powi(2) * n as f64 * (count - n) as f64;
+    let split = (1..count).max_by(|a, b| apart(*a).total_cmp(&apart(*b))).unwrap_or(1);
+    // Thin letters are mostly soft edge: their own tone is the far end of their group.
+    let (dark, bright) = if split < count - split { (light[split / 5], light[(split + count) / 2]) } else { (light[split / 2], light[count - 1 - (count - split) / 5]) };
+    let linear = |v: u8| ((f64::from(v) / 255.0 + 0.055) / 1.055).powf(2.4);
+    (linear(bright) + 0.05) / (linear(dark) + 0.05)
+}
+
+// A planned text of a shot, as it was read.
+struct ReadText {
+    shot: usize,
+    words: String,
+    time: f64,
+    read: f64, // the part of its words that was read
+    said: String,
+    size: f64, // its smallest line, as a part of the frame's short side
+    contrast: f64,
+    area: [f64; 4], // left, top, right, bottom, as parts of the frame
+    followed: Option<Followed>,
+}
+
+// The part of the picture a phone app leaves free on an upright video: left, top, right, bottom.
+const PHONE_SAFE: [f64; 4] = [0.05, 0.07, 0.94, 0.82];
+
+// Read the planned words in the middle of each shot. Words that are not there yet (or gone) are looked for at more
+// moments before they are called missing.
+fn read_texts(input: &str, details: &video::VideoInfo, shots: &[ReviewShot], clear: &[[f64; 2]], fps: f64) -> Result<Vec<ReadText>> {
+    let mut texts: Vec<ReadText> = Vec::new();
+    for (n, shot) in shots.iter().enumerate() {
+        for words in shot.text.iter().flat_map(|t| t.lines()).map(str::trim).filter(|t| looks_like_text(t)) {
+            texts.push(ReadText { shot: n, words: words.into(), time: 0.0, read: 0.0, said: String::new(), size: 1.0, contrast: 21.0, area: [0.5; 4], followed: None });
+        }
+    }
+    let width = frame_width(details, details.width.min(1280));
+    let columns = (reel_width(details) / 2) as usize;
+    for part in [0.5, 0.8, 0.3, 0.65, 0.92, 0.15] {
+        let mut waiting: Vec<usize> = texts.iter().filter(|t| t.read < 0.9).map(|t| t.shot).collect();
+        waiting.dedup();
+        let times: Vec<f64> = waiting.iter().map(|n| clear[*n][0] + (clear[*n][1] - clear[*n][0]) * part).collect();
+        for ((frame, time), shot) in grab_frames(input, &times, width)?.into_iter().zip(times).zip(waiting) {
+            let Some(frame) = frame else { continue };
+            let lines = read_lines(&rgb_from(&frame.pixels), frame.width, frame.height)?;
+            for text in texts.iter_mut().filter(|t| t.shot == shot && t.read < 0.9) {
+                let (read, mine) = find_text(&plain_words(&text.words), &lines);
+                if read <= text.read {
+                    continue;
+                }
+                let (w, h) = (f64::from(frame.width), f64::from(frame.height));
+                let most = |f: fn(&TextLine) -> f64, pick: fn(f64, f64) -> f64| mine.iter().map(|l| f(l)).reduce(pick).unwrap_or(0.0);
+                let area = [most(|l| l.x, f64::min) / w, most(|l| l.y, f64::min) / h, most(|l| l.x + l.width, f64::max) / w, most(|l| l.y + l.height, f64::max) / h].map(|v| v.clamp(0.0, 1.0));
+                *text = ReadText {
+                    time,
+                    read,
+                    said: mine.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" "),
+                    size: most(|l| l.height, f64::min) / w.min(h),
+                    contrast: mine.iter().map(|l| text_contrast(&frame, l)).fold(21.0, f64::min),
+                    area,
+                    followed: None,
+                    words: std::mem::take(&mut text.words),
+                    shot,
+                };
+                // Followed through the shot at the size the reel is read.
+                let rows = (js_round(f64::from(columns as u32 * 2) * h / w / 2.0)) as usize;
+                let light = light_of(&frame.pixels, frame.width as usize, frame.height as usize, columns, rows);
+                let (left, top) = ((area[0] * columns as f64) as usize, (area[1] * rows as f64) as usize);
+                let mut followed = Followed {
+                    from: (shots[shot].start * fps).round() as usize,
+                    to: (shots[shot].end * fps).round() as usize,
+                    left,
+                    top,
+                    width: ((area[2] * columns as f64).ceil() as usize).min(columns) - left,
+                    height: ((area[3] * rows as f64).ceil() as usize).min(rows) - top,
+                    picture: Vec::new(),
+                    shift: (0, 0),
+                    seen: Vec::new(),
+                };
+                followed.picture = followed.part(&light, columns, rows, (0, 0)).unwrap_or_default();
+                text.followed = Some(followed);
+            }
+        }
+    }
+    Ok(texts)
+}
+
+fn text_faults(reel: &Reel, shots: &[ReviewShot], texts: &[ReadText], upright: bool) -> Vec<Fault> {
+    let mut faults = Vec::new();
+    for (n, text) in texts.iter().enumerate() {
+        let shot = &shots[text.shot];
+        let words = &text.words;
+        let whole = [shot.start, shot.end];
+        if text.read < 0.5 {
+            faults.push(fault("text-missing", "P1", Some(shot), whole, format!("\"{words}\" could not be read at any of 6 moments"), "look at the shot: put the text above the picture, make it bigger, or give it more contrast"));
+            continue;
+        }
+        let run = text.followed.as_ref().map(|f| f.run_at(reel.frame(text.time))).unwrap_or((0, 0));
+        let at = [reel.time(run.0), reel.time(run.1)];
+        if text.read < 0.8 {
+            faults.push(fault("text-wrong", "P1", Some(shot), at, format!("\"{words}\" reads as \"{}\"", text.said), "look at it: letters drawn by a picture model must be replaced by real text, and covered letters moved"));
+        }
+        // The box around a line is about 1.2 times the size of its letters.
+        let size = text.size / 1.2;
+        if size < SMALLEST_TEXT {
+            faults.push(fault("text-small", "P1", Some(shot), at, format!("\"{words}\" is {}% of the short side: about {} px high on a phone", round_to(size * 100.0, 1), js_round(size * 390.0)), "make it at least 2.6% of the short side, with fewer words if it does not fit"));
+        }
+        let least = if size < 0.05 { 4.5 } else { 3.0 };
+        if text.contrast < least {
+            let level = if text.contrast < 3.0 { "P1" } else { "P2" };
+            faults.push(fault("text-contrast", level, Some(shot), at, format!("\"{words}\" has a contrast of {}:1 with what is behind it ({least}:1 is readable)", round_to(text.contrast, 1)), "use a lighter or darker color, or put a shade behind it"));
+        }
+        let [left, top, right, bottom] = text.area;
+        if left <= 0.004 || top <= 0.004 || right >= 0.996 || bottom >= 0.996 {
+            faults.push(fault("text-cut-off", "P1", Some(shot), at, format!("\"{words}\" runs off the edge of the frame"), "make it smaller, break it into two lines, or move it in"));
+        } else if upright && (left < PHONE_SAFE[0] || top < PHONE_SAFE[1] || right > PHONE_SAFE[2] || bottom > PHONE_SAFE[3]) {
+            let side = if bottom > PHONE_SAFE[3] { "the caption and the account name" } else if top < PHONE_SAFE[1] { "the app's top bar" } else { "the app's buttons or the screen's edge" };
+            faults.push(fault("text-unsafe", "P1", Some(shot), at, format!("\"{words}\" is where {side} cover it on a phone"), "keep words between 7% and 82% of the height, and 6% off the sides"));
+        }
+        // Reading time: half a second, and 0.3 s a word.
+        let (shown, needed) = (at[1] - at[0], 0.5 + 0.3 * words.split_whitespace().count() as f64);
+        let last = n == texts.len() - 1 && shot.end > reel.length() - 0.5;
+        if shown < 0.85 * needed {
+            let level = if shown < 0.5 * needed { "P0" } else { "P1" };
+            faults.push(fault("text-too-fast", level, Some(shot), at, format!("\"{words}\" can be read for {} s and needs {} s", round_to(shown, 1), round_to(needed, 1)), "show it longer, or say it in fewer words"));
+        } else if last && shown < 1.9 {
+            faults.push(fault("last-text-short", "P1", Some(shot), at, format!("the film's last words can be read for {} s", round_to(shown, 1)), "hold the last words for 2 s or more"));
+        }
+    }
+    faults
+}
+
+// ---------- Review: the sound ----------
+
+const STEP: usize = sound::RATE as usize / 50; // the sound is measured every 20 ms
+
+// What the review measures in a film's sound: levels in dB every 20 ms.
+struct Heard {
+    level: Vec<f64>,
+    speech: Vec<f64>,        // only where speech is: 300 to 4000 Hz
+    loud: Vec<f64>,          // LUFS over the last 0.4 s, every 0.1 s
+    hits: Vec<(f64, f64)>,   // where a sound starts, and by how many dB it jumps
+    lufs: f64,
+    peak: f64,
+    words: Vec<listen::Word>,
+}
+
+fn hear_film(input: &str, folder: &str) -> Result<Heard> {
+    let channels = sound::decode(input, 0.0, None)?;
+    let levels = |parts: &[&[f32]]| -> Vec<f64> {
+        let count = parts[0].len().div_ceil(STEP);
+        (0..count)
+            .map(|n| {
+                let power: f64 = parts.iter().map(|c| c[n * STEP..((n + 1) * STEP).min(c.len())].iter().map(|v| f64::from(*v).powi(2)).sum::<f64>()).sum();
+                10.0 * (power / (STEP * parts.len()) as f64).max(1e-10).log10()
+            })
+            .collect()
+    };
+    let level = levels(&[&channels[0], &channels[1]]);
+    let mono: Vec<f32> = channels[0].iter().zip(&channels[1]).map(|(l, r)| (l + r) / 2.0).collect();
+    let low = listen::low_pass(&mono, 300.0, sound::RATE);
+    let speech: Vec<f32> = listen::low_pass(&mono, 4000.0, sound::RATE).iter().zip(&low).map(|(a, b)| a - b).collect();
+    let speech = levels(&[&speech]);
+    let mut meter = ebur128::EbuR128::new(2, sound::RATE, ebur128::Mode::I | ebur128::Mode::M | ebur128::Mode::TRUE_PEAK)?;
+    let mut loud = Vec::new();
+    for (left, right) in channels[0].chunks(STEP * 5).zip(channels[1].chunks(STEP * 5)) {
+        meter.add_frames_planar_f32(&[left, right])?;
+        loud.push(meter.loudness_momentary()?.max(-70.0));
+    }
+    let peak = 20.0 * meter.true_peak(0)?.max(meter.true_peak(1)?).max(1e-5).log10();
+    // A hit: 10 dB louder than anything in the 0.2 s before it.
+    let mut hits: Vec<(f64, f64)> = Vec::new();
+    for n in 1..level.len() {
+        let jump = level[n] - level[n.saturating_sub(10)..n].iter().copied().fold(-100.0, f64::max).max(-60.0);
+        let time = n as f64 * 0.02;
+        if jump >= 10.0 && level[n] > -35.0 && hits.last().is_none_or(|(at, _)| time - at > 0.15) {
+            hits.push((time, jump));
+        }
+    }
+    // The words, when Whisper is installed.
+    let mut words = Vec::new();
+    if is_model_installed("whisper") && level.iter().any(|l| *l > -50.0) {
+        let file = file_in(folder, "words.json");
+        match listen::transcribe(input, &file, "base", "") {
+            Ok(_) => words = listen::transcript_words(&read_json(&file)?, &file)?,
+            Err(error) => warn(&format!("the words were not heard: {error}")),
+        }
+    }
+    let lufs = meter.loudness_global()?;
+    Ok(Heard { level, speech, loud, hits, lufs: if lufs.is_finite() { round_to(lufs, 1) } else { -70.0 }, peak: round_to(peak, 1), words })
+}
+
+fn sound_faults(heard: &Heard, shots: &[ReviewShot], length: f64) -> Vec<Fault> {
+    let mut faults = Vec::new();
+    let whole = [0.0, length];
+    if heard.lufs <= -60.0 {
+        return vec![fault("silent", "P1", None, whole, "the film has no sound to hear".into(), "give it a line, sounds, ambience or music")];
+    }
+    let shot_at = |time: f64| shots.iter().rev().find(|s| s.start <= time + 0.01);
+    if heard.lufs < -17.0 || heard.lufs > -11.0 {
+        let level = if heard.lufs < -20.0 || heard.lufs > -9.0 { "P1" } else { "P2" };
+        faults.push(fault("loudness", level, None, whole, format!("{} LUFS: online video plays at about -14", heard.lufs), if heard.lufs < -14.0 { "turn the mix up" } else { "turn the mix down" }));
+    }
+    if heard.peak > -0.5 {
+        let level = if heard.peak > 0.5 { "P1" } else { "P2" };
+        faults.push(fault("clipping", level, None, whole, format!("the loudest moment is {} dB: above -1 it may crackle once uploaded", heard.peak), "turn down the loudest sound, or master the mix to a peak of -1 dB"));
+    }
+    // Silence. The film may ring out into its last 0.75 s.
+    let quiet: Vec<usize> = (0..heard.level.len()).filter(|n| heard.level[*n] < -55.0).collect();
+    for run in quiet.chunk_by(|a, b| b - a == 1) {
+        let (from, to) = (run[0] as f64 * 0.02, ((run[run.len() - 1] + 1) as f64 * 0.02).min(length));
+        let shot = shot_at(from + 0.05);
+        let meant = shot.and_then(|s| s.hold).map_or(0.0, |hold| hold + 0.1) + if to > length - 0.1 { 0.75 } else { 0.0 };
+        if to - from >= 1.0 && to - from > meant {
+            faults.push(fault("silence", "P1", shot, [from, to], format!("{} s with no sound at all", round_to(to - from, 1)), "give the place ambience, or let a sound run over the cut; a silence that is meant needs a `hold`"));
+        }
+    }
+    // A sound that is still loud on the last frame was cut, not ended.
+    let count = heard.level.len();
+    if count > 60 {
+        let average = |part: &[f64]| 10.0 * (part.iter().map(|l| 10f64.powf(l / 10.0)).sum::<f64>() / part.len() as f64).log10();
+        // The very last 20 ms may be the sound format's own padding.
+        let (end, before) = (average(&heard.level[count - 5..count - 2]), average(&heard.level[count - 60..count - 5]));
+        if end > -32.0 && end > before - 6.0 {
+            faults.push(fault("sound-cut-off", "P1", shots.last(), [length - 0.1, length], format!("the sound is still at {} dB when the film ends", js_round(end)), "let the music end or fade out over the last second"));
+        }
+    }
+    // Speech goes up and down all the time (its level falls 20 dB and more between sounds). What plays under it fills
+    // those gaps: at a fall of 11 dB the voice is about 8 dB above the rest, at 10 dB about 6 dB.
+    for sentence in listen::sentences(&heard.words) {
+        let part = (sentence.start * 50.0) as usize..((sentence.end * 50.0) as usize).min(heard.speech.len());
+        if part.len() < 50 || sentence.text.split_whitespace().count() < 3 {
+            continue;
+        }
+        let mut levels = heard.speech[part].to_vec();
+        levels.sort_by(f64::total_cmp);
+        let fall = levels[levels.len() * 85 / 100] - levels[levels.len() / 10];
+        if fall < 11.0 {
+            let level = if fall < 10.0 { "P1" } else { "P2" };
+            faults.push(fault("voice-buried", level, shot_at((sentence.start + sentence.end) / 2.0), [sentence.start, sentence.end], format!("\"{}\": the sound falls only {} dB between its syllables, so something almost as loud plays under it (a clear voice falls 12 or more)", short(&sentence.text, 40), round_to(fall, 1)), "turn the music down under the voice (duck it), or the voice up"));
+        }
+    }
+    if let Some(word) = heard.words.last().filter(|w| w.end >= length - 0.05 && heard.level.len() > 6 && heard.level[heard.level.len() - 6..heard.level.len() - 2].iter().any(|l| *l > -35.0)) {
+        faults.push(fault("voice-cut", "P1", shots.last(), [word.start, length], format!("the film ends on the word \"{}\"", word.word), "let the last shot run until the line is over"));
+    }
+    faults
+}
+
+// The start of a text, with "..." when it is longer.
+fn short(text: &str, most: usize) -> String {
+    if text.chars().count() <= most { text.into() } else { format!("{}...", text.chars().take(most.saturating_sub(3)).collect::<String>().trim_end()) }
+}
+
+// ---------- Review: the pictures to look at ----------
+
+const PAGE: u32 = 1544; // the widest and highest a review picture is: an agent sees it at its own size
+
+// Boards of tiles, `columns` wide, on as many pages as they need. The first page is <name>.png, then <name>-2.png.
+fn pages(tiles: &[Tile], columns: usize, folder: &str, name: &str, title: &str) -> Result<Vec<String>> {
+    let tall = tiles.iter().map(|t| t.height).max().unwrap_or(1) + 30;
+    let on_page = columns * ((PAGE - 40) / tall).max(1) as usize;
+    let mut files = Vec::new();
+    for (n, page) in tiles.chunks(on_page).enumerate() {
+        let file = file_in(folder, &if n == 0 { format!("{name}.png") } else { format!("{name}-{}.png", n + 1) });
+        let of = if tiles.len() > on_page { format!("   ({} of {})", n + 1, tiles.len().div_ceil(on_page)) } else { String::new() };
+        board(page, columns, &file, Some(&format!("{title}{of}")))?;
+        files.push(file);
+    }
+    Ok(files)
+}
+
+// The frames each review picture shows: (frame, label) for shots.png, cuts.png and phone.png.
+struct Plan {
+    shots: Vec<(usize, String)>,
+    cuts: Vec<(usize, String)>,
+    phone: Vec<(usize, String)>,
+    wide: [u32; 3], // how wide a tile of each is
+    columns: [usize; 3],
+}
+
+const CUT_TILES: usize = 8;
+
+impl Plan {
+    fn new(shots: &[ReviewShot], clear: &[[f64; 2]], fps: f64, count: usize, upright: bool) -> Plan {
+        let at = |time: f64| ((time * fps + 0.01).floor().max(0.0) as usize).min(count.saturating_sub(1));
+        let (wide, columns) = if upright { ([244, 184, 380], [6, CUT_TILES, 4]) } else { ([376, 184, 390], [4, CUT_TILES, 3]) };
+        let mut plan = Plan { shots: Vec::new(), cuts: Vec::new(), phone: Vec::new(), wide, columns };
+        let letters = (f64::from(wide[0]) / 7.2) as usize;
+        // The phone picture shows up to 12 shots, spread over the film.
+        let every = shots.len().div_ceil(12).max(1);
+        for (n, shot) in shots.iter().enumerate() {
+            let [from, to] = clear[n];
+            let middle = at((from + to) / 2.0);
+            plan.shots.push((at(from), format!("{} starts {}", short(&shot.id, 20), format_time(from))));
+            let see = if shot.see.is_empty() { String::new() } else { format!(": {}", shot.see) };
+            plan.shots.push((middle, short(&format!("{}{see}", short(&shot.id, 20)), letters)));
+            if n % every == 0 {
+                plan.phone.push((middle, short(&shot.id, 30)));
+            }
+            let Some(next) = shots.get(n + 1) else { continue };
+            let (first, last) = (at(next.start.min(shot.end) + 0.5 / fps), at(shot.end.max(next.start) + 0.5 / fps));
+            if last > first + 1 {
+                // A transition: 8 moments across it.
+                for k in 0..CUT_TILES {
+                    let frame = (first as f64 - 2.0 + (last - first + 4) as f64 * k as f64 / (CUT_TILES - 1) as f64).max(0.0) as usize;
+                    plan.cuts.push((frame.min(count - 1), format!("{} {:.2}", if k < CUT_TILES / 2 { short(&shot.id, 14) } else { short(&next.id, 14) }, frame as f64 / fps)));
+                }
+            } else {
+                for k in [-10i64, -3, -2, -1, 0, 1, 2, 10] {
+                    let label = if k < 0 { format!("{} {k}f", short(&shot.id, 16)) } else { format!("{} +{k}f", short(&next.id, 16)) };
+                    plan.cuts.push(((last as i64 + k).clamp(0, count as i64 - 1) as usize, label));
+                }
+            }
+        }
+        plan
+    }
+
+    // Every frame to keep, and how wide.
+    fn keep(&self) -> HashMap<usize, u32> {
+        let mut keep = HashMap::new();
+        for (tiles, wide) in [&self.shots, &self.cuts, &self.phone].into_iter().zip(self.wide) {
+            for (frame, _) in tiles {
+                let most = keep.entry(*frame).or_insert(0);
+                *most = wide.max(*most);
+            }
+        }
+        keep
+    }
+
+    fn save(&self, reel: &Reel, folder: &str, upright: bool) -> Result<Answer> {
+        let mut kept: Vec<usize> = reel.kept.keys().copied().collect();
+        kept.sort_unstable();
+        let mut pictures = Answer::new();
+        let mut more = Vec::new();
+        for (n, (name, tiles, title)) in [
+            ("shots", &self.shots, "Every shot: its start and its middle"),
+            ("cuts", &self.cuts, "Every cut: frame by frame across it"),
+            ("phone", &self.phone, if upright { "As big as on a phone (outside the lines, the app covers the picture)" } else { "As big as on a phone held upright" }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut shown = Vec::new();
+            for (frame, label) in tiles {
+                // A video with fewer frames than it says shows the last one it has.
+                let Some(picture) = reel.kept.get(frame).or_else(|| kept.last().and_then(|last| reel.kept.get(last))) else { continue };
+                let mut tile = tile_of(picture, self.wide[n], label.clone());
+                if n == 2 && upright {
+                    let (width, height) = (tile.width as f32, tile.height as f32);
+                    let [left, top, right, bottom] = PHONE_SAFE.map(|v| v as f32);
+                    draw_on_frame(&mut tile.pixels, tile.width, tile.height, |canvas| {
+                        let mut paint = Paint::default();
+                        paint.set_style(PaintStyle::Stroke).set_stroke_width(1.0).set_color(skia_safe::Color::from_argb(200, 255, 60, 160));
+                        canvas.draw_rect(Rect::new(left * width, top * height, right * width, bottom * height), &paint);
+                    })?;
+                }
+                shown.push(tile);
+            }
+            if shown.is_empty() {
+                continue;
+            }
+            let files = pages(&shown, self.columns[n], folder, name, title)?;
+            pictures.insert(name.into(), json!(files[0]));
+            more.extend_from_slice(&files[1..]);
+        }
+        if !more.is_empty() {
+            pictures.insert("more".into(), json!(more));
+        }
+        Ok(pictures)
+    }
+}
+
+// The film as a timeline: shots, faults, the words, what starts, what sounds under them and the loudness, with every
+// cut as a line through all of it.
+fn draw_timeline(output: &str, shots: &[ReviewShot], heard: Option<&Heard>, faults: &[Fault], length: f64) -> Result<()> {
+    const LEFT: f64 = 112.0;
+    let width = f64::from(PAGE);
+    let seconds = (width - LEFT - 12.0) / length.max(0.1);
+    let x = |time: f64| LEFT + time.clamp(0.0, length) * seconds;
+    let marked: Vec<&Fault> = faults.iter().filter(|f| f.at[1] - f.at[0] < 0.9 * length).collect();
+    let shots_top = 34.0;
+    let faults_top = shots_top + 46.0;
+    let voice_top = faults_top + 14.0 + 17.0 * marked.len().clamp(1, 8) as f64;
+    let (hits_top, bed_top, loud_top) = (voice_top + 62.0, voice_top + 126.0, voice_top + 190.0);
+    let bottom = if heard.is_some() { loud_top + 170.0 } else { voice_top + 40.0 };
+    let mut surface = new_surface(PAGE, (bottom + 30.0) as u32)?;
+    let canvas = surface.canvas();
+    canvas.clear(parse_color("#191919")?);
+    let write = |text: &str, x: f64, y: f64, size: f64, color: &str| -> Result<f64> {
+        let style = TextStyle { size: Some(size), weight: Some(Weight::Number(500.0)), color: Some(color.into()), ..Default::default() };
+        draw_text(canvas, text, x, y, &style)?;
+        Ok(measure_text(text, &style).width)
+    };
+    let fill = |color: &str, left: f64, top: f64, right: f64, bottom: f64| -> Result<()> {
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true).set_color(parse_color(color)?);
+        canvas.draw_rect(Rect::new(left as f32, top as f32, right as f32, bottom as f32), &paint);
+        Ok(())
+    };
+    const INK: &str = "#e8e8e4";
+    const SOFT: &str = "#a3a29c";
+    // The seconds.
+    let step = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0].into_iter().find(|s| s * seconds >= 60.0).unwrap_or(600.0);
+    for n in 0..=(length / step) as usize {
+        let time = n as f64 * step;
+        fill("#2c2c2a", x(time), shots_top, x(time) + 1.0, bottom)?;
+        write(&format!("{time} s"), x(time) + 3.0, 10.0, 12.0, SOFT)?;
+    }
+    write("shots", 10.0, shots_top + 9.0, 14.0, INK)?;
+    for (n, shot) in shots.iter().enumerate() {
+        fill(if n % 2 == 0 { "#4a4a46" } else { "#383835" }, x(shot.start), shots_top, x(shot.end) - 1.0, shots_top + 32.0)?;
+        let room = ((x(shot.end) - x(shot.start) - 8.0) / 7.5) as usize;
+        if room >= 2 {
+            write(&short(&shot.id, room.max(3)), x(shot.start) + 5.0, shots_top + 9.0, 13.0, INK)?;
+        }
+    }
+    write("faults", 10.0, faults_top + 4.0, 14.0, INK)?;
+    if marked.is_empty() {
+        write("none with a place in time", LEFT + 4.0, faults_top + 5.0, 12.0, SOFT)?;
+    }
+    for (n, fault) in marked.iter().enumerate() {
+        let y = faults_top + 5.0 + 17.0 * (n % 8) as f64;
+        let color = if fault.level == "P0" { "#d03b3b" } else if fault.level == "P1" { "#ec835a" } else { "#8f8e88" };
+        fill(color, x(fault.at[0]), y + 1.0, x(fault.at[1]).max(x(fault.at[0]) + 4.0), y + 13.0)?;
+        let label = format!("{} {}", fault.level, fault.code);
+        let right = x(fault.at[1]).max(x(fault.at[0]) + 4.0) + 5.0;
+        let place = if right + label.len() as f64 * 7.0 > width { x(fault.at[0]) - label.len() as f64 * 7.0 - 4.0 } else { right };
+        write(&label, place, y, 12.0, INK)?;
+    }
+    if let Some(heard) = heard {
+        write("words heard", 10.0, voice_top + 12.0, 14.0, INK)?;
+        let mut free = 0.0;
+        for word in &heard.words {
+            fill("#3987e5", x(word.start), voice_top + 4.0, x(word.end) - 1.0, voice_top + 18.0)?;
+            if x(word.start) >= free {
+                free = x(word.start) + write(&word.word, x(word.start), voice_top + 22.0, 12.0, INK)? + 5.0;
+            }
+        }
+        if heard.words.is_empty() {
+            write(if is_model_installed("whisper") { "no speech" } else { "not listened to: whisper is not installed" }, LEFT + 4.0, voice_top + 5.0, 12.0, SOFT)?;
+        }
+        write("sounds start", 10.0, hits_top + 22.0, 14.0, INK)?;
+        for (time, jump) in &heard.hits {
+            fill("#c98500", x(*time), hits_top + 50.0 - (jump.min(45.0) + 4.0), x(*time) + 2.0, hits_top + 50.0)?;
+        }
+        // Music and ambience: what still sounds when the words and hits are left out (the quietest fifth of each 0.6 s).
+        write("under them", 10.0, bed_top + 22.0, 14.0, INK)?;
+        let bed = |n: usize| {
+            let mut near = heard.level[n.saturating_sub(15)..(n + 15).min(heard.level.len())].to_vec();
+            near.sort_by(f64::total_cmp);
+            near[near.len() / 5]
+        };
+        for n in (0..heard.level.len()).step_by(2) {
+            let tall = ((bed(n) + 60.0) / 60.0).clamp(0.0, 1.0) * 50.0;
+            let time = n as f64 * 0.02;
+            fill("#199e70", x(time), bed_top + 52.0 - tall, x(time + 0.04) + 0.5, bed_top + 52.0)?;
+        }
+        // Loudness, -50 to 0 LUFS.
+        let y = |lufs: f64| loud_top + 6.0 - lufs.clamp(-50.0, 0.0) * 3.0;
+        write("loudness", 10.0, loud_top + 20.0, 14.0, INK)?;
+        write(&format!("{} LUFS", heard.lufs), 10.0, loud_top + 40.0, 13.0, SOFT)?;
+        write(&format!("peak {} dB", heard.peak), 10.0, loud_top + 58.0, 13.0, SOFT)?;
+        for (lufs, color) in [(-14.0, "#77766f"), (-30.0, "#383835"), (-50.0, "#383835")] {
+            fill(color, LEFT, y(lufs), width - 12.0, y(lufs) + 1.0)?;
+            write(&format!("{lufs}"), LEFT - 28.0, y(lufs) - 7.0, 12.0, SOFT)?;
+        }
+        let mut line = skia_safe::PathBuilder::new();
+        for (n, lufs) in heard.loud.iter().enumerate() {
+            let point = (x((n + 1) as f64 * 0.1) as f32, y(*lufs) as f32);
+            if n == 0 { line.move_to(point) } else { line.line_to(point) };
+        }
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true).set_style(PaintStyle::Stroke).set_stroke_width(2.0).set_color(parse_color(INK)?);
+        canvas.draw_path(&line.detach(), &paint);
+    }
+    let line = if shots.len() > 30 { "#ffffff40" } else { "#ffffff80" };
+    for shot in shots.iter().skip(1) {
+        fill(line, x(shot.start), shots_top, x(shot.start) + 1.0, bottom)?;
+    }
+    save_canvas(&mut surface, output, 0)
+}
+
+// ---------- Review: a film, and a take ----------
+
+// Stretches of numbers in a row (from, to) for which `test` is true.
+fn stretches(from: usize, to: usize, test: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let hits: Vec<usize> = (from..to).filter(|n| test(*n)).collect();
+    hits.chunk_by(|a, b| b - a == 1).map(|run| (run[0], run[run.len() - 1] + 1)).collect()
+}
+
+// What is wrong with the picture of a film. plan_end: where the plan ends (None: the shots are the cuts that were found).
+fn picture_faults(reel: &Reel, shots: &[ReviewShot], clear: &[[f64; 2]], plan_end: Option<f64>, texts: &[ReadText]) -> Vec<Fault> {
+    let mut faults = Vec::new();
+    let count = reel.frames.len();
+    let frame = 1.0 / reel.fps;
+    let shot_at = |time: f64| shots.iter().rev().find(|s| s.start <= time + 0.5 * frame).or(shots.first());
+    let held = |shot: Option<&ReviewShot>| shot.and_then(|s| s.hold).unwrap_or(0.0) + 0.1;
+    if let Some(end) = plan_end.filter(|end| (end - reel.length()).abs() > 0.15) {
+        faults.push(fault("length-off", "P1", None, [end.min(reel.length()), end.max(reel.length())], format!("the picture is {} s long and the plan {} s", round(reel.length()), round(end)), "render again, or correct the plan's times"));
+    }
+    // The first thing a viewer sees.
+    let begin = reel.frame(0.3).max(1).min(count);
+    let empty = reel.runs(0, begin, |f| f.black() || f.flat());
+    let opens_empty = empty.first() == Some(&(0, begin));
+    if opens_empty {
+        faults.push(fault("empty-opening", "P1", shots.first(), [0.0, 0.3], "the first 0.3 s show an empty frame, which is also what a feed shows before it plays".into(), "start on the picture: no fade in from black, and no title that waits"));
+    }
+    // A shot with a `hold` may be black for that long. It excuses its own frames, not black that goes on in the next shot.
+    let mut black: Vec<bool> = reel.frames.iter().map(ReelFrame::black).collect();
+    for (n, shot) in shots.iter().enumerate().filter(|(_, s)| s.hold.is_some()) {
+        let until = shots.get(n + 1).map_or(count, |next| reel.frame(next.start));
+        for (from, to) in reel.runs(reel.frame(shot.start), until, ReelFrame::black).into_iter().filter(|(from, to)| reel.time(to - from) <= held(Some(shot))) {
+            black[from..to].fill(false);
+        }
+    }
+    for (from, to) in stretches(0, count, |n| black[n]) {
+        let (at, seconds) = ([reel.time(from), reel.time(to)], reel.time(to - from));
+        let shot = shot_at(at[0]);
+        // A film may end in black for a second.
+        if seconds < if to == count { 1.2 } else { 0.4 } || (from == 0 && opens_empty && seconds < 1.0) {
+            continue;
+        }
+        faults.push(fault("black", if seconds >= 1.0 { "P0" } else { "P1" }, shot, at, format!("black for {} s", round(seconds)), "give the shot a picture, or cut the time out; black that is meant needs a `hold`"));
+    }
+    for (from, to) in reel.strays() {
+        let inside = |s: &[ReviewShot]| s[1].start < s[0].end - 1.5 * frame && reel.time(from) >= s[1].start - frame && reel.time(to) <= s[0].end + frame;
+        if !shots.windows(2).any(inside) {
+            faults.push(fault("flash-frame", "P1", shot_at(reel.time(from)), [reel.time(from), reel.time(to)], format!("{} frame{} of another picture", to - from, if to - from == 1 { "" } else { "s" }), "trim the clip there: a cut that is a frame off shows the wrong shot"));
+        }
+    }
+    for (n, shot) in shots.iter().enumerate() {
+        let (from, to) = (reel.frame(clear[n][0]), reel.frame(clear[n][1]).max(reel.frame(clear[n][0]) + 1).min(count));
+        if from >= to {
+            continue;
+        }
+        let black = |run: &(usize, usize)| reel.frames[run.0].black() || (run.0 == 0 && opens_empty && reel.time(run.1) < 1.0);
+        // Nothing changes for too long; or footage that stops dead before its shot is over.
+        let limit = held(Some(shot)).max(DEAD_TIME);
+        for run in reel.still(from, to).into_iter().filter(|run| reel.time(run.1 - run.0) > limit && !black(run)) {
+            let hold = shot.hold.map_or(String::new(), |h| format!(" (`hold` is {h} s)"));
+            faults.push(fault("frozen", "P1", Some(shot), [reel.time(run.0), reel.time(run.1)], format!("nothing changes for {} s{hold}", round_to(reel.time(run.1 - run.0), 1)), "shorten the shot, move the camera or something in it, or say how long it is meant to stand still with `hold`"));
+        }
+        if let Some(run) = reel.stops(from, to).filter(|run| reel.time(run.1 - run.0) > held(Some(shot)).max(0.5) && !black(run) && !faults.iter().any(|f| f.code == "frozen" && f.shot.as_deref() == Some(&shot.id))) {
+            faults.push(fault("frozen", "P1", Some(shot), [reel.time(run.0), reel.time(run.1)], format!("the picture moves, then stops dead for {} s", round_to(reel.time(run.1 - run.0), 1)), "the clip is shorter than its shot: shorten the shot, slow the clip down, or use a longer take"));
+        }
+        // Too dark to see: even its brightest spots are dark. A card with words is not (its words were read).
+        let mut bright: Vec<u8> = reel.frames[from..to].iter().step_by(3).map(|f| f.bright(0.003)).collect();
+        bright.sort_unstable();
+        let middle = bright[bright.len() / 2];
+        if middle < 40 && reel.time(to - from) >= 0.5 && !reel.frames[(from + to) / 2].black() && !reel.frames[(from + to) / 2].flat() && !texts.iter().any(|t| t.shot == n && t.read >= 0.5) {
+            faults.push(fault("too-dark", "P1", Some(shot), clear[n], format!("the brightest parts are at {}% of white", js_round(f64::from(middle) / 2.55)), "light the subject, or raise the exposure: on a phone in daylight this is a black screen"));
+        }
+        if let Some((a, b)) = reel.flicker(from, to) {
+            faults.push(fault("flicker", "P1", Some(shot), [reel.time(a), reel.time(b)], "the light goes up and down more than 4 times a second".into(), "use another take, or smooth it; a strobe that is meant can hurt viewers"));
+        }
+    }
+    // Cuts where the plan has none (well over the size at which one is found: a planned pop or flash is smaller).
+    if plan_end.is_some() {
+        for cut in reel.meter.cuts(UNPLANNED).into_iter().map(|f| reel.time(f)) {
+            let near = shots.windows(2).any(|s| cut >= s[0].end.min(s[1].start) - 2.5 * frame && cut <= s[0].end.max(s[1].start) + 2.5 * frame);
+            // The edges of a stray frame or a black stretch are that fault, not another one.
+            let known = faults.iter().any(|f| ["flash-frame", "black", "empty-opening"].contains(&f.code) && f.at.iter().any(|at| (at - cut).abs() < 0.2));
+            if !near && !known && cut > 0.1 && cut < reel.length() - 0.05 {
+                faults.push(fault("unplanned-cut", "P1", shot_at(cut), [cut, cut], format!("the picture changes at {} s, inside the shot", round(cut)), "look at the shot: the take has a cut in it (trim to one side of it), or the plan's times are off"));
+            }
+        }
+    }
+    faults
+}
+
+const UNPLANNED: f64 = 0.45;
+const UNRELATED: f64 = 0.05; // SigLIP: under this, words and a picture have nothing to do with each other (0.07 to 0.22 when they do)
+
+// Hard cuts between two views that hardly differ (a jump cut), or two views of one place in other colors.
+fn neighbour_faults(reel: &Reel, shots: &[ReviewShot], vectors: Option<&[Vec<f32>]>) -> Vec<Fault> {
+    let mut faults = Vec::new();
+    for (n, pair) in shots.windows(2).enumerate() {
+        let cut = reel.frame(pair[1].start);
+        if pair[0].end > pair[1].start + 1.5 / reel.fps || cut < 6 || cut + 6 >= reel.frames.len() {
+            continue;
+        }
+        // The frame where the picture changes most is the cut (a plan's time may be a frame or two off).
+        let change = |frame: usize| reel.frames[frame].change(&reel.frames[frame - 1]);
+        let cut = (cut - 2..=cut + 2).max_by(|a, b| change(*a).total_cmp(&change(*b))).unwrap_or(cut);
+        let usual = (change(cut - 2) + change(cut - 3) + change(cut + 2) + change(cut + 3)) / 4.0;
+        let (a, b) = (&reel.frames[cut - 1], &reel.frames[cut]);
+        let at = [reel.time(cut), reel.time(cut)];
+        let light = |s: &ReelFrame| s.cells.iter().map(|c| f32::from(*c)).collect::<Vec<_>>();
+        let (la, lb) = (light(a), light(b));
+        // Cards share an empty ground; a picture has detail everywhere.
+        let middle = a.bright(0.5);
+        let detailed = a.cells.iter().filter(|c| c.abs_diff(middle) > 8).count() * 2 > a.cells.len();
+        let moved = a.cells.iter().zip(&b.cells).filter(|(a, b)| a.abs_diff(**b) > 12).count() as f64 / a.cells.len() as f64;
+        let same_view = detailed && alike(&la, &lb) > 0.85;
+        if same_view && moved > 0.06 && change(cut) > 3.0 * usual {
+            faults.push(fault("jump-cut", "P1", Some(&pair[1]), at, format!("the shot before it has almost the same view: {}% of the picture jumps", js_round(moved * 100.0)), "change the size or the angle clearly, put another shot between them, or join them into one"));
+        }
+        let similar: f64 = vectors.map_or(0.0, |v| v[n].iter().zip(&v[n + 1]).map(|(a, b)| f64::from(a * b)).sum());
+        let ([_, a1, b1], [_, a2, b2]) = (lab(a.color), lab(b.color));
+        let apart = (a1 - a2).hypot(b1 - b2);
+        // Two parts of one place may have other colors; one view may not.
+        if (same_view && apart > 10.0) || (detailed && similar > 0.8 && apart > 15.0) {
+            faults.push(fault("color-jump", if same_view { "P1" } else { "P2" }, Some(&pair[1]), at, format!("it looks like the same scene as the shot before, in other colors ({} apart; under 5 is not seen)", js_round(apart)), "grade the two shots to match, or make one again with the other as its reference"));
+        }
+    }
+    faults
+}
+
+// A shot whose picture fits what another shot should show better than what it should show itself.
+fn see_faults(shots: &[ReviewShot], vectors: &[Vec<f32>], clear: &[[f64; 2]]) -> Result<Vec<Fault>> {
+    let described: Vec<usize> = (0..shots.len()).filter(|n| !shots[*n].see.trim().is_empty()).collect();
+    if described.len() < 3 {
+        return Ok(Vec::new());
+    }
+    let words: Vec<Vec<f32>> = described.iter().map(|n| words_vector(&shots[*n].see)).collect::<Result<_>>()?;
+    let fits = |picture: usize, see: usize| vectors[described[picture]].iter().zip(&words[see]).map(|(a, b)| f64::from(a * b)).sum::<f64>();
+    let mut faults = Vec::new();
+    for (k, n) in described.iter().enumerate() {
+        // Compared with how well the other pictures fit these words: some words fit every picture.
+        let others = (0..described.len()).filter(|o| *o != k).map(|o| fits(o, k));
+        let usual = others.clone().sum::<f64>() / (described.len() - 1) as f64;
+        if fits(k, k) < (usual - 0.02).max(UNRELATED) {
+            let better = (0..described.len()).filter(|o| *o != k).max_by(|a, b| fits(*a, k).total_cmp(&fits(*b, k))).unwrap_or(k);
+            faults.push(fault("see-mismatch", "P2", Some(&shots[*n]), clear[*n], if fits(better, k) > fits(k, k) { format!("\"{}\" fits \"{}\" better than this shot", short(&shots[*n].see, 60), shots[described[better]].id) } else { format!("the picture does not look like \"{}\"", short(&shots[*n].see, 60)) }, "look at it: does a stranger see what `see` says?"));
+        }
+    }
+    Ok(faults)
+}
+
+/// Review a finished film against its plan. Writes shots.png (the start and middle of every shot), cuts.png (frame by
+/// frame across every cut), phone.png (the film as big as on a phone) and timeline.png (words, sounds and loudness
+/// against the cuts) into `folder`, and measures what is wrong. With no shots, the cuts that are found divide the film.
+/// Answers { pictures, faults: [{ code, level, shot, at, evidence, fix }], unseen }.
+pub fn review_cut(video: &str, shots: &[ReviewShot], folder: &str) -> Result<Value> {
+    let details = require_video(&require_file(video)?)?;
+    fs::create_dir_all(folder)?;
+    let fps = steady_fps(video)?;
+    let rate = fps.unwrap_or(if details.fps > 0.0 { details.fps } else { 30.0 });
+    let length = match picture_length(video) {
+        0.0 => details.duration,
+        length => length,
+    };
+    let planned = !shots.is_empty();
+    let plan_end = shots.last().map(|s| s.end);
+    let shots: Vec<ReviewShot> = if planned {
+        shots.iter().filter(|s| s.start < length - 0.5 / rate).cloned().collect() // a plan may go on after the film ends
+    } else {
+        let mut edges = vec![0.0];
+        edges.extend(scenes(video, 0.3)?.cuts.into_iter().filter(|c| *c < length));
+        edges.push(length);
+        edges.windows(2).enumerate().map(|(n, pair)| ReviewShot { id: format!("{}", n + 1), start: pair[0], end: pair[1], ..Default::default() }).collect()
+    };
+    let shots = shots.as_slice();
+    if shots.is_empty() {
+        bail!("The film ends ({length} s) before the plan's first shot starts.");
+    }
+    if let Some(shot) = shots.iter().find(|s| s.end <= s.start) {
+        bail!("Shot \"{}\" ends ({}) before it starts ({}).", shot.id, shot.end, shot.start);
+    }
+    // The part of each shot with no transition over it.
+    let clear: Vec<[f64; 2]> = (0..shots.len())
+        .map(|n| {
+            let from = if n > 0 { shots[n].start.max(shots[n - 1].end) } else { shots[n].start };
+            let to = shots.get(n + 1).map_or(shots[n].end, |next| shots[n].end.min(next.start));
+            if to > from { [from, to] } else { [shots[n].start, shots[n].end] }
+        })
+        .collect();
+    let upright = f64::from(details.height) > 1.5 * f64::from(details.width);
+    let mut unseen: Vec<String> = Vec::new();
+    // The sound and the words on screen are read at the same time (each keeps other parts of the computer busy).
+    let has_text = shots.iter().any(|s| s.text.as_ref().is_some_and(|t| !t.trim().is_empty()));
+    let (heard, texts) = std::thread::scope(|scope| {
+        let sound = details.has_audio.then(|| scope.spawn(|| hear_film(video, folder)));
+        let texts = if has_text && is_model_installed("read") { read_texts(video, &details, shots, &clear, rate) } else { Ok(Vec::new()) };
+        (sound.map(|s| s.join().unwrap_or_else(|_| Err(anyhow!("The sound check stopped.")))).transpose(), texts)
+    });
+    let (heard, mut texts) = (heard?, texts?);
+    let plan = Plan::new(shots, &clear, rate, (length * rate).round().max(1.0) as usize, upright);
+    let mut followed: Vec<Followed> = texts.iter_mut().filter_map(|t| t.followed.take()).collect();
+    let reel = Reel::read(video, &details, fps, &plan.keep(), &mut followed)?;
+    let mut followed = followed.into_iter();
+    for text in texts.iter_mut().filter(|t| t.read > 0.0) {
+        text.followed = followed.next();
+    }
+
+    let mut faults = picture_faults(&reel, shots, &clear, plan_end, &texts);
+    faults.extend(text_faults(&reel, shots, &texts, upright));
+    // What each shot's middle shows, when the vision model is installed.
+    let vectors = if is_model_installed("vision") && shots.len() > 1 {
+        let middles: Vec<&RgbaImage> = plan.shots.iter().skip(1).step_by(2).map(|(frame, _)| reel.kept.get(frame).or_else(|| reel.kept.values().next()).context("No frame was kept.")).collect::<Result<_>>()?;
+        Some(vision_vectors(&middles)?)
+    } else {
+        unseen.push(format!("whether neighbouring shots match in color, and whether each fits its `see`: {CLI} install vision measures both"));
+        None
+    };
+    faults.extend(neighbour_faults(&reel, shots, vectors.as_deref()));
+    if let Some(vectors) = &vectors {
+        faults.extend(see_faults(shots, vectors, &clear)?);
+    }
+    match &heard {
+        Some(heard) => faults.extend(sound_faults(heard, shots, length)),
+        None => faults.push(fault("silent", "P1", None, [0.0, length], "the file has no sound".into(), "give it a line, sounds, ambience or music")),
+    }
+    faults.sort_by(|a, b| a.level.cmp(b.level).then(a.at[0].total_cmp(&b.at[0])));
+
+    let mut pictures = plan.save(&reel, folder, upright)?;
+    let timeline = file_in(folder, "timeline.png");
+    draw_timeline(&timeline, shots, heard.as_ref(), &faults, length)?;
+    pictures.insert("timeline".into(), json!(timeline));
+
+    if has_text && !is_model_installed("read") {
+        unseen.push(format!("the words on screen: {CLI} install read checks that they are there, big enough, readable and long enough"));
+    } else if shots.iter().filter_map(|s| s.text.as_ref()).flat_map(|t| t.lines()).any(|t| !t.trim().is_empty() && !looks_like_text(t)) {
+        unseen.push("words on screen in this alphabet: read them in phone.png".into());
+    } else if !planned {
+        unseen.push("words on screen and shots held on purpose: give the plan (--shots) to have them checked".into());
+    }
+    if details.has_audio && !is_model_installed("whisper") {
+        unseen.push(format!("whether the voice is covered or cut: {CLI} install whisper hears the words"));
+    }
+    unseen.push("whether a stranger understands each shot, whether the right thing moves, hands and faces, lip sync, whether each sound fits what is seen, and whether the story lands: look at the pictures".into());
+    Ok(json!({ "pictures": pictures, "faults": faults, "unseen": unseen }))
+}
+
+/// Review one take (a generated clip), against the still it was made from when there is one: black, frozen or flickering
+/// stretches, a cut nobody asked for, a picture that gets soft, and one that leaves the still. Writes a strip of the take
+/// next to it (<clip>-review.png), or into `folder`. Answers { duration, use, strip, faults, unseen }; `use` is the part
+/// between its bad ends.
+pub fn review_clip(clip: &str, still: Option<&str>) -> Result<Value> {
+    review_take(clip, still, None)
+}
+
+fn review_take(clip: &str, still: Option<&str>, folder: Option<&str>) -> Result<Value> {
+    let details = require_video(&require_file(clip)?)?;
+    let fps = steady_fps(clip)?;
+    let rate = fps.unwrap_or(if details.fps > 0.0 { details.fps } else { 30.0 });
+    let count = ((picture_length(clip) * rate).round() as usize).max(1);
+    // 8 frames for the strip, from the first to the last.
+    let shown: Vec<usize> = (0..CUT_TILES).map(|n| n * (count - 1) / (CUT_TILES - 1)).collect();
+    let keep = shown.iter().map(|n| (*n, 376)).collect();
+    let reel = Reel::read(clip, &details, fps, &keep, &mut [])?;
+    let count = reel.frames.len();
+    let whole = [0.0, reel.length()];
+    let mut faults = Vec::new();
+    let mut good = (0, count); // the part between its bad ends
+    let mut leave_out = |from: usize, to: usize| {
+        if from <= good.0 + 2 { good.0 = to.max(good.0) } else if to + 2 >= good.1 { good.1 = from.min(good.1) }
+    };
+    for (from, to) in reel.runs(0, count, |f| f.black() || f.flat()) {
+        if to - from >= 2 {
+            faults.push(fault("black", if reel.time(to - from) >= 1.0 { "P0" } else { "P1" }, None, [reel.time(from), reel.time(to)], format!("{} s of empty picture", round(reel.time(to - from))), "make another take, or trim it off"));
+            leave_out(from, to);
+        }
+    }
+    for (from, to) in reel.still(0, count) {
+        let seconds = reel.time(to - from);
+        if to - from == count && count > 1 {
+            faults.push(fault("frozen", "P0", None, whole, "nothing moves in the whole take".into(), "make another take, with one clear thing that moves; or use the still with a camera move"));
+        } else if seconds >= 1.0 && !reel.frames[from].black() {
+            faults.push(fault("frozen", "P1", None, [reel.time(from), reel.time(to)], format!("nothing moves for {} s", round_to(seconds, 1)), "trim it off, or make another take"));
+            leave_out(from, to);
+        }
+    }
+    if let Some((from, to)) = reel.stops(0, count).filter(|_| !faults.iter().any(|f| f.code == "frozen")) {
+        faults.push(fault("frozen", "P1", None, [reel.time(from), reel.time(to)], format!("the picture moves, then stops dead for {} s", round_to(reel.time(to - from), 1)), "trim it off, or make another take"));
+        leave_out(from, to);
+    }
+    for cut in reel.meter.cuts(0.3).into_iter().filter(|f| *f > 1) {
+        let at = [reel.time(cut), reel.time(cut)];
+        faults.push(fault("unasked-cut", "P0", None, at, format!("the picture becomes another one at {} s", round(at[0])), "use only the part before or after it, or make another take; ask for \"one continuous shot\""));
+    }
+    if let Some((from, to)) = reel.flicker(0, count) {
+        faults.push(fault("flicker", "P1", None, [reel.time(from), reel.time(to)], "the light goes up and down more than 4 times a second".into(), "make another take with another seed"));
+    }
+    // A take that gets softer from its start to its end (models lose detail as they go).
+    let sharp = |from: usize, to: usize| {
+        let mut values: Vec<f64> = reel.frames[from..to].iter().map(|f| f.sharp).collect();
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    let light = |n: usize| reel.frames[n].cells.iter().map(|c| f32::from(*c)).collect::<Vec<_>>();
+    let cut_inside = faults.iter().any(|f| f.code == "unasked-cut");
+    if count >= 16 && !cut_inside && sharp(0, count / 5) > 0.02 {
+        let kept = sharp(count - count / 5, count) / sharp(0, count / 5);
+        // A picture that became another one (a camera that moves far) has another amount of detail.
+        if kept < 0.6 && alike(&light(0), &light(count - 1)) > 0.4 {
+            faults.push(fault("softens", "P1", None, [reel.time(count - count / 5), reel.length()], format!("the last part has {}% of the fine detail of the first", js_round(kept * 100.0)), "use the first part, or make a shorter take"));
+        }
+    }
+    let mut unseen = vec!["whether the action happens, hands and faces, and things that melt or appear: look at the strip".to_string()];
+    let mut tiles = Vec::new();
+    if let Some(still) = still {
+        let picture = open_picture(still)?;
+        let (width, height) = (reel.width as usize, reel.height as usize);
+        // The still filling the clip's frame (a clip of another shape crops it).
+        let filled = image::DynamicImage::ImageRgba8(picture.clone()).resize_to_fill(reel.width, reel.height, FilterType::Triangle).into_rgba8();
+        let still_light = small_light(filled.as_raw(), width, height).light;
+        let still_color = lab(middle_color(filled.as_raw()));
+        let first = alike(&still_light, &light(0));
+        if first < SAME_START {
+            faults.push(fault("wrong-start", "P1", None, [0.0, reel.time(1)], format!("the first frame is not the still (they match {}%)", js_round(f64::from(first.max(0.0)) * 100.0)), "check that the take was made from this still"));
+        }
+        let last = lab(reel.frames[count - 1].color);
+        let color = (still_color[1] - last[1]).hypot(still_color[2] - last[2]);
+        if color > 12.0 && !cut_inside {
+            faults.push(fault("color-drift", "P1", None, [0.0, reel.length()], format!("the colors end {} away from the still's (under 5 is not seen)", js_round(color)), "use the first part, or make another take"));
+        }
+        let ends = [reel.kept.get(&shown[CUT_TILES / 2]), reel.kept.get(&shown[CUT_TILES - 1]).or_else(|| reel.kept.values().next())];
+        if is_model_installed("vision") {
+            let mut looked = vec![&picture];
+            looked.extend(ends.iter().flatten());
+            let vectors = vision_vectors(&looked)?;
+            let similar: f64 = vectors[0].iter().zip(&vectors[vectors.len() - 1]).map(|(a, b)| f64::from(a * b)).sum();
+            if similar < DRIFT && first >= SAME_START && !cut_inside {
+                faults.push(fault("drift", "P1", None, [reel.length() * 0.5, reel.length()], format!("the take ends on something else than the still shows (they match {} of 1)", round(similar)), "look at the strip: use the part that still matches, or make another take with a simpler action"));
+            }
+        } else {
+            unseen.push(format!("whether the subject stays the same: {CLI} install vision measures it"));
+        }
+        // Letters that were not in the still: models write them into pictures.
+        if is_model_installed("read") {
+            let words = |picture: &RgbaImage| -> Result<Vec<TextLine>> { Ok(read_lines(&rgb_from(picture.as_raw()), picture.width(), picture.height())?.into_iter().filter(|l| looks_like_text(&l.text) && l.text.chars().count() >= 4).collect()) };
+            // A still with letters of its own (signs, screens) reads another way at every moment.
+            if !words(&picture)?.is_empty() {
+                unseen.push("whether the letters in the picture stay right: look at the strip".into());
+            } else if let Some(end) = grab_frame(clip, last_frame_time(clip, &details), Some(frame_width(&details, details.width.min(1280))))? {
+                let end = RgbaImage::from_raw(end.width, end.height, end.pixels).context("Wrong frame size.")?;
+                let lines = words(&end)?;
+                let new: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+                if !new.is_empty() {
+                    let big = lines.iter().any(|l| l.height > 0.03 * f64::from(end.width().min(end.height())));
+                    faults.push(fault("unwanted-text", if big { "P1" } else { "P2" }, None, [0.0, reel.length()], format!("letters that are not in the still: \"{}\"", short(&new.join("\", \""), 80)), "make another take, or cover them; add real text in the film"));
+                }
+            }
+        }
+        tiles.push(tile_of(&picture, 376, "the still".into()));
+    }
+    let mut kept: Vec<usize> = reel.kept.keys().copied().collect();
+    kept.sort_unstable();
+    tiles.extend(kept.iter().map(|n| tile_of(&reel.kept[n], 376, format!("{:.2} s", reel.time(*n)))));
+    let strip = match folder {
+        Some(folder) => {
+            fs::create_dir_all(folder)?;
+            file_in(folder, "strip.png")
+        }
+        None => format!("{}-review.png", clip.rsplit_once('.').map_or(clip, |(name, _)| name)),
+    };
+    board(&tiles, if details.height > details.width { 9 } else { 4 }, &strip, Some(&base_name(clip)))?;
+    faults.sort_by(|a, b| a.level.cmp(b.level).then(a.at[0].total_cmp(&b.at[0])));
+    Ok(json!({ "duration": round(reel.length()), "use": { "from": round(reel.time(good.0)), "to": round(reel.time(good.1.max(good.0))) }, "strip": strip, "faults": faults, "unseen": unseen }))
+}
+
+const SAME_START: f32 = 0.75; // how alike (their light) the first frame and the still must be
+const DRIFT: f64 = 0.78; // how alike (SigLIP) the end of a take and its still must be: 0.84 to 0.98 in real footage
+
 // ---------- Commands ----------
 
 pub fn commands() -> Commands {
@@ -1992,6 +3414,28 @@ pub fn commands() -> Commands {
                     watch(a.arg(0), a.flag("output"), optional_number_flag(a, "count", 12.0)?.max(0.0) as usize, every)
                 },
             ),
+        ),
+        (
+            "review",
+            Command::new(
+                "review <film> [--shots shots.json] [--output folder]  (what is wrong with a finished film, measured, and four pictures to look at; shots.json: [{ id, start, end, see, hold, text }])",
+                |a| {
+                    let film = require_file(a.arg(0))?;
+                    let shots: Vec<ReviewShot> = a.flag("shots").map(read_json_as).transpose()?.unwrap_or_default();
+                    let folder = run_folder("review", &film, a.flag("output"))?;
+                    let mut out = answer(review_cut(&film, &shots, &folder)?)?;
+                    out.insert("next".into(), json!("Read the pictures, then fix P0 and P1 faults."));
+                    Ok(out)
+                },
+            ),
+        ),
+        (
+            "take",
+            Command::new("take <clip> [--still still.png] [--output folder]  (what is wrong with one generated clip, measured, and a strip to look at)", |a| {
+                let clip = require_file(a.arg(0))?;
+                let folder = run_folder("take", &clip, a.flag("output"))?;
+                answer(review_take(&clip, a.flag("still"), Some(&folder))?)
+            }),
         ),
         (
             "index",

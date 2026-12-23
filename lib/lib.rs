@@ -7,10 +7,12 @@
 extern crate self as joedit;
 
 pub mod core {
+    pub mod gpu;
     pub mod shared;
 }
 
 pub mod areas {
+    pub mod film;
     pub mod fx;
     pub mod graphics;
     pub mod listen;

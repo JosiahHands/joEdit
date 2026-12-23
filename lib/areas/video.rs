@@ -5,11 +5,14 @@
 //! CLI:     joedit video <command> <input> <output> [--flags]
 //! Library: joedit::areas::video::trim(...)
 
-use crate::areas::{graphics, listen, look, sound};
+use crate::areas::voice::{TalkOptions, talk};
+use crate::areas::{fx, graphics, listen, look, sound};
+use crate::core::gpu::{self, Layer, Picture, Place, Shader};
 use crate::core::shared::*;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::{Instant, UNIX_EPOCH};
 
 /// Duration, size, frame rate and whether there is sound, plus the details that decide how a video is edited:
@@ -101,6 +104,12 @@ fn standard_rate(fps: f64) -> String {
 // moments stay smooth), or the standard rate nearest its average when the stated one is not a usual rate.
 fn edit_rate(source: &VideoInfo) -> String {
     if STANDARD_RATES.iter().any(|r| (fraction(r) - source.fps).abs() < 0.01) { source.rate.clone() } else { standard_rate(source.avg_fps) }
+}
+
+/// The frame rate an edit reads and writes a video at: its own, or a steady one when it changes (see edit_rate).
+pub fn edit_fps(source: &VideoInfo) -> f64 {
+    let rate = if source.vfr { fraction(&edit_rate(source)) } else { source.fps };
+    if rate > 0.0 { rate } else { 30.0 }
 }
 
 // The filters at the end of every picture chain, for this output: an even size and 8-bit 4:2:0 for videos
@@ -647,58 +656,485 @@ pub fn text_timed(input: &str, output: &str, words: &str, x: f64, y: f64, style:
 
 // ---------- Looks and film effects (these also work on pictures) ----------
 
-/// Color grades. Each is a chain of ffmpeg color filters.
-pub const LOOKS: &[(&str, &str)] = &[
-    ("cinematic", "curves=preset=medium_contrast,colorbalance=rs=-0.05:bs=0.08:rh=0.08:gh=0.02:bh=-0.06,eq=saturation=0.9"),
-    ("teal-orange", "colorbalance=rs=-0.15:gs=-0.02:bs=0.15:rh=0.15:gh=0.03:bh=-0.15,eq=saturation=1.15:contrast=1.08"),
-    ("noir", "hue=s=0,curves=preset=strong_contrast,eq=brightness=-0.03"),
-    ("vintage", "curves=preset=vintage,eq=saturation=0.8"),
-    ("warm", "colorbalance=rm=0.08:gm=0.02:bm=-0.08,eq=saturation=1.05"),
-    ("cool", "colorbalance=rm=-0.06:bm=0.1"),
-    ("bleach", "eq=saturation=0.45:contrast=1.25"),
-    ("vivid", "eq=saturation=1.4:contrast=1.08"),
-];
+// ---------- Looks (on the graphics chip, in light) ----------
+// What films do to footage: light is graded, spills around highlights (halation, diffusion), goes through a film's
+// curve and dyes, and gets grain. The film looks are joEdit's own curves in the manner of those stocks, not
+// measurements of them.
 
-/// A look's filters by name (TypeScript's LOOKS[name]).
-pub fn look(name: &str) -> Option<&'static str> {
-    LOOKS.iter().find(|(n, _)| *n == name).map(|(_, filter)| *filter)
+/// What a look does to footage. The default changes nothing.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Look {
+    pub exposure: f64,    // in stops: 1 is twice the light
+    pub warmth: f64,      // -1 (blue) to 1 (amber)
+    pub tint: f64,        // -1 (green) to 1 (magenta)
+    pub curve: [f64; 3],  // the film curve's steepness for red, green and blue: 1.1 is soft, 1.6 hard, 0 no curve
+    pub black: [f64; 3],  // the darkest it gets, as light
+    pub white: [f64; 3],  // the paper: the brightest it gets, as light
+    pub saturation: f64,  // of the dyes: 0 is black and white, 1 as it was
+    pub grey: [f64; 3],   // how much red, green and blue make a black and white picture
+    pub palette: [Option<[f64; 3]>; 3], // colours (display values) that shadows, middle tones and highlights lean to
+    pub palette_strength: f64,
+    pub halation: f64,    // 0..1 red light spilling around highlights, from the film's back
+    pub diffusion: f64,   // 0..1 a mist filter: highlights bloom, detail softens a little
+    pub glow: f64,        // 0..1 the "glow" effect: bright parts shine around them
+    pub chromatic: f64,   // pixels of red and blue split, at the frame's own size
+    pub sharpen: f64,     // 0..1
+    pub vignette: f64,    // 0..1 darker corners
+    pub grain: f64,       // 0..1 film grain
+    pub lut: Option<String>, // a .cube file, on what comes out of all this but the grain
+    pub strength: f64,    // 0..1 how much of the grade (not of vignette, glow, sharpen, chromatic or grain)
 }
+
+impl Default for Look {
+    fn default() -> Look {
+        Look {
+            exposure: 0.0,
+            warmth: 0.0,
+            tint: 0.0,
+            curve: [0.0; 3],
+            black: [0.0; 3],
+            white: [1.0; 3],
+            saturation: 1.0,
+            grey: [0.2126, 0.7152, 0.0722],
+            palette: [None; 3],
+            palette_strength: 0.25,
+            halation: 0.0,
+            diffusion: 0.0,
+            glow: 0.0,
+            chromatic: 0.0,
+            sharpen: 0.0,
+            vignette: 0.0,
+            grain: 0.0,
+            lut: None,
+            strength: 1.0,
+        }
+    }
+}
+
+/// The looks by name, with what each is like.
+pub const LOOK_NOTES: &[(&str, &str)] = &[
+    ("cinematic", "gentle contrast, cool shadows, warm light"),
+    ("teal-orange", "the blockbuster: teal shadows, orange skin and lamps"),
+    ("noir", "hard black and white"),
+    ("vintage", "faded blacks, yellowed whites"),
+    ("warm", "an hour later in the day"),
+    ("cool", "an overcast morning"),
+    ("bleach", "bleach bypass: silver left in, hard and nearly colourless"),
+    ("vivid", "strong, clean colour"),
+    ("film-print", "a cinema print: deep, rich, creamy whites, a touch of halation"),
+    ("film-night", "tungsten film at night: cool shadows, lamps that glow red at the edge"),
+    ("film-portrait", "soft portrait negative: low contrast, kind to skin, daylight"),
+    ("film-slide", "slide film: clean, saturated, deep blacks"),
+    ("film-silver", "black and white film: long greys, soft highlights"),
+    ("film-faded", "an old print: milky blacks, warm paper"),
+];
 
 /// The look names, for messages.
 pub fn look_names() -> Vec<&'static str> {
-    LOOKS.iter().map(|(n, _)| *n).collect()
+    LOOK_NOTES.iter().map(|(name, _)| *name).collect()
 }
 
-const PICTURE_TYPES: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
-
-// Run a filter graph that starts at [src] and ends at [done]. Works for videos and pictures: HDR footage is
-// turned into normal colours before it, and the output's end filters (even size, 4:2:0) come after it.
-fn apply_graph(input: &str, output: &str, graph: &str) -> Result<()> {
-    let source = info(&require_file(input)?)?;
-    let graph = format!("[0:v]{}null[src];{graph};[done]{}[out]", first_filters(&source), last_filters(output));
-    let mut args = strings!["-i", input, "-filter_complex", graph, "-map", "[out]"];
-    args.extend(sound_map(output));
-    args.extend(encoder_args(output));
-    args.extend(sound_args(&source, output, false));
-    args.push(output.to_string());
-    ffmpeg(&args)
-}
-
-/// The filter graph for a color grade, from label `from` to label `to` (used by grade and by movie). `tag` ends
-/// the graph's inner labels, so several graphs can share one ffmpeg run ("" when there is only one).
-pub fn grade_graph(look_name: &str, strength: f64, from: &str, to: &str, tag: &str) -> Result<String> {
-    let Some(filter) = look(look_name) else { bail!("Unknown look \"{look_name}\". Looks: {}", look_names().join(", ")) };
-    let amount = strength.clamp(0.0, 1.0);
-    Ok(if amount >= 1.0 {
-        format!("[{from}]{filter}[{to}]")
-    } else {
-        format!("[{from}]format=gbrp,split[ga{tag}][gb{tag}];[gb{tag}]{filter},format=gbrp[gg{tag}];[ga{tag}][gg{tag}]blend=all_mode=normal:all_opacity={amount}[{to}]")
+/// A look by name.
+pub fn look(name: &str) -> Option<Look> {
+    let base = Look::default();
+    let hex = |rgb: u32| Some([f64::from(rgb >> 16) / 255.0, f64::from(rgb >> 8 & 255) / 255.0, f64::from(rgb & 255) / 255.0]);
+    Some(match name {
+        "cinematic" => Look { curve: [1.36, 1.31, 1.24], black: [0.002, 0.0026, 0.0036], white: [1.0, 0.985, 0.95], saturation: 0.96, palette: [hex(0x1c3a46), None, hex(0xffe2b8)], palette_strength: 0.16, diffusion: 0.12, halation: 0.12, ..base },
+        "teal-orange" => Look { curve: [1.5, 1.4, 1.26], black: [0.001, 0.0022, 0.0034], white: [1.0, 0.975, 0.92], saturation: 1.12, palette: [hex(0x0d4a55), None, hex(0xffb676)], palette_strength: 0.3, halation: 0.12, ..base },
+        "noir" => Look { exposure: -0.15, curve: [1.75; 3], black: [0.0012; 3], saturation: 0.0, grey: [0.34, 0.5, 0.16], diffusion: 0.1, ..base },
+        "vintage" => Look { warmth: 0.18, curve: [1.16, 1.12, 0.98], black: [0.013, 0.0105, 0.0125], white: [0.96, 0.9, 0.76], saturation: 0.82, palette: [hex(0x3a2c3c), None, hex(0xffe3a6)], palette_strength: 0.16, diffusion: 0.15, ..base },
+        "warm" => Look { warmth: 0.42, curve: [1.08, 1.06, 1.04], saturation: 1.05, ..base },
+        "cool" => Look { warmth: -0.42, curve: [1.06, 1.07, 1.08], saturation: 0.98, ..base },
+        "bleach" => Look { curve: [1.62; 3], black: [0.0015; 3], white: [0.99, 0.985, 0.97], saturation: 0.42, ..base },
+        "vivid" => Look { curve: [1.26; 3], saturation: 1.38, ..base },
+        "film-print" => Look { warmth: 0.05, curve: [1.42, 1.36, 1.29], black: [0.0022, 0.0024, 0.0032], white: [1.0, 0.975, 0.915], saturation: 1.12, halation: 0.3, diffusion: 0.08, ..base },
+        "film-night" => Look { warmth: -0.16, curve: [1.4, 1.33, 1.22], black: [0.001, 0.0021, 0.0034], white: [1.0, 0.965, 0.9], saturation: 1.05, palette: [hex(0x123944), None, None], palette_strength: 0.22, halation: 0.65, diffusion: 0.18, ..base },
+        "film-portrait" => Look { exposure: 0.12, warmth: 0.1, tint: 0.03, curve: [1.13, 1.11, 1.06], black: [0.0052, 0.0056, 0.0062], white: [0.995, 0.98, 0.935], saturation: 0.94, halation: 0.18, diffusion: 0.14, ..base },
+        "film-slide" => Look { curve: [1.56, 1.52, 1.5], black: [0.0006, 0.0006, 0.0009], white: [1.0, 0.99, 0.965], saturation: 1.28, ..base },
+        "film-silver" => Look { curve: [1.34; 3], black: [0.0026; 3], white: [0.985, 0.98, 0.965], saturation: 0.0, grey: [0.3, 0.58, 0.12], halation: 0.1, diffusion: 0.12, ..base },
+        "film-faded" => Look { warmth: 0.08, curve: [1.08, 1.05, 0.98], black: [0.017, 0.0145, 0.0165], white: [0.94, 0.89, 0.79], saturation: 0.84, palette: [hex(0x3b2f45), None, hex(0xffe9bd)], palette_strength: 0.14, halation: 0.2, diffusion: 0.12, ..base },
+        _ => return None,
     })
 }
 
-/// Apply a color grade. strength 0..1 mixes it with the original.
+/// The settings a look can have, for messages.
+pub const LOOK_SETTINGS: &str = "name, lut, strength, exposure, contrast, warmth, tint, saturation, palette (shadows, middle, highlights), paletteStrength, halation, diffusion, grain";
+
+/// A look as a movie.json or film.json gives it: a name, a .cube file, or settings on top of a named look (or of none).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LookSpec {
+    Name(String),
+    Settings(Box<LookSettings>),
+}
+
+/// Settings of a look. exposure, contrast, warmth and tint are added to the named look's; the others replace them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LookSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut: Option<String>, // a .cube file
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<f64>, // 0..1
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<f64>, // stops
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<f64>, // -1..1
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmth: Option<f64>, // -1..1
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<f64>, // -1 (green) .. 1 (magenta)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>, // 0..2, 1 = as filmed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette: Option<Palette>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette_strength: Option<f64>, // 0..1
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halation: Option<f64>, // 0..1
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffusion: Option<f64>, // 0..1
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain: Option<f64>, // 0..1
+}
+
+/// The colours a picture leans to, where it is dark, in between and bright.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Palette {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadows: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub middle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlights: Option<String>,
+}
+
+impl LookSpec {
+    /// The .cube file it uses (it changes the picture when the file changes).
+    pub fn lut(&self) -> Option<&str> {
+        match self {
+            LookSpec::Name(name) => Some(name.as_str()).filter(|name| has_extension(name, &["cube"])),
+            LookSpec::Settings(settings) => settings.lut.as_deref().or(settings.name.as_deref().filter(|name| has_extension(name, &["cube"]))),
+        }
+    }
+
+    /// The look worked out. Unknown names, colours that are not colours and numbers out of range are errors.
+    pub fn look(&self) -> Result<Look> {
+        let named = |name: &str| -> Result<Look> {
+            if has_extension(name, &["cube"]) {
+                return Ok(Look { lut: Some(name.to_string()), ..Look::default() });
+            }
+            look(name).with_context(|| format!("unknown look \"{name}\". Looks: {}, or a .cube file", look_names().join(", ")))
+        };
+        let settings = match self {
+            LookSpec::Name(name) => return named(name),
+            LookSpec::Settings(settings) => settings,
+        };
+        let mut look = settings.name.as_deref().map(named).transpose()?.unwrap_or_default();
+        let within = |what: &str, value: Option<f64>, low: f64, high: f64| -> Result<Option<f64>> {
+            if value.is_some_and(|v| !(low..=high).contains(&v)) {
+                bail!("look: \"{what}\" is a number from {low} to {high}.");
+            }
+            Ok(value)
+        };
+        look.lut = settings.lut.clone().or(look.lut);
+        look.strength = within("strength", settings.strength, 0.0, 1.0)?.unwrap_or(look.strength);
+        look.exposure += within("exposure", settings.exposure, -4.0, 4.0)?.unwrap_or(0.0);
+        look.warmth += within("warmth", settings.warmth, -1.0, 1.0)?.unwrap_or(0.0);
+        look.tint += within("tint", settings.tint, -1.0, 1.0)?.unwrap_or(0.0);
+        if let Some(contrast) = within("contrast", settings.contrast, -1.0, 1.0)?.filter(|c| *c != 0.0) {
+            // 0.86 is the steepness at which the film curve is closest to no curve at all.
+            look.curve = look.curve.map(|c| ((if c > 0.0 { c } else { 0.86 }) * (1.0 + 0.6 * contrast)).max(0.72));
+        }
+        look.saturation = within("saturation", settings.saturation, 0.0, 2.0)?.unwrap_or(look.saturation);
+        if let Some(palette) = &settings.palette {
+            for (own, given) in look.palette.iter_mut().zip([&palette.shadows, &palette.middle, &palette.highlights]) {
+                if let Some(colour) = given {
+                    let [r, g, b, _] = color_rgba(colour).map_err(|_| anyhow!("look: \"{colour}\" in the palette is not a color."))?;
+                    *own = Some([r, g, b].map(|v| f64::from(v) / 255.0));
+                }
+            }
+            look.palette_strength = 0.35;
+        }
+        look.palette_strength = within("paletteStrength", settings.palette_strength, 0.0, 1.0)?.unwrap_or(look.palette_strength);
+        look.halation = within("halation", settings.halation, 0.0, 1.0)?.unwrap_or(look.halation);
+        look.diffusion = within("diffusion", settings.diffusion, 0.0, 1.0)?.unwrap_or(look.diffusion);
+        look.grain = within("grain", settings.grain, 0.0, 1.0)?.unwrap_or(look.grain);
+        Ok(look)
+    }
+}
+
+impl Look {
+    /// The look with film effects on top (all but letterbox, which frames a picture instead of grading it).
+    pub fn with_effects(mut self, effects: &Effects) -> Look {
+        let given = |value: Option<f64>, own: f64| value.filter(|v| !v.is_nan()).unwrap_or(own);
+        self.grain = given(effects.grain, self.grain);
+        self.vignette = given(effects.vignette, self.vignette);
+        self.glow = given(effects.glow, self.glow);
+        self.chromatic = given(effects.chromatic, self.chromatic);
+        self.sharpen = given(effects.sharpen, self.sharpen);
+        self
+    }
+
+    /// It changes nothing.
+    pub fn is_plain(&self) -> bool {
+        *self == Look::default()
+    }
+
+    /// Get the look ready to draw. unit: the picture's size as a part of the film's full size (drafts are 1/3).
+    pub fn prepare(&self, unit: f64) -> Result<LookPainter> {
+        let lut = self.lut.as_ref().map(|lut| fx::prepare_effects(&["lut".to_string()], &Default::default(), Some(lut))).transpose()?;
+        let shader = Shader::wgsl("look", LOOK_SHADER, &["source", "near", "wide"], LOOK_NUMBERS)?;
+        let finish = Shader::wgsl("grain", GRAIN_SHADER, &["source", "noise"], &[("grain", "float"), ("dyes", "float"), ("cell", "float"), ("shift", "vec4")])?;
+        Ok(LookPainter { look: self.clone(), unit, lut, shader, finish })
+    }
+}
+
+/// A look ready to draw on frames.
+pub struct LookPainter {
+    look: Look,
+    unit: f64,
+    lut: Option<Vec<fx::Step>>,
+    shader: Shader,
+    finish: Shader,
+}
+
+impl LookPainter {
+    /// The picture with the look on it. frame: the number of the film's frame (each has its own grain).
+    pub fn draw(&self, picture: &Picture, frame: u64) -> Result<Picture> {
+        let look = &self.look;
+        let (width, height) = (picture.width, picture.height);
+        let side = width.min(height) as f32; // sizes go by the shorter side, so a phone film looks like a wide one
+        // Highlights, brighter than the screen can show them, out of focus: close by (halation) and wide (mist, glow).
+        let (near, wide) = if look.halation > 0.0 || look.diffusion > 0.0 || look.glow > 0.0 {
+            let small = |n: u32| n.div_ceil(2);
+            let bright = Shader::wgsl("highlights", HIGHLIGHTS, &["source"], &[])?.draw(small(width), small(height), &[picture], &[])?;
+            let near = if look.halation > 0.0 { bright.blurred(side * 0.0032)? } else { bright.clone() };
+            (near, bright.blurred(side * 0.012)?)
+        } else {
+            (picture.clone(), picture.clone())
+        };
+        let three = |v: [f64; 3]| v.map(|v| v as f32);
+        let tone = |n: usize| look.palette[n].map_or([0.0; 4], |c| [c[0] as f32, c[1] as f32, c[2] as f32, look.palette_strength as f32]);
+        let gain = {
+            let stops = [look.exposure + 0.32 * look.warmth + 0.08 * look.tint, look.exposure - 0.18 * look.tint, look.exposure - 0.5 * look.warmth + 0.08 * look.tint];
+            let gain = stops.map(|s| 2f64.powf(s));
+            // White balance keeps a grey as bright as it was.
+            let kept = 2f64.powf(look.exposure) / (0.2126 * gain[0] + 0.7152 * gain[1] + 0.0722 * gain[2]);
+            gain.map(|g| (g * kept) as f32)
+        };
+        let one = |v: f64| [v as f32];
+        let numbers: [(&str, &[f32]); 17] = [
+            ("gain", &gain),
+            ("curve", &three(look.curve)),
+            ("black", &three(look.black)),
+            ("white", &three(look.white)),
+            ("grey", &three(look.grey)),
+            ("saturation", &one(look.saturation)),
+            ("shadows", &tone(0)),
+            ("middle", &tone(1)),
+            ("highlights", &tone(2)),
+            ("halation", &one(look.halation)),
+            ("diffusion", &one(look.diffusion)),
+            ("glow", &one(look.glow)),
+            ("chromatic", &one(look.chromatic * self.unit)),
+            ("sharpen", &one(look.sharpen)),
+            ("vignette", &one(look.vignette)),
+            ("strength", &one(look.strength)),
+            ("side", &[side]),
+        ];
+        let mut done = self.shader.draw(width, height, &[picture, &near, &wide], &numbers)?;
+        if let Some(lut) = &self.lut {
+            done = fx::run_effects(&done, lut, fx::Moment { amount: Some(look.strength), ..Default::default() })?;
+        }
+        if look.grain > 0.0 {
+            // Another part of the noise for every frame, from its number (so a film comes out the same every time).
+            let mut seed = frame.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = || {
+                seed = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                seed ^= seed >> 27;
+                (seed % NOISE as u64) as f32
+            };
+            let shift = [next(), next(), next(), next()];
+            // A crystal is a pixel of a 1080 frame: bigger on a bigger frame, and averaged away on a smaller one.
+            let cell = side / 1080.0;
+            // Black and white film has silver in it, no dyes.
+            let dyes = if look.saturation <= 0.0 && look.strength >= 1.0 { 0.0 } else { 0.3 };
+            let numbers: [(&str, &[f32]); 4] = [("grain", &[look.grain as f32 * cell.min(1.0).powf(0.6)]), ("dyes", &[dyes]), ("cell", &[cell.max(1.0)]), ("shift", &shift)];
+            done = self.finish.draw(width, height, &[&done, noise()?], &numbers)?;
+        }
+        Ok(done)
+    }
+}
+
+const NOISE: u32 = 512;
+
+// Even, slightly soft noise around 0 (spread 1), different in every channel: the grain's crystals. Made once.
+fn noise() -> Result<&'static Picture> {
+    static MADE: LazyLock<Result<Picture, String>> = LazyLock::new(|| {
+        let side = NOISE as usize;
+        let mut seed = 7u32;
+        let mut random = || {
+            // mulberry32
+            seed = seed.wrapping_add(0x6d2b_79f5);
+            let mut x = (seed ^ (seed >> 15)).wrapping_mul(1 | seed);
+            x = x.wrapping_add((x ^ (x >> 7)).wrapping_mul(61 | x)) ^ x;
+            f64::from(x ^ (x >> 14)) / 4_294_967_296.0
+        };
+        // Box and Muller: from even to bell-shaped.
+        let raw: Vec<f32> = (0..side * side * 4).map(|_| ((-2.0 * (1.0 - random()).ln()).sqrt() * (std::f64::consts::TAU * random()).cos()) as f32).collect();
+        // Crystals touch their neighbours: a small blur that wraps around, back to spread 1.
+        let at = |x: usize, y: usize, c: usize| raw[((y % side) * side + x % side) * 4 + c];
+        let mut soft = Vec::with_capacity(raw.len());
+        for y in 0..side {
+            for x in 0..side {
+                for c in 0..4 {
+                    let sides = at(x + 1, y, c) + at(x + side - 1, y, c) + at(x, y + 1, c) + at(x, y + side - 1, c);
+                    let corners = at(x + 1, y + 1, c) + at(x + side - 1, y + 1, c) + at(x + 1, y + side - 1, c) + at(x + side - 1, y + side - 1, c);
+                    soft.push((at(x, y, c) + 0.28 * sides + 0.08 * corners) / (1.0f32 + 4.0 * 0.28 * 0.28 + 4.0 * 0.08 * 0.08).sqrt());
+                }
+            }
+        }
+        Picture::from_numbers(&soft, NOISE, NOISE).map_err(|error| error.to_string())
+    });
+    MADE.as_ref().map_err(|error| anyhow!("{error}"))
+}
+
+// The bright parts, as bright as they were before the camera clipped them (white is taken as 2.5 times white).
+const HIGHLIGHTS: &str = "fn shade(uv: vec2f) -> vec4f {
+  let c = max(see(source, uv).rgb, vec3f(0.0));
+  let top = max(c.r, max(c.g, c.b));
+  return vec4f(c / max(1.0 - 0.6 * min(top, 1.0), 0.4) * smoothstep(0.45, 1.0, top), 1.0);
+}";
+
+const LOOK_NUMBERS: &[(&str, &str)] = &[
+    ("gain", "vec3"),
+    ("curve", "vec3"),
+    ("black", "vec3"),
+    ("white", "vec3"),
+    ("grey", "vec3"),
+    ("saturation", "float"),
+    ("shadows", "vec4"),
+    ("middle", "vec4"),
+    ("highlights", "vec4"),
+    ("halation", "float"),
+    ("diffusion", "float"),
+    ("glow", "float"),
+    ("chromatic", "float"),
+    ("sharpen", "float"),
+    ("vignette", "float"),
+    ("strength", "float"),
+    ("side", "float"),
+];
+
+const LOOK_SHADER: &str = "
+// The film curve, 0 to 1 in light: a toe, a steep middle that keeps 18% grey where it is, and a long shoulder. Light is
+// first spread back out over the highlights the camera squeezed (white becomes 2.5).
+fn film(x: vec3f, steep: vec3f) -> vec3f {
+  let spread = x / max(1.0 - 0.6 * min(x, vec3f(1.0)), vec3f(0.4)) + max(x - 1.0, vec3f(0.0));
+  let white = pow(vec3f(2.5), steep);
+  let grey = pow(vec3f(0.18 / (1.0 - 0.6 * 0.18)), steep);
+  let half_ = 0.82 * white * grey / (0.18 * white - grey);
+  let v = pow(spread, steep);
+  return min(v / (v + half_) * (white + half_) / white, vec3f(1.0));
+}
+// A curve on each dye, and deeper dyes, turn ambers red and skies purple: most of the hue the light had is put back.
+fn hue(before: vec3f, after: vec3f) -> vec3f {
+  let a = toDisplay(max(before, vec3f(0.0)));
+  let b = toDisplay(max(after, vec3f(0.0)));
+  let low = min(a.r, min(a.g, a.b));
+  let wide_ = max(a.r, max(a.g, a.b)) - low;
+  let floor_ = min(b.r, min(b.g, b.b));
+  let kept = floor_ + (a - low) / max(wide_, 0.0001) * (max(b.r, max(b.g, b.b)) - floor_);
+  return toLight(mix(b, kept, 0.8 * smoothstep(0.02, 0.15, wide_)));
+}
+// Towards a colour, as bright as it was. Greys lean the most; what has a strong colour of its own keeps it.
+fn lean(c: vec3f, tone: vec4f, much: f32) -> vec3f {
+  let to = toLight(tone.rgb);
+  let top = max(c.r, max(c.g, max(c.b, 0.0001)));
+  let own = 1.0 - smoothstep(0.35, 0.95, (top - min(c.r, min(c.g, c.b))) / top);
+  return mix(c, to * luma(c) / max(luma(to), 0.004), tone.a * much * own);
+}
+fn shade(uv: vec2f) -> vec4f {
+  let pixel = 1.0 / n.resolution;
+  let own = see(source, uv);
+  if (own.a <= 0.0) { return own; }
+  var c = own.rgb / own.a;
+  if (n.chromatic > 0.0) {
+    let away = vec2f(n.chromatic * pixel.x, 0.0);
+    c = vec3f(see(source, uv + away).r / own.a, c.g, see(source, uv - away).b / own.a);
+  }
+  if (n.sharpen > 0.0) {
+    // Detail finer than a few pixels, stronger, on display values (dark and bright edges alike).
+    let r = pixel * max(n.side / 1080.0, 0.5) * 1.2;
+    let around = see(source, uv + r * vec2f(1.0, 0.4)).rgb + see(source, uv + r * vec2f(-0.4, 1.0)).rgb + see(source, uv + r * vec2f(-1.0, -0.4)).rgb + see(source, uv + r * vec2f(0.4, -1.0)).rgb;
+    let detail = luma(toDisplay(max(c, vec3f(0.0)))) - luma(toDisplay(max(around * 0.25, vec3f(0.0))));
+    c = toLight(max(toDisplay(c) + clamp(detail * n.sharpen * 1.6, -0.15, 0.15), vec3f(0.0)));
+  }
+  let plain = c;
+  // Light: exposure and white balance, then what the lens and the film's back spread around.
+  c = max(c, vec3f(0.0)) * n.gain;
+  let mist = see(wide, uv).rgb * n.gain;
+  c = mix(c, c * 0.94 + mist * 0.55, n.diffusion);
+  c += see(near, uv).rgb * n.gain * vec3f(0.36, 0.075, 0.012) * n.halation;
+  // The film's curve for each dye, between its black and its paper.
+  let light = c;
+  if (n.curve.x > 0.0) { c = film(c, n.curve); }
+  // Dyes: colour as density, so strong colours get deeper instead of brighter.
+  if (n.saturation <= 0.0) {
+    c = vec3f(dot(c, n.grey));
+  } else if (n.saturation != 1.0) {
+    let density = log(max(c, vec3f(0.0005)));
+    let middle = dot(density, vec3f(0.3, 0.55, 0.15));
+    c = exp(middle + (density - middle) * n.saturation) - 0.0005 * (1.0 - step(vec3f(0.0005), c));
+  }
+  if (n.curve.x > 0.0 || n.saturation != 1.0) { c = hue(light, c); }
+  c = n.black + (n.white - n.black) * c;
+  // Colours for the shadows, the middle and the highlights.
+  let seen = clamp(toDisplay(vec3f(luma(c))).r, 0.0, 1.0);
+  c = lean(c, n.shadows, (1.0 - smoothstep(0.0, 0.62, seen)));
+  c = lean(c, n.middle, smoothstep(0.08, 0.42, seen) * (1.0 - smoothstep(0.5, 0.92, seen)));
+  c = lean(c, n.highlights, smoothstep(0.42, 1.0, seen));
+  if (n.strength < 1.0) { c = toLight(mix(toDisplay(plain), toDisplay(c), n.strength)); }
+  // Bright parts that shine: added as a screen, so nothing gets brighter than white.
+  if (n.glow > 0.0) {
+    let shine = clamp(toDisplay(see(wide, uv).rgb), vec3f(0.0), vec3f(1.0)) * n.glow;
+    let now = clamp(toDisplay(c), vec3f(0.0), vec3f(1.0));
+    c = toLight(now + shine - now * shine);
+  }
+  if (n.vignette > 0.0) {
+    // A lens gives less light towards the corners (the fourth power of the cosine).
+    let out = (uv - 0.5) * n.resolution / length(n.resolution * 0.5);
+    let fall = cos(n.vignette * length(out));
+    c *= fall * fall * fall * fall;
+  }
+  return vec4f(c * own.a, own.a);
+}";
+
+// Grain: most in the shadows and middle tones, none in pure black and white, a little of it in colour.
+const GRAIN_SHADER: &str = "
+fn crystal(at: vec2i) -> vec4f { let side = vec2i(textureDimensions(noise)); return textureLoad(noise, (at % side + side) % side, 0); }
+fn shade(uv: vec2f) -> vec4f {
+  let c = see(source, uv);
+  let p = uv * n.resolution / n.cell - 0.5;
+  let low = vec2i(floor(p)) + vec2i(n.shift.xy);
+  let f = fract(p);
+  let g = mix(mix(crystal(low), crystal(low + vec2i(1, 0)), f.x), mix(crystal(low + vec2i(0, 1)), crystal(low + vec2i(1, 1)), f.x), f.y);
+  let shown = toDisplay(c.rgb);
+  let y = clamp(luma(shown), 0.0, 1.0);
+  let much = 0.2 * n.grain * sqrt(y) * (1.0 - y);
+  return vec4f(toLight(shown + (vec3f(g.a) + n.dyes * g.rgb) * much), c.a);
+}";
+
+const PICTURE_TYPES: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
+
+/// Apply a color grade: a look by name (or a .cube file). strength 0..1 mixes it with the original.
 pub fn grade(input: &str, output: &str, look_name: &str, strength: f64) -> Result<()> {
-    apply_graph(input, output, &grade_graph(look_name, strength, "src", "done", "")?)
+    let look = Look { strength: strength.clamp(0.0, 1.0), ..LookSpec::Name(look_name.to_string()).look()? };
+    run_look(input, output, &look, None)
 }
 
 /// Film effects; each is only applied if given.
@@ -718,50 +1154,49 @@ pub struct Effects {
     pub sharpen: Option<f64>, // 0..1
 }
 
-/// The filter graph for film effects, from label `from` to label `to` (used by effects and by movie). `tag` ends
-/// the graph's inner labels, as in grade_graph.
-pub fn effects_graph(chosen: &Effects, from: &str, to: &str, tag: &str) -> Result<String> {
-    let given = |value: Option<f64>| value.filter(|v| *v != 0.0 && !v.is_nan());
-    let mut steps: Vec<String> = Vec::new();
-    let mut label = from.to_string();
-    let mut n = 0;
-    // Each step reads the last label and writes e0, e1, ... (then the tag)
-    let mut add = |filter: String| {
-        steps.push(format!("[{label}]{filter}[e{n}{tag}]"));
-        label = format!("e{n}{tag}");
-        n += 1;
-    };
-    if let Some(glow) = given(chosen.glow) {
-        // The glow is always the first step (e0).
-        add(format!("format=gbrp,split[ga0{tag}][gb0{tag}];[gb0{tag}]gblur=sigma=18[gc0{tag}];[ga0{tag}][gc0{tag}]blend=all_mode=screen:all_opacity={glow}"));
+impl Effects {
+    // An effect that is 0 is not there.
+    fn given(value: Option<f64>) -> Option<f64> {
+        value.filter(|v| *v != 0.0 && !v.is_nan())
     }
-    if let Some(chromatic) = given(chosen.chromatic) {
-        let px = js_round(chromatic);
-        add(format!("format=gbrp,rgbashift=rh=-{px}:bh={px}"));
+
+    /// The letterbox's shape, when there is one.
+    pub fn frame(&self) -> Option<f64> {
+        Effects::given(self.letterbox)
     }
-    if let Some(sharpen) = given(chosen.sharpen) {
-        add(format!("unsharp=5:5:{}", sharpen * 2.0));
+
+    /// Fails when no effect is given.
+    pub fn check(&self) -> Result<()> {
+        if [self.grain, self.vignette, self.letterbox, self.glow, self.chromatic, self.sharpen].into_iter().all(|value| Effects::given(value).is_none()) {
+            bail!("Give at least one effect: --grain, --vignette, --letterbox, --glow, --chromatic, --sharpen");
+        }
+        Ok(())
     }
-    if let Some(vignette) = given(chosen.vignette) {
-        add(format!("vignette=angle={}", vignette.clamp(0.0, 1.0))); // 0 = none, 1 = the strongest (1 radian)
-    }
-    if let Some(grain) = given(chosen.grain) {
-        add(format!("noise=alls={}:allf=t+u", js_round(grain * 40.0)));
-    }
-    if let Some(letterbox) = given(chosen.letterbox) {
-        let bar = format!("max(0\\,(ih-iw/{letterbox})/2)");
-        add(format!("drawbox=x=0:y=0:w=iw:h={bar}:color=black:t=fill,drawbox=x=0:y=ih-{bar}:w=iw:h={bar}:color=black:t=fill"));
-    }
-    if steps.is_empty() {
-        bail!("Give at least one effect: --grain, --vignette, --letterbox, --glow, --chromatic, --sharpen");
-    }
-    steps.push(format!("[{label}]null[{to}]"));
-    Ok(steps.join(";"))
 }
 
 /// Add film effects. Each effect is only applied if given.
 pub fn effects(input: &str, output: &str, chosen: &Effects) -> Result<()> {
-    apply_graph(input, output, &effects_graph(chosen, "src", "done", "")?)
+    chosen.check()?;
+    run_look(input, output, &Look::default().with_effects(chosen), chosen.frame())
+}
+
+// Every frame of a video (or one picture) through a look.
+fn run_look(input: &str, output: &str, look: &Look, letterbox: Option<f64>) -> Result<()> {
+    let painter = look.prepare(1.0)?;
+    fx::on_every_frame(input, output, None, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
+    Ok(())
+}
+
+/// Black bars above and below, so the picture between them has this shape (2.39 is a cinema screen).
+pub fn letterboxed(picture: Picture, shape: Option<f64>) -> Result<Picture> {
+    let Some(shape) = shape else { return Ok(picture) };
+    let (width, height) = (picture.width as f32, picture.height as f32);
+    let bar = ((height - width / shape as f32) / 2.0).max(0.0).floor();
+    if bar < 1.0 {
+        return Ok(picture);
+    }
+    let black = Picture::filled(4, 4, [0.0, 0.0, 0.0, 1.0])?;
+    gpu::compose(picture, &[Layer::new(&black, Place::rect(0.0, 0.0, width, bar)), Layer::new(&black, Place::rect(0.0, height - bar, width, bar))])
 }
 
 // ---------- Captions ----------
@@ -808,7 +1243,7 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
             &graphics::CaptionsOverlayOptions {
                 width: details.width,
                 height: details.height,
-                fps: if details.fps > 0.0 { details.fps } else { 30.0 },
+                fps: edit_fps(&details),
                 duration: details.duration,
                 style: options.style,
                 position: options.position.clone(),
@@ -1238,7 +1673,7 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     let tracks = face_tracks(&checks);
     // Players need an even size: an odd one loses its last row or column.
     let (width, height) = (details.width / 2 * 2, details.height / 2 * 2);
-    let rate = if details.fps > 0.0 { fraction(&details.rate) } else { 30.0 };
+    let rate = edit_fps(&details);
     let audio = details.has_audio.then(|| input.to_string());
     // Decoding and encoding run on their own threads, so decoding, blurring and encoding overlap.
     // (read_frames tone-maps HDR footage itself.)
@@ -1726,83 +2161,158 @@ pub fn follow_filter(input: &str, aspect: &str, folder: &str, options: &FollowOp
     })
 }
 
-/// Options for `generate`. Defaults: seconds 5, 1280x720, steps 3, upscale "fast", memory "auto".
+/// What `generate` makes. Defaults: seconds 5, 1280x720, a new seed every time, model "auto", upscale "sharp", memory "auto".
 #[derive(Debug, Clone, Default)]
-pub struct GenerateOptions {
-    pub image: Option<String>,
+pub struct GenerateVideo {
+    pub prompt: String,
+    pub image: Option<String>,     // the first picture
+    pub end_image: Option<String>, // the last one
     pub seconds: Option<f64>,
     pub width: Option<f64>,
     pub height: Option<f64>,
-    pub steps: Option<f64>,
     pub seed: Option<f64>,
-    pub upscale: Option<String>,
-    pub memory: Option<String>,
+    pub model: Option<String>, // auto | wan-5b | wan-14b
+    pub sound: bool,
+    pub draft: bool,
+    pub upscale: Option<String>, // sharp | photo | art | fast | none
+    pub memory: Option<String>,  // NVIDIA: auto | full | gpu | offload | small
 }
 
-/// Make a clip from a description, or bring a picture to life (videogen pack: FastWan 2.2 TI2V-5B, 3 steps).
-/// It runs on GPUs from 8 GB up: the pack renders as big as this computer does well (480p on small GPUs), then the clip
-/// is upscaled to width x height (upscale: "fast", "photo", "art" with the upscaler asset, or "none" to keep it as rendered).
+/// Can `generate` run here: { installed, engine (the model it takes for a picture), models, endImage (it can go to a last
+/// picture: only wan-14b), install (with the 14B model, the one to have for pictures), secondsPerItem (what 5 seconds
+/// of clip take, going by the last one made here) }. The pack keeps that time in .packs/videogen/clips.json.
+pub fn can_generate() -> Value {
+    let models: Vec<&str> = ["wan-5b", "wan-14b"].into_iter().filter(|model| has_pack_model("videogen", model)).collect();
+    let installed = is_pack_installed("videogen") && models.contains(&"wan-5b");
+    let facts = read_json(&path_string(PACK_ENVIRONMENTS.join("videogen").join("clips.json"))).unwrap_or_default();
+    let engine = if models.contains(&"wan-14b") { "wan-14b" } else { "wan-5b" };
+    json!({
+        "installed": installed,
+        "engine": engine,
+        "models": models,
+        "endImage": installed && engine == "wan-14b",
+        "install": format!("{CLI} install videogen --extra 14b"),
+        "secondsPerItem": if installed { facts["seconds"][engine].clone() } else { Value::Null },
+    })
+}
+
+/// Bring a picture to life, go from a first picture to a last one, or make a clip from a description alone (videogen
+/// pack: Wan 2.2, see packs/videogen/run.py). It renders as big as this computer does well, then the clip is upscaled to
+/// width x height (upscale: "sharp", a clean resize that stays true to photographed clips; "photo", "art" or "fast" with
+/// the upscaler asset: "fast" and "art" draw outlines, which suits drawn clips only; or "none" to keep it as rendered).
 /// Longer than 5 seconds: made in 5-second pieces that continue from each other; "a | b | c" gives each piece its own prompt.
+/// sound: the words after "Sound:" in the prompt become the clip's sound (`sound generate`).
 /// Answers the pack's result plus { rendered, width, height, upscaled, duration } (bench reads seconds, loadSeconds, ramGb, vramGb).
-pub fn generate(output: &str, prompt: &str, options: &GenerateOptions) -> Result<Answer> {
-    if prompt.trim().is_empty() {
-        bail!("Describe the clip with --prompt, e.g. --prompt \"waves rolling onto a beach at sunset, slow camera push\".");
+pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
+    let (prompt, sound_words) = match options.prompt.split_once("Sound:") {
+        Some((prompt, words)) => (prompt.trim(), words.trim()),
+        None => (options.prompt.trim(), ""),
+    };
+    if options.end_image.is_some() && options.image.is_none() {
+        bail!("--end-image needs a first picture too: --image first.png");
     }
-    if let Some(image) = &options.image {
-        require_file(image)?;
+    if prompt.is_empty() {
+        bail!("Describe the clip with --prompt, e.g. --prompt \"waves rolling onto a beach at sunset, slow camera push\".");
     }
     let width = even(options.width.unwrap_or(1280.0));
     let height = even(options.height.unwrap_or(720.0));
-    let style = options.upscale.as_deref().unwrap_or("fast");
-    if !["fast", "photo", "art", "none"].contains(&style) {
-        bail!("--upscale must be fast, photo, art or none.");
+    let seconds = options.seconds.unwrap_or(5.0);
+    let style = options.upscale.as_deref().unwrap_or("sharp");
+    if !["sharp", "photo", "art", "fast", "none"].contains(&style) {
+        bail!("--upscale must be sharp, photo, art, fast or none.");
     }
     with_temp_dir(|folder| {
         let frames = folder.join("frames");
         let mut args = strings![
-            path_string(&frames), "--prompt", prompt, "--seconds", options.seconds.unwrap_or(5.0), "--width", width, "--height", height,
-            "--steps", options.steps.unwrap_or(3.0), "--memory", options.memory.as_deref().unwrap_or("auto"),
+            path_string(&frames), "--prompt", prompt, "--seconds", seconds, "--width", width, "--height", height,
+            "--model", options.model.as_deref().unwrap_or("auto"), "--memory", options.memory.as_deref().unwrap_or("auto"),
         ];
-        if let Some(image) = &options.image {
-            // Absolute: the pack's worker may run in another folder (started by an earlier command).
-            args.extend(strings!["--image", path_string(std::path::absolute(image)?)]);
+        for (flag, picture) in [("--image", &options.image), ("--end-image", &options.end_image)] {
+            if let Some(picture) = picture {
+                // Absolute: the pack's worker may run in another folder (started by an earlier command).
+                args.extend(strings![flag, path_string(std::path::absolute(require_file(picture)?)?)]);
+            }
         }
         if let Some(seed) = options.seed {
             args.extend(strings!["--seed", seed]);
         }
+        if options.draft {
+            args.push("--draft".into());
+        }
+        // The sound first: when it cannot be made, that is known before the long wait for the picture.
+        let sound = file_in(folder, "sound.wav");
+        if options.sound {
+            if sound_words.is_empty() {
+                bail!("Say what is heard at the end of --prompt, after \"Sound:\", e.g. \"... Sound: waves breaking on rocks, distant gulls, wind\".");
+            }
+            make_sound(&sound, sound_words, seconds, options.seed)?;
+        }
         let result = run_pack("videogen", &args)?;
         let number = |name: &str| result[name].as_f64().unwrap_or(0.0);
         let (rendered_width, rendered_height, fps) = (number("width"), number("height"), number("fps"));
-        let raw = file_in(folder, "raw.mp4");
-        ffmpeg(&strings!["-framerate", fps, "-i", file_in(&frames, "%05d.png"), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", raw])?;
+        let mut clip = file_in(folder, "raw.mp4");
+        ffmpeg(&strings!["-framerate", fps, "-i", file_in(&frames, "%05d.png"), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "12", clip])?;
+        fs::remove_dir_all(&frames)?;
+        // The 14B model makes 16 frames a second: the ones between are added, so the clip fits a 24 fps film.
+        if fps < 24.0 && !options.draft {
+            let smooth = file_in(folder, "smooth.mp4");
+            interpolate(&clip, &smooth, 24.0, "auto")?;
+            clip = smooth;
+        }
         let mut upscaled = "no".to_string();
         let (w, h) = (f64::from(width), f64::from(height));
-        // The model works in blocks of 32 pixels (960x540 renders as 960x544), so any other size is fitted to exactly the one asked for.
-        let fit = format!("scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}");
-        if style == "none" || (rendered_width == w && rendered_height == h) {
-            ffmpeg(&["-i", &raw, "-c", "copy", output])?;
-        } else if rendered_width >= w && rendered_height >= h {
-            ffmpeg(&strings!["-i", raw, "-vf", fit, "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", output])?;
-        } else if is_asset_installed("upscaler") {
-            let big = file_in(folder, "big.mp4");
-            upscale(&raw, &big, &UpscaleOptions { width: Some(w.min(rendered_width * 4.0)), style: Some(style.to_string()), scale: None })?;
-            // The model's shape (e.g. 832x480) can differ a little from the one asked for: fill the frame, cropping the edges.
-            let fill = format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}");
-            ffmpeg(&strings!["-i", big, "-vf", fill, "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", output])?;
-            upscaled = style.to_string();
-        } else {
-            ffmpeg(&strings!["-i", raw, "-vf", fit, "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", output])?;
-            upscaled = format!("resized ({CLI} install upscaler for AI detail)");
+        let bigger = (w / rendered_width).max(h / rendered_height); // 1280x704 for 1280x720 is as good as there
+        if bigger > 1.1 && style != "none" && !options.draft {
+            if style == "sharp" {
+                upscaled = style.to_string();
+            } else if is_asset_installed("upscaler") {
+                let big = file_in(folder, "big.mp4");
+                upscale(&clip, &big, &UpscaleOptions { width: Some(rendered_width * bigger.min(4.0)), style: Some(style.to_string()), scale: None })?;
+                clip = big;
+                upscaled = style.to_string();
+            } else {
+                upscaled = format!("resized ({CLI} install upscaler for AI detail)");
+            }
         }
+        // The model works in blocks of 32 pixels (960x540 renders as 960x544): fill exactly the frame asked for, cropping the edges.
+        let mut finish = strings!["-i", clip];
+        if options.sound {
+            finish.extend(strings!["-i", sound, "-map", "0:v:0", "-map", "1:a:0", "-af", "apad", "-shortest", "-c:a", "aac", "-b:a", "192k"]);
+        }
+        if style == "none" || (rendered_width == w && rendered_height == h) {
+            finish.extend(strings!["-c:v", "copy"]);
+        } else {
+            let sharpen = if upscaled == "sharp" { ",cas=0.6" } else { "" };
+            let fill = format!("scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}{sharpen}");
+            finish.extend(strings!["-vf", fill, "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"]);
+        }
+        finish.push(output.to_string());
+        ffmpeg(&finish)?;
         // The pack's result, then what was made (width and height replace the rendered size, in place).
+        let made_clip = info(output)?;
         let mut made = answer(&result)?;
-        made.insert("rendered".into(), json!({ "width": result["width"], "height": result["height"] }));
-        made.insert("width".into(), if style == "none" { result["width"].clone() } else { json!(width) });
-        made.insert("height".into(), if style == "none" { result["height"].clone() } else { json!(height) });
+        made.insert("rendered".into(), json!({ "width": result["width"], "height": result["height"], "fps": fps, "frames": result["frames"] }));
+        made.insert("width".into(), json!(made_clip.width));
+        made.insert("height".into(), json!(made_clip.height));
+        made.insert("fps".into(), json!(round(made_clip.fps)));
         made.insert("upscaled".into(), json!(upscaled));
-        made.insert("duration".into(), json!(round(number("frames") / fps)));
+        made.insert("frames".into(), json!(js_round(made_clip.picture_duration * made_clip.fps)));
+        made.insert("duration".into(), json!(round(made_clip.duration)));
         Ok(made)
     })
+}
+
+// The sound of a generated clip, as long as the clip: `sound generate`, from the words after "Sound:", repeated when the
+// clip is longer than the model's longest sound.
+fn make_sound(output: &str, words: &str, seconds: f64, seed: Option<f64>) -> Result<()> {
+    let once = seconds.min(sound::longest_generated());
+    let options = sound::GenerateSound { prompt: words.to_string(), duration: Some(once), seed, model: None };
+    if once == seconds {
+        return sound::generate(output, &options).map(|_| ());
+    }
+    let part = format!("{output}.once.wav");
+    sound::generate(&part, &options)?;
+    sound::lengthen(&part, output, seconds)
 }
 
 /// Picture-in-picture: a small video in a corner of the main one. Sound comes from the main video.
@@ -1921,7 +2431,7 @@ pub struct UpscaleOptions {
 
 /// Make a video bigger with AI-restored detail, frame by frame (upscaler asset, Real-ESRGAN on the GPU).
 /// Give scale (2-4) or the final width. style: "photo" (real footage, best), "art" (drawn, anime, graphics) or
-/// "fast" (a small video model: about 10x quicker, a little softer). Answers { width, height, style, seconds }.
+/// "fast" (a small model trained on animation: about 10x quicker, and it draws outlines on real footage). Answers { width, height, style, seconds }.
 pub fn upscale(input: &str, output: &str, options: &UpscaleOptions) -> Result<Answer> {
     let source = require_picture(input)?;
     let program = asset_program("upscaler", "realesrgan-ncnn-vulkan", "Upscaling")?;
@@ -1972,7 +2482,11 @@ pub fn interpolate(input: &str, output: &str, fps: f64, method: &str) -> Result<
     }
     let ai = method == "ai" || (method == "auto" && is_asset_installed("interpolator"));
     if !ai {
-        let filter = format!("minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1");
+        // The filter never shows the last frames of a clip (it waits for the ones after them): 4 copies of the last frame
+        // follow, and the result is cut to the clip's own length.
+        let length = if source.picture_duration > 0.0 { source.picture_duration } else { source.duration };
+        let frames = js_round(length * fps).max(1.0);
+        let filter = format!("tpad=stop_mode=clone:stop=4,minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,trim=end_frame={frames}");
         edit_picture(input, output, &filter)?;
         return answer(json!({ "method": "motion", "fps": fps }));
     }
@@ -2183,7 +2697,7 @@ pub fn commands() -> Commands {
         ),
         (
             "grade",
-            Command::new("grade <input> <output> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid [--strength 0..1]", |a| {
+            Command::new("grade <input> <output> --look cinematic|teal-orange|noir|vintage|warm|cool|bleach|vivid|film-print|film-night|film-portrait|film-slide|film-silver|film-faded|look.cube [--strength 0..1]", |a| {
                 let (input, output) = in_out(a)?;
                 grade(&input, &output, &string_flag(a, "look")?, optional_number_flag(a, "strength", 1.0)?)?;
                 answer(())
@@ -2292,24 +2806,38 @@ pub fn commands() -> Commands {
         (
             "generate",
             Command::new(
-                r#"generate <output.mp4> --prompt "what happens, camera move, style" [--image start.png] [--seconds 5] [--width 1280] [--height 720] [--steps 3] [--seed N] [--upscale fast|photo|art|none] [--memory auto|full|gpu|offload|small]  (needs: install videogen, a GPU with 8 GB+)"#,
+                r#"generate <output.mp4> --prompt "what happens, camera move, style" [--image first.png] [--end-image last.png] [--seconds 5] [--width 1280] [--height 720] [--seed N] [--model auto|wan-14b|wan-5b] [--draft] [--sound] [--upscale sharp|photo|art|fast|none] [--memory auto|full|gpu|offload|small]  (with --image and wan-14b the clip stays true to the picture: make a still first, then bring it to life; --end-image needs wan-14b; --draft: small and quick, to judge the motion; --sound: from the words after "Sound:" in the prompt; --memory: NVIDIA only; needs: install videogen [--extra 14b], a Mac with Apple Silicon or an NVIDIA GPU with 8 GB+)"#,
                 |a| {
                     if a.arg(0).is_empty() {
                         bail!("Missing output path.");
                     }
-                    let options = GenerateOptions {
+                    let options = GenerateVideo {
+                        prompt: a.flag("prompt").unwrap_or("").to_string(),
                         image: a.flag_string("image"),
-                        seconds: Some(optional_number_flag(a, "seconds", 5.0)?),
-                        width: Some(optional_number_flag(a, "width", 1280.0)?),
-                        height: Some(optional_number_flag(a, "height", 720.0)?),
-                        steps: Some(optional_number_flag(a, "steps", 3.0)?),
+                        end_image: a.flag_string("end-image"),
+                        seconds: a.number("seconds")?,
+                        width: a.number("width")?,
+                        height: a.number("height")?,
                         seed: a.number("seed")?,
+                        model: a.flag_string("model"),
+                        sound: a.is_true("sound"),
+                        draft: a.is_true("draft"),
                         upscale: a.flag_string("upscale"),
                         memory: a.flag_string("memory"),
                     };
-                    generate(a.arg(0), a.flag("prompt").unwrap_or(""), &options)
+                    generate(a.arg(0), &options)
                 },
             ),
+        ),
+        (
+            "talk",
+            Command::new(r#"talk <photo> <voice.wav> <output.mp4> --consent "who is pictured, and that they agreed" [--emotion neutral|happy|sad|angry|surprise|fear|disgust|contempt] [--motion 1] [--seed N]  (only the face and head move; best: a face towards the camera with its mouth closed or nearly; needs: install talk)"#, |a| {
+                if a.positional.len() < 3 {
+                    bail!("Give the photo, the voice recording and the output.");
+                }
+                let options = TalkOptions { emotion: a.flag_string("emotion"), motion: a.number("motion")?, seed: a.number("seed")? };
+                talk(a.arg(0), a.arg(1), a.arg(2), a.flag("consent").unwrap_or(""), &options)
+            }),
         ),
         (
             "pip",

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install or update joEdit on macOS or Linux:
-#   curl -fsSL https://raw.githubusercontent.com/JosiahHands/joEdit/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Wardcode-frame/joEdit/main/install.sh | bash
 # It installs into ./joEdit (or the folder in $JOEDIT_DIR), then runs `joedit setup` (the ffmpeg add-on, and
 # installed add-ons and packs brought up to this version). Run it again to update: the program is replaced and
 # your add-ons, models, assets and packs (libs, .models, .assets, .packs) are kept.
@@ -90,9 +90,27 @@ fi
 tmp=$(mktemp -d)
 
 # Download the newest release.
-url="${JOEDIT_URL:-https://github.com/JosiahHands/joEdit/releases/latest/download/joEdit-$platform.zip}"
+url="${JOEDIT_URL:-https://github.com/Wardcode-frame/joEdit/releases/latest/download/joEdit-$platform.zip}"
 echo "Downloading $url"
 curl -fL --progress-bar -o "$tmp/joEdit.zip" "$url"
+
+# Check it against the release's list of checksums. 3.1 and older have none (the answer is 404), nor has your own
+# $JOEDIT_URL. Any other failure stops here: the download would go unchecked.
+found=404
+if [ -z "${JOEDIT_URL:-}" ]; then
+  found=$(curl -sSL -w '%{http_code}' -o "$tmp/SHA256SUMS" "${url%/*}/SHA256SUMS") || found="no answer"
+fi
+if [ "$found" != 200 ] && [ "$found" != 404 ]; then
+  echo "Could not get the release's list of checksums ($found): nothing was changed. Try again." >&2
+  exit 1
+fi
+if [ "$found" = 200 ]; then
+  if command -v sha256sum > /dev/null; then sum=$(sha256sum "$tmp/joEdit.zip"); else sum=$(shasum -a 256 "$tmp/joEdit.zip"); fi
+  if ! grep -q "^${sum%% *}  joEdit-$platform.zip\$" "$tmp/SHA256SUMS"; then
+    echo "The download is not the released file (its checksum differs): nothing was changed. Try again." >&2
+    exit 1
+  fi
+fi
 
 # Unpack it (unzip, or bsdtar, or Python when unzip is missing).
 mkdir -p "$stage"
