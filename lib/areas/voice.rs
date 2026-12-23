@@ -684,7 +684,6 @@ pub const VOICE_TAGS: &[(&str, &[&str])] = &[
     ("Cough", &["coughs"]),
     ("Uhm", &["um", "uh", "hesitates"]),
     ("Surprise-oh", &["oh", "gasp", "gasps"]),
-    ("Surprise-ah", &["ah"]),
 ];
 
 // The languages the expressive voice speaks.
@@ -788,7 +787,7 @@ fn words_heard(speech: &str, text: &str, language: &str) -> Result<Option<(f64, 
 
 // Speak text (with its tags; untagged: without) with the expressive voice into a .wav at the level of the Kokoro voices,
 // so lines of both, and quiet and loud moods, sit together in a mix. The voice now and then skips words or runs on, so
-// each take is checked, and more are made with the next seeds (a laugh runs on in about half of its takes). Answers the seed of the take, and the warnings.
+// each take is checked, and more are made with the next seeds. Answers the seed of the take, and the warnings.
 fn expressive_speak(text: &str, untagged: &str, output: &str, voice: &str, language: &str, options: &SpeakOptions) -> Result<(f64, Vec<String>)> {
     let print = voice_print(voice)?;
     let first = options.seed.unwrap_or(1.0);
@@ -797,7 +796,9 @@ fn expressive_speak(text: &str, untagged: &str, output: &str, voice: &str, langu
         // A take that runs on is stopped soon after the longest it may be (12.5 tokens are a second of speech).
         let most = ((longest + 1.0) * 12.5).ceil();
         let mut args = strings!["--text", text, "--request-option", format!("language={language}"), "--request-option", format!("speaker_embedding_file={}", path_string(&print)), "--request-option", format!("max_tokens={most}")];
-        if let Some(style) = options.style.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // Without direction, most laughs run on (4 of 6 takes; with it 1 of 12), so a laugh always gets some.
+        let style = options.style.as_deref().map(str::trim).filter(|s| !s.is_empty()).or(text.contains("[Laughter]").then_some("amused, warm"));
+        if let Some(style) = style {
             args.extend(strings!["--request-option", "template_name=freeform", "--request-option", format!("instruct={style}")]);
         }
         let mut best: Option<(f64, String, String, f64)> = None; // how much was heard, what, the take, its seed
