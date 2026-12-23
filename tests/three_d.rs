@@ -349,6 +349,29 @@ fn the_asset_catalogue_is_pinned_and_searchable() {
 }
 
 #[test]
+fn dropped_things_tip_over_and_stay_down() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    // Its origin is at its foot, like the catalogue's things: it must not stand up again like a roly-poly.
+    let script = r#"
+floor = ground()
+post = shape("cylinder", size=(0.1, 0.1, 0.3), location=(0, 0, 0.15))
+post.data.transform(Matrix.Translation((0, 0, 0.15 / post.scale.z)))
+post.rotation_euler = (math.radians(70), 0, math.radians(30))
+place(post, lift=0.02)
+print(round(bounds(post)[0].z, 3))
+settle([post], on=floor)
+low, high = bounds(post)
+print(abs(low.z) < 0.005, abs(high.z - 0.1) < 0.005)
+shoot([post])
+"#;
+    fs::write(file("drop.py"), script).unwrap();
+    let result = ok_json(&["3d", "render", &file("drop.py"), &file("drop.png"), "--width", "160", "--height", "90", "--draft"]);
+    assert_eq!(result["printed"], serde_json::json!(["0.02", "True True"]));
+}
+
+#[test]
 fn people_walk_where_they_face_and_sit_on_chairs() {
     let needed = ["man_suit", "walk", "sit", "modern_arm_chair_01"];
     if !has_blender() || needed.iter().any(|name| !joedit::core::shared::folder_3d(name).join(".installed").exists()) {
