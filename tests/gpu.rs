@@ -31,9 +31,9 @@ fn pixel_at(numbers: &[f32], width: u32, x: u32, y: u32) -> [f32; 4] {
     numbers[at..at + 4].try_into().unwrap()
 }
 
-// Exact on the screen: a third of the smallest step of an 8-bit frame. Chips round the edge of a layer differently
-// (an RTX 4060 leaves 0.000004 of the light beside it).
-const EXACT: f32 = 0.0001;
+// Exact on the screen: a quarter of the smallest step of an 8-bit frame. Chips round differently: an RTX 4060 leaves
+// 0.000004 of the light beside a layer's edge, and Windows' software chip makes white the last half float before 1.
+const EXACT: f32 = 0.001;
 
 fn close(actual: [f32; 4], wanted: [f32; 4], within: f32) {
     assert!(actual.iter().zip(wanted).all(|(a, b)| (a - b).abs() <= within), "{actual:?} is not near {wanted:?}");
