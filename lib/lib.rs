@@ -7,6 +7,7 @@
 extern crate self as joedit;
 
 pub mod core {
+    pub mod gpu;
     pub mod shared;
 }
 

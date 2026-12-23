@@ -20,6 +20,8 @@ path = "lib.rs"
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
+# gpu: numbers and tables as bytes for the graphics chip.
+bytemuck = "1.25.2"
 # music: the audio EQ cookbook filters (part EQ, drum machine, the master's shelves).
 biquad = "0.6.0"
 ctrlc = { version = "3.5.3", features = ["termination"] }
@@ -39,6 +41,8 @@ fast_image_resize = { version = "6.2.0", features = ["image"] }
 flate2 = "1.1.11"
 # music: the master's look-ahead limiter.
 fundsp = { version = "0.23.0", default-features = false, features = ["std"] }
+# gpu: 16-bit floats, what pictures on the graphics chip are made of.
+half = "2.7.1"
 hex = "0.4.3"
 # WAV files (sound::write_wav); web-audio-api already builds it.
 hound = "3.5.1"
@@ -55,6 +59,8 @@ ndarray = "0.17.2"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 # canvas: data: URLs ("%20" → " ").
 percent-encoding = "2.3.2"
+# gpu: waits for wgpu's answers (they are futures).
+pollster = "1.0.3"
 # Work on every processor core (picture animate makes many frames at once).
 rayon = "1.12.0"
 regex = "1.13.2"
@@ -87,6 +93,9 @@ url = "2.5.9"
 web-audio-api = { version = "1.8.0", default-features = false }
 # .webp pictures: libwebp, built from source with its SIMD code (far faster than the bundled ffmpeg's).
 webp = { version = "0.3.1", default-features = false }
+# gpu: the graphics engine, on Metal, Vulkan and DirectX 12, with no window. naga (inside it) reads the GLSL of effects.
+# 30, like the engines around it (Bevy 0.20, Skia's Graphite).
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "dx12", "wgsl", "glsl", "naga-ir"] }
 # has_program: finds programs on the PATH like the shell does (Windows: PATHEXT, app aliases; Unix: may this user run it).
 which = "8.0.7"
 # Reading zips only: deflate through flate2 (pure Rust, the flate2 above), without zopfli, a compressor joEdit never uses.
